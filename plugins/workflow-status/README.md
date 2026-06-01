@@ -1,7 +1,8 @@
-# workflow-tools
+# workflow-status
 
 Plugin de Claude Code para **inspeccionar el estado de los workflows** lanzados
-con el `Workflow` tool (multi-agente). Aporta el comando **`/workflow-status`**.
+con el `Workflow` tool (multi-agente). Aporta los comandos
+**`/workflow-status:active`**, **`:list`**, **`:all`**, **`:run`** y **`:agent`**.
 
 ## Qué muestra
 
@@ -18,24 +19,38 @@ Funciona igual con workflows **vivos** (journal actualizándose) que
 
 ## Uso
 
-Por defecto muestra **solo el/los workflow(s) activos en vivo** — lo que está
-corriendo AHORA mismo, reconstruido desde el journal vivo. Si no hay ninguno
-activo, una sola línea lo dice; el histórico de runs terminados queda detrás de
-`--all` / `--list`.
+Cada subcomando es un modo del inspector. `:active` muestra **solo el/los
+workflow(s) activos en vivo** — lo que corre AHORA mismo, reconstruido del journal
+vivo; si no hay ninguno, una sola línea lo dice. El histórico queda en `:all` /
+`:list`.
 
-```
-/workflow-status                 # SOLO lo activo en vivo (o "nada activo")
-/workflow-status --all           # informe completo de todos los runs (histórico)
-/workflow-status --list          # índice de todos los runs (deduplicado por runId)
-/workflow-status --active        # igual que el default: lo que corre ahora
-/workflow-status --run <id|nombre>
-/workflow-status --agent <id|label>     # deep-dive del journal de un agente
-/workflow-status --full          # no truncar previews largos
-/workflow-status --active-window <seg>  # antigüedad máx. del journal vivo para
-                                        # contar un run como activo (def: 1800)
+En `:active`, **cada agente** (terminado o en curso) muestra su **tipo**
+(`agentType`), su **duración** (los terminados el total; los en curso el tiempo
+transcurrido), la **carga** (nº de tool-calls + out-tokens) y su **última tool /
+acción en curso**. La duración se reconstruye del transcript del agente porque el
+journal vivo no lleva timestamps. Debajo se listan las **fases** del workflow
+como plan; los agentes aún no arrancados no se listan (se crean dinámicamente).
+
+```text
+/workflow-status:active            # SOLO lo activo en vivo (o "nada activo")
+/workflow-status:list              # índice de todos los runs (dedup por runId)
+/workflow-status:all               # informe completo de todos los runs (histórico)
+/workflow-status:run <id|nombre>   # detalle de un run concreto
+/workflow-status:agent <id|label>  # deep-dive del journal de un agente
 ```
 
-El script subyacente también es ejecutable directamente:
+Los parámetros van **después** del subcomando, p.ej.:
+
+```text
+/workflow-status:active --full                # no truncar previews largos
+/workflow-status:active --active-window 3600  # antigüedad máx. (seg) para contar
+                                              # un run como activo (def: 1800)
+/workflow-status:run wf_91ca6e12 --full
+/workflow-status:agent verify --run wf_91ca6e12
+```
+
+El script subyacente también es ejecutable directamente (acepta los flags
+`--active`/`--list`/`--all`/`--run`/`--agent`/`--full`/`--json`):
 
 ```bash
 python3 scripts/workflow-status.py --markdown --list
@@ -60,7 +75,7 @@ es el contenido (`runId` + `workflowProgress`), no el nombre del fichero.
 
 ## Modos de salida
 
-- `--markdown` (el que usa `/workflow-status`): tablas y cabeceras que la UI de
-  Claude Code renderiza.
+- `--markdown` (el que usan los comandos `/workflow-status:*`): tablas y
+  cabeceras que la UI de Claude Code renderiza.
 - por defecto: salida de terminal con cajas/colores ANSI.
 - `--json`: estructura completa para consumo programático.

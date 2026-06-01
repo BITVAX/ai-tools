@@ -1,20 +1,22 @@
 # ai-tools
 
-Marketplace de **plugins para [Claude Code](https://code.claude.com)** con
-herramientas internas (Bitvax / Nacho). Este repositorio **es** un marketplace:
-se añade a Claude Code y desde él se instalan sus plugins.
+Repositorio que **es** un marketplace de **plugins para
+[Claude Code](https://code.claude.com)** con herramientas internas (Bitvax /
+Nacho). El marketplace se llama **`bitvax-ai`**: se añade a Claude Code y desde
+él se instalan sus plugins. La filosofía es **una utilidad = un plugin**, así que
+el marketplace irá creciendo con plugins independientes.
 
 ## Plugins incluidos
 
-| Plugin | Comando | Qué hace |
-|--------|---------|----------|
-| [`workflow-tools`](plugins/workflow-tools/) | `/workflow-tools:workflow-status` | Inspecciona el estado de los workflows del `Workflow` tool: progreso por fase (hechas/pendientes), tareas terminadas con su acción, qué queda, qué se está haciendo y el journal del agente en curso. |
+| Plugin | Comandos | Qué hace |
+|--------|----------|----------|
+| [`workflow-status`](plugins/workflow-status/) | `/workflow-status:active` · `:list` · `:all` · `:run` · `:agent` | Inspecciona el estado de los workflows del `Workflow` tool: progreso por fase (hechas/pendientes), tareas terminadas con su acción, qué queda, qué se está haciendo y el journal del agente en curso. En la vista en vivo, cada agente muestra tipo, duración, carga (tool-calls + tokens) y acción actual. |
 
 ## Requisitos
 
 - **Claude Code** (CLI o extensión) con soporte de plugins.
-- **Python 3** en el PATH (el plugin `workflow-tools` ejecuta un script Python
-  de **stdlib pura, sin dependencias** — nada de `pip install`).
+- **Python 3** en el PATH (los scripts son de **stdlib pura, sin dependencias**
+  — nada de `pip install`).
 
 ## Instalación
 
@@ -22,7 +24,7 @@ se añade a Claude Code y desde él se instalan sus plugins.
 
 ```text
 /plugin marketplace add BITVAX/ai-tools
-/plugin install workflow-tools@ai-tools
+/plugin install workflow-status@bitvax-ai
 ```
 
 ### Opción B — desde la terminal (CLI)
@@ -30,52 +32,56 @@ se añade a Claude Code y desde él se instalan sus plugins.
 ```bash
 claude plugin marketplace add BITVAX/ai-tools      # o la URL completa:
 # claude plugin marketplace add https://github.com/BITVAX/ai-tools
-claude plugin install workflow-tools@ai-tools
+claude plugin install workflow-status@bitvax-ai
 ```
 
-`marketplace add` acepta el atajo `owner/repo`, una URL `https://…` o una ruta
-local. `install` usa la forma `<plugin>@<marketplace>` →
-`workflow-tools@ai-tools`.
+`marketplace add` acepta el atajo `owner/repo` (el repo es `BITVAX/ai-tools`),
+una URL `https://…` o una ruta local. `install` usa la forma
+`<plugin>@<marketplace>` → `workflow-status@bitvax-ai` (el marketplace se llama
+`bitvax-ai`, no como el repo).
 
 > **Repo privado / otra máquina:** si el repositorio fuese privado, la máquina
 > destino necesita `git`/`gh` autenticado (ssh o token) para que
 > `marketplace add` pueda clonarlo. Siendo **público**, no hace falta auth.
 
-Tras instalar, el comando queda disponible **sin reiniciar** (los comandos se
-cargan al instalar el plugin).
+Tras instalar, los comandos quedan disponibles **sin reiniciar** (se cargan al
+instalar el plugin).
 
 ## Uso
 
-Los comandos de plugin van **namespaced** como `/<plugin>:<comando>`:
+Los comandos de plugin van **namespaced** como `/<plugin>:<comando>`. El prefijo
+es siempre el nombre del plugin (`workflow-status`); los parámetros van **después**
+del subcomando:
 
 ```text
-/workflow-tools:workflow-status                  # workflow activo, o el más reciente
-/workflow-tools:workflow-status --list           # índice de todos los runs
-/workflow-tools:workflow-status --active         # sólo los que están corriendo
-/workflow-tools:workflow-status --run <id|nombre>
-/workflow-tools:workflow-status --agent <id|label>   # deep-dive del journal de un agente
-/workflow-tools:workflow-status --all
-/workflow-tools:workflow-status --full           # no truncar previews largos
+/workflow-status:active            # workflow(s) activo(s) en vivo (o "nada activo")
+/workflow-status:list              # índice de todos los runs (dedup por runId)
+/workflow-status:all               # informe completo del histórico
+/workflow-status:run <id|nombre>   # detalle de un run concreto
+/workflow-status:agent <id|label>  # deep-dive del journal de un agente
+
+/workflow-status:active --full                # no truncar previews largos
+/workflow-status:run wf_91ca6e12 --full
+/workflow-status:agent verify --run wf_91ca6e12
 ```
 
-El autocompletado te ofrece `workflow-tools:workflow-status` al teclear
-`/workflow…`, así que no hace falta escribir el prefijo entero.
+El autocompletado te ofrece `workflow-status:…` al teclear `/workflow…`, así que
+no hace falta escribir el prefijo entero.
 
-El script subyacente también se puede ejecutar a mano (útil para depurar o en
-CI):
+El script subyacente también se puede ejecutar a mano (útil para depurar o en CI):
 
 ```bash
-python3 plugins/workflow-tools/scripts/workflow-status.py --markdown --list
-python3 plugins/workflow-tools/scripts/workflow-status.py --json --run <id>
+python3 plugins/workflow-status/scripts/workflow-status.py --markdown --list
+python3 plugins/workflow-status/scripts/workflow-status.py --json --run <id>
 ```
 
-## Mantenimiento del plugin
+## Mantenimiento de los plugins
 
 ```bash
-claude plugin update workflow-tools           # actualizar a la última versión del repo
-claude plugin marketplace update ai-tools     # refrescar el marketplace desde GitHub
+claude plugin update workflow-status          # actualizar a la última versión del repo
+claude plugin marketplace update bitvax-ai    # refrescar el marketplace desde GitHub
 claude plugin list                            # ver instalados
-claude plugin uninstall workflow-tools        # desinstalar
+claude plugin uninstall workflow-status       # desinstalar
 ```
 
 Para publicar cambios (mantenedores):
@@ -88,34 +94,40 @@ git commit -am "..." && git push              # actualiza el repo; los clientes 
 ## Estructura del repositorio
 
 ```text
-ai-tools/
+ai-tools/                              # repo (GitHub: BITVAX/ai-tools)
 ├── .claude-plugin/
-│   └── marketplace.json          # marketplace "ai-tools" (lista los plugins)
+│   └── marketplace.json               # marketplace "bitvax-ai" (lista los plugins)
 └── plugins/
-    └── workflow-tools/
+    └── workflow-status/               # un plugin = una utilidad
         ├── .claude-plugin/
-        │   └── plugin.json        # manifest del plugin
-        ├── commands/
-        │   └── workflow-status.md # slash command (inyecta la salida del script)
+        │   └── plugin.json            # manifest del plugin
+        ├── commands/                  # un .md por subcomando → /workflow-status:<cmd>
+        │   ├── active.md
+        │   ├── list.md
+        │   ├── all.md
+        │   ├── run.md
+        │   └── agent.md
         ├── scripts/
-        │   └── workflow-status.py # el inspector (Python 3 stdlib)
-        └── README.md              # doc específica del plugin
+        │   └── workflow-status.py     # el inspector (Python 3 stdlib)
+        └── README.md                  # doc específica del plugin
 ```
 
-## Cómo funciona `workflow-tools` (resumen)
+## Cómo funciona `workflow-status` (resumen)
 
-El comando ejecuta, vía `${CLAUDE_PLUGIN_ROOT}`, el script empaquetado y muestra
-su salida Markdown. El script lee —sin red ni dependencias— los ficheros que
-Claude Code persiste por sesión en `~/.claude/projects/<cwd>/<session>/`:
+Cada comando ejecuta, vía `${CLAUDE_PLUGIN_ROOT}`, el script empaquetado con el
+flag de su modo y muestra su salida Markdown. El script lee —sin red ni
+dependencias— los ficheros que Claude Code persiste por sesión en
+`~/.claude/projects/<cwd>/<session>/`:
 
 | Fichero | Contenido |
 |---------|-----------|
-| `workflows/wf_<runId>.json` | journal: estado global + `workflowProgress[]` (un entry por agente) |
+| `workflows/wf_<runId>.json` | journal final: estado global + `workflowProgress[]` |
+| `subagents/workflows/<runId>/journal.jsonl` | journal **vivo** (eventos `started`/`result`) |
 | `subagents/workflows/<runId>/agent-<id>.jsonl` | transcript tool-a-tool de cada agente |
 
 Funciona igual con workflows **vivos** (journal actualizándose) que **inactivos**
 (`completed` / `aborted` / `failed`). Más detalle en
-[`plugins/workflow-tools/README.md`](plugins/workflow-tools/README.md).
+[`plugins/workflow-status/README.md`](plugins/workflow-status/README.md).
 
 ## Licencia
 

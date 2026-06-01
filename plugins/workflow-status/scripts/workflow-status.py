@@ -33,6 +33,7 @@ Uso:
 """
 
 import argparse
+import datetime
 import glob
 import json
 import os
@@ -123,6 +124,28 @@ def trunc(text, n, full=False):
     if full or len(text) <= n:
         return text
     return text[: n - 1] + "…"
+
+
+def parse_ts(s):
+    """ISO-8601 ('2026-06-01T17:36:24.440Z') -> epoch en segundos, o None.
+
+    Los eventos de journal.jsonl NO llevan timestamp; el único reloj fiable por
+    agente está en cada registro del transcript (campo 'timestamp')."""
+    if not isinstance(s, str) or not s:
+        return None
+    try:
+        return datetime.datetime.fromisoformat(
+            s.replace("Z", "+00:00")).timestamp()
+    except (ValueError, TypeError):
+        return None
+
+
+def fmt_span(start, end):
+    """Duración entre dos epochs (segundos) -> '3m20s', o '—'."""
+    if not start or not end:
+        return "—"
+    ms = (end - start) * 1000.0
+    return fmt_dur(ms) if ms >= 0 else "—"
 
 
 # --- descubrimiento de journals --------------------------------------------
@@ -237,9 +260,11 @@ def _live_model(d, jpath, run_id, session):
     except OSError:
         mtime = 0
     name, phases = _script_meta(session, run_id)
+    details = {aid: _live_agent_detail(d, aid, done.get(aid)) for aid in order}
     return {"runId": run_id, "name": name, "phases": phases, "dir": d,
             "mtime": mtime, "order": order, "done": done,
-            "running": [a for a in order if a not in done]}
+            "running": [a for a in order if a not in done],
+            "details": details}
 
 
 def _script_meta(session, run_id):
@@ -291,19 +316,46 @@ def _result_head(result):
     return _td_clean(str(result), 150) if result is not None else "—"
 
 
-def _role_hint(d, aid):
-    """'ROLE: …' (o 'Context:') del prompt del transcript del agente."""
-    try:
-        with open(os.path.join(d, "agent-" + aid + ".jsonl"),
-                  "r", encoding="utf-8") as fh:
-            chunk = fh.read(250000)
-    except OSError:
+def _role_from_text(s):
+    """'ROLE: …' (o 'Context:') extraído del prompt ya leído del agente."""
+    if not s:
         return "—"
     for pat in (r"ROLE:\s*([^\n\\\"]{3,90})", r"Context:\s*([^\n\\\"]{3,90})"):
-        m = re.search(pat, chunk)
+        m = re.search(pat, s)
         if m:
             return _td_clean(m.group(1).strip(), 90)
     return "—"
+
+
+def _live_agent_detail(d, aid, result):
+    """Lee el transcript de un agente vivo y extrae lo que pide el listado
+    activo: tipo (agentType), duración (start/end ts), carga (tool-calls +
+    out-tokens), última tool y —si terminó— el resumen de su resultado."""
+    tpath = os.path.join(d, "agent-" + aid + ".jsonl")
+    det = {"type": "—", "role": "—", "calls": 0, "tokens": 0,
+           "last_tool": None, "start_ts": None, "end_ts": None,
+           "result": _result_head(result) if result is not None else "—"}
+    summ = summarize_agent_transcript(tpath)
+    if summ and "__error__" not in summ:
+        det["type"] = summ.get("agent_type") or "—"
+        det["role"] = _role_from_text(summ.get("prompt"))
+        tools = summ.get("tools") or []
+        det["calls"] = len(tools)
+        det["tokens"] = summ.get("out_tokens") or 0
+        if tools:
+            det["last_tool"] = tools[-1]          # (name, arg_summary)
+        det["start_ts"] = summ.get("first_ts")
+        det["end_ts"] = summ.get("last_ts")
+    if det["end_ts"] is None:                      # fallback: mtime del fichero
+        try:
+            det["end_ts"] = os.path.getmtime(tpath)
+        except OSError:
+            pass
+    return det
+
+
+def _carga(det):
+    return f"{det.get('calls', 0)} calls · {fmt_tokens(det.get('tokens', 0))} tok"
 
 
 def print_active_md(models):
@@ -311,27 +363,50 @@ def print_active_md(models):
         print("_No hay ningún workflow activo ahora mismo._  \n"
               "(usa `--all` para el histórico · `--list` para el índice)")
         return
+    now = time.time()
     for m in models:
+        details = m.get("details", {})
         n_all, n_done, n_run = len(m["order"]), len(m["done"]), len(m["running"])
         print(f"## ▶ Workflow activo — `{m['name']}`\n")
         print(f"- **runId**: `{m['runId']}`")
-        if m["phases"]:
-            print(f"- **fases**: {'  →  '.join(m['phases'])}")
         print(f"- **agentes**: {n_all} lanzados · ✅ {n_done} hechos · "
               f"▶ {n_run} en curso")
         print(f"- **última actividad**: hace {_live_age(m['mtime'])}")
+
         if m["running"]:
             print(f"\n### ▶ En curso ahora ({n_run})\n")
-            print("| # | agentId | rol (del prompt) |")
-            print("|--:|---|---|")
+            print("| # | agentId | tipo | rol (del prompt) | activo | "
+                  "carga | acción ahora |")
+            print("|--:|---|---|---|--:|---|---|")
             for i, aid in enumerate(m["running"], 1):
-                print(f"| {i} | `{aid[:15]}` | {_role_hint(m['dir'], aid)} |")
+                det = details.get(aid, {})
+                lt = det.get("last_tool")
+                accion = f"{lt[0]} · {lt[1]}" if lt else "—"
+                print(f"| {i} | `{aid[:15]}` | {det.get('type', '—')} | "
+                      f"{det.get('role', '—')} | "
+                      f"{fmt_span(det.get('start_ts'), now)} | "
+                      f"{_carga(det)} | {_td_clean(accion, 80)} |")
+
         if m["done"]:
             print(f"\n### ✅ Ya terminados en este run ({n_done})\n")
-            print("| # | agentId | resultado |")
-            print("|--:|---|---|")
+            print("| # | agentId | tipo | duró | carga | última tool | "
+                  "resultado |")
+            print("|--:|---|---|--:|---|---|---|")
             for i, aid in enumerate([a for a in m["order"] if a in m["done"]], 1):
-                print(f"| {i} | `{aid[:15]}` | {_result_head(m['done'][aid])} |")
+                det = details.get(aid, {})
+                lt = det.get("last_tool")
+                print(f"| {i} | `{aid[:15]}` | {det.get('type', '—')} | "
+                      f"{fmt_span(det.get('start_ts'), det.get('end_ts'))} | "
+                      f"{_carga(det)} | {lt[0] if lt else '—'} | "
+                      f"{det.get('result', '—')} |")
+
+        if m["phases"]:
+            print(f"\n### 🧭 Fases del workflow ({len(m['phases'])})\n")
+            for i, t in enumerate(m["phases"], 1):
+                print(f"{i}. {t}")
+            print("\n_La vista en vivo no marca cuál está en curso ni lista los "
+                  "agentes futuros (se crean dinámicamente); el desglose por fase "
+                  "del run terminado está en `--all`._")
         print()
 
 
@@ -340,17 +415,31 @@ def print_active_text(models):
         print("No hay ningún workflow activo ahora mismo. "
               "(usa --all para el histórico)")
         return
+    now = time.time()
     for m in models:
+        details = m.get("details", {})
         print(f"▶ ACTIVO  {m['name']}  ({m['runId']})")
-        if m["phases"]:
-            print(f"  fases: {' -> '.join(m['phases'])}")
         print(f"  agentes: {len(m['order'])} lanzados, {len(m['done'])} hechos, "
               f"{len(m['running'])} en curso  ·  últ. act. hace "
               f"{_live_age(m['mtime'])}")
-        for aid in m["running"]:
-            print(f"    ▶ {aid[:15]}  {_role_hint(m['dir'], aid)}")
-        for aid in (a for a in m["order"] if a in m["done"]):
-            print(f"    ✓ {aid[:15]}  {_result_head(m['done'][aid])}")
+        if m["running"]:
+            print("  ▶ EN CURSO:")
+            for aid in m["running"]:
+                det = details.get(aid, {})
+                lt = det.get("last_tool")
+                accion = f"{lt[0]} · {trunc(lt[1], 50)}" if lt else "—"
+                print(f"    ▶ {aid[:15]}  [{det.get('type', '—')}]  "
+                      f"activo {fmt_span(det.get('start_ts'), now)}  ·  "
+                      f"{_carga(det)}  ·  {det.get('role', '—')}  ·  → {accion}")
+        if m["done"]:
+            print("  ✅ TERMINADOS:")
+            for aid in (a for a in m["order"] if a in m["done"]):
+                det = details.get(aid, {})
+                print(f"    ✓ {aid[:15]}  [{det.get('type', '—')}]  "
+                      f"duró {fmt_span(det.get('start_ts'), det.get('end_ts'))}  ·  "
+                      f"{_carga(det)}  ·  {det.get('result', '—')}")
+        if m["phases"]:
+            print("  🧭 FASES: " + "  →  ".join(m["phases"]))
         print()
 
 
@@ -482,13 +571,15 @@ def summarize_agent_transcript(path, full=False):
     last_text = None
     out_tokens = 0
     agent_type = None
+    first_ts = None
+    last_ts = None
     meta = path[:-6] + ".meta.json" if path.endswith(".jsonl") else None
     if meta and os.path.exists(meta):
         m = read_json_retry(meta)
         if isinstance(m, dict):
             agent_type = m.get("agentType")
     try:
-        with open(path, "r") as fh:
+        with open(path, "r", encoding="utf-8") as fh:
             for line in fh:
                 line = line.strip()
                 if not line:
@@ -497,6 +588,11 @@ def summarize_agent_transcript(path, full=False):
                     rec = json.loads(line)
                 except (json.JSONDecodeError, ValueError):
                     continue
+                ts = parse_ts(rec.get("timestamp"))
+                if ts is not None:
+                    if first_ts is None:
+                        first_ts = ts
+                    last_ts = ts
                 rtype = rec.get("type")
                 msg = rec.get("message") or {}
                 if rtype == "user" and prompt is None:
@@ -527,6 +623,8 @@ def summarize_agent_transcript(path, full=False):
         "tools": tools,
         "last_text": last_text,
         "out_tokens": out_tokens,
+        "first_ts": first_ts,
+        "last_ts": last_ts,
     }
 
 

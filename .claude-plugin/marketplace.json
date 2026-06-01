@@ -1,6 +1,6 @@
 {
   "$schema": "https://anthropic.com/claude-code/marketplace.schema.json",
-  "name": "ai-tools",
+  "name": "bitvax-ai",
   "description": "Herramientas internas para Claude Code (Bitvax / Nacho).",
   "owner": {
     "name": "Ignacio J. Ortega",
@@ -8,13 +8,13 @@
   },
   "metadata": {
     "description": "Plugins de utilidad para el día a día con Claude Code.",
-    "version": "0.2.0"
+    "version": "0.3.0"
   },
   "plugins": [
     {
-      "name": "workflow-tools",
-      "source": "./plugins/workflow-tools",
-      "description": "Inspector de estado de los workflows del Workflow tool: progreso por fase (hechas/pendientes), tareas terminadas con su acción, agente en curso y resumen de su journal. Aporta el comando /workflow-status."
+      "name": "workflow-status",
+      "source": "./plugins/workflow-status",
+      "description": "Inspector de estado de los workflows del Workflow tool: progreso por fase (hechas/pendientes), tareas terminadas con su acción, agente en curso y resumen de su journal; en la vista en vivo, tipo/duración/carga por agente. Comandos: /workflow-status:active, :list, :all, :run, :agent."
     }
   ]
 }
