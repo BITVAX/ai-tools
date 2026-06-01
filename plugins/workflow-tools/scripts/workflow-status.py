@@ -36,6 +36,7 @@ import argparse
 import glob
 import json
 import os
+import re
 import sys
 import time
 
@@ -146,17 +147,211 @@ def is_journal(obj):
 
 
 def discover(root):
-    """Devuelve lista de (journal_dict, journal_path) ordenada por inicio desc."""
-    runs = []
+    """Devuelve lista de (journal_dict, journal_path) ordenada por inicio desc.
+
+    Deduplica por runId quedándose con el journal escrito más recientemente
+    (mtime de fichero, no startTime): un run reanudado/re-ejecutado escribe un
+    journal nuevo bajo otra sesión con el MISMO runId, y debe reemplazar al
+    registro viejo en vez de mostrarse como fila duplicada o ganar el estado
+    obsoleto (p.ej. 'killed' tras un resume).
+    """
+    by_run = {}
     pattern = os.path.join(root, "*", "*", "workflows", "wf_*.json")
     for path in glob.glob(pattern):
         if os.path.basename(path).endswith(".meta.json"):
             continue
         obj = read_json_retry(path)
-        if is_journal(obj):
-            runs.append((obj, path))
+        if not is_journal(obj):
+            continue
+        rid = obj.get("runId") or path
+        try:
+            mtime = os.path.getmtime(path)
+        except OSError:
+            mtime = 0
+        prev = by_run.get(rid)
+        if prev is None or mtime > prev[1]:
+            by_run[rid] = ((obj, path), mtime)
+    runs = [entry for entry, _ in by_run.values()]
     runs.sort(key=lambda r: r[0].get("startTime") or 0, reverse=True)
     return runs
+
+
+# --- runs EN VUELO (estado vivo: aún sin journal final) --------------------
+# Un run cuenta como "activo" sólo si su journal vivo se tocó hace menos de
+# esto. Generoso para no perder un agente largo, pero excluye runs zombies
+# (matados sin journal final, con un agente colgado) que si no saldrían como
+# activos para siempre. Override con --active-window <segundos>.
+ACTIVE_WINDOW_SEC = 1800  # 30 min
+
+
+def discover_active(root, window_sec=ACTIVE_WINDOW_SEC):
+    """Runs en marcha: cada dir subagents/workflows/<runId> cuya sesión aún NO
+    ha escrito el journal final workflows/<runId>.json y cuyo journal.jsonl se
+    tocó hace < window_sec. Reconstruye el estado vivo. Más reciente 1º."""
+    out = []
+    now = time.time()
+    pattern = os.path.join(root, "*", "*", "subagents", "workflows", "wf_*")
+    for d in glob.glob(pattern):
+        jpath = os.path.join(d, "journal.jsonl")
+        if not os.path.isfile(jpath):
+            continue
+        try:
+            if now - os.path.getmtime(jpath) > window_sec:
+                continue  # actividad demasiado vieja: no está corriendo
+        except OSError:
+            continue
+        run_id = os.path.basename(d)
+        session = os.path.dirname(os.path.dirname(os.path.dirname(d)))
+        if os.path.isfile(os.path.join(session, "workflows", run_id + ".json")):
+            continue  # ya finalizó (existe journal final en su sesión)
+        model = _live_model(d, jpath, run_id, session)
+        if model:
+            out.append(model)
+    out.sort(key=lambda m: m["mtime"], reverse=True)
+    return out
+
+
+def _live_model(d, jpath, run_id, session):
+    order, done = [], {}
+    try:
+        with open(jpath, "r", encoding="utf-8") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    ev = json.loads(line)
+                except ValueError:
+                    continue
+                aid = ev.get("agentId")
+                if not aid:
+                    continue
+                if aid not in order:
+                    order.append(aid)
+                if ev.get("type") == "result":
+                    done[aid] = ev.get("result")
+    except OSError:
+        return None
+    try:
+        mtime = os.path.getmtime(jpath)
+    except OSError:
+        mtime = 0
+    name, phases = _script_meta(session, run_id)
+    return {"runId": run_id, "name": name, "phases": phases, "dir": d,
+            "mtime": mtime, "order": order, "done": done,
+            "running": [a for a in order if a not in done]}
+
+
+def _script_meta(session, run_id):
+    """name + títulos de fase desde el script persistido del run (best-effort)."""
+    name, phases = run_id, []
+    for sp in glob.glob(os.path.join(session, "workflows", "scripts",
+                                     "*" + run_id + ".js")):
+        try:
+            with open(sp, "r", encoding="utf-8") as fh:
+                src = fh.read()
+        except OSError:
+            continue
+        m = re.search(r"name:\s*['\"]([^'\"]+)['\"]", src)
+        if m:
+            name = m.group(1)
+        pm = re.search(r"phases:\s*\[(.*?)\]", src, re.S)
+        if pm:
+            phases = re.findall(r"title:\s*['\"]([^'\"]+)['\"]", pm.group(1))
+        break
+    return name, phases
+
+
+def _live_age(mtime):
+    if not mtime:
+        return "—"
+    secs = max(0, int(time.time() - mtime))
+    if secs < 90:
+        return f"{secs}s"
+    mins, s = divmod(secs, 60)
+    if mins < 60:
+        return f"{mins}m{s:02d}s"
+    h, mm = divmod(mins, 60)
+    return f"{h}h{mm:02d}m"
+
+
+def _td_clean(s, width):
+    s = (s or "").replace("\n", " ").replace("\r", " ").replace("|", "¦")
+    return cell(s, width)
+
+
+def _result_head(result):
+    if isinstance(result, dict):
+        for k in ("area", "approach", "chosenApproach", "summary",
+                  "verdict", "title"):
+            v = result.get(k)
+            if isinstance(v, str) and v.strip():
+                return _td_clean(v, 150)
+        return _td_clean(json.dumps(result, ensure_ascii=False), 150)
+    return _td_clean(str(result), 150) if result is not None else "—"
+
+
+def _role_hint(d, aid):
+    """'ROLE: …' (o 'Context:') del prompt del transcript del agente."""
+    try:
+        with open(os.path.join(d, "agent-" + aid + ".jsonl"),
+                  "r", encoding="utf-8") as fh:
+            chunk = fh.read(250000)
+    except OSError:
+        return "—"
+    for pat in (r"ROLE:\s*([^\n\\\"]{3,90})", r"Context:\s*([^\n\\\"]{3,90})"):
+        m = re.search(pat, chunk)
+        if m:
+            return _td_clean(m.group(1).strip(), 90)
+    return "—"
+
+
+def print_active_md(models):
+    if not models:
+        print("_No hay ningún workflow activo ahora mismo._  \n"
+              "(usa `--all` para el histórico · `--list` para el índice)")
+        return
+    for m in models:
+        n_all, n_done, n_run = len(m["order"]), len(m["done"]), len(m["running"])
+        print(f"## ▶ Workflow activo — `{m['name']}`\n")
+        print(f"- **runId**: `{m['runId']}`")
+        if m["phases"]:
+            print(f"- **fases**: {'  →  '.join(m['phases'])}")
+        print(f"- **agentes**: {n_all} lanzados · ✅ {n_done} hechos · "
+              f"▶ {n_run} en curso")
+        print(f"- **última actividad**: hace {_live_age(m['mtime'])}")
+        if m["running"]:
+            print(f"\n### ▶ En curso ahora ({n_run})\n")
+            print("| # | agentId | rol (del prompt) |")
+            print("|--:|---|---|")
+            for i, aid in enumerate(m["running"], 1):
+                print(f"| {i} | `{aid[:15]}` | {_role_hint(m['dir'], aid)} |")
+        if m["done"]:
+            print(f"\n### ✅ Ya terminados en este run ({n_done})\n")
+            print("| # | agentId | resultado |")
+            print("|--:|---|---|")
+            for i, aid in enumerate([a for a in m["order"] if a in m["done"]], 1):
+                print(f"| {i} | `{aid[:15]}` | {_result_head(m['done'][aid])} |")
+        print()
+
+
+def print_active_text(models):
+    if not models:
+        print("No hay ningún workflow activo ahora mismo. "
+              "(usa --all para el histórico)")
+        return
+    for m in models:
+        print(f"▶ ACTIVO  {m['name']}  ({m['runId']})")
+        if m["phases"]:
+            print(f"  fases: {' -> '.join(m['phases'])}")
+        print(f"  agentes: {len(m['order'])} lanzados, {len(m['done'])} hechos, "
+              f"{len(m['running'])} en curso  ·  últ. act. hace "
+              f"{_live_age(m['mtime'])}")
+        for aid in m["running"]:
+            print(f"    ▶ {aid[:15]}  {_role_hint(m['dir'], aid)}")
+        for aid in (a for a in m["order"] if a in m["done"]):
+            print(f"    ✓ {aid[:15]}  {_result_head(m['done'][aid])}")
+        print()
 
 
 # --- modelo derivado de un run ---------------------------------------------
@@ -811,6 +1006,10 @@ def main():
     ap.add_argument("--json", action="store_true", help="salida JSON")
     ap.add_argument("--markdown", "--md", action="store_true", dest="markdown",
                     help="salida Markdown (tablas/cabeceras para la UI)")
+    ap.add_argument("--active-window", type=int, default=ACTIVE_WINDOW_SEC,
+                    dest="active_window",
+                    help="seg. máx. desde la última actividad del journal vivo "
+                         f"para contar un run como activo (def: {ACTIVE_WINDOW_SEC})")
     args = ap.parse_args()
 
     if not os.path.isdir(args.root):
@@ -824,6 +1023,14 @@ def main():
         # json sin selección -> índice completo
         print(json.dumps([run_to_dict(j, p) for j, p in runs],
                          ensure_ascii=False, indent=2))
+        return
+
+    # Por defecto (y con --active): SOLO lo que corre AHORA mismo, en vivo
+    # (reconstruido desde journal.jsonl). El histórico de runs terminados
+    # queda detrás de --all / --list / --run. Sin run activo -> una línea.
+    if not (args.all or args.list or args.run or args.json):
+        active = discover_active(args.root, args.active_window)
+        (print_active_md if args.markdown else print_active_text)(active)
         return
 
     if args.list:

@@ -16,11 +16,13 @@ Argumentos recibidos: `$ARGUMENTS`
 
 ## Tu tarea
 
-Muestra al usuario el informe de arriba **tal cual** (respeta tablas y
-cabeceras Markdown). No lo reinterpretes ni añadas análisis salvo que el
-usuario lo pida explícitamente.
+Muestra al usuario la salida de arriba **exactamente como sale, verbatim** —
+respeta tablas y cabeceras Markdown y **no añadas resúmenes, análisis ni
+comentarios** salvo que el usuario lo pida explícitamente.
 
-- Si no se encontró ningún workflow, dilo en una sola línea.
-- Si el usuario no pasó argumentos, el informe muestra el workflow **activo**
-  si lo hay, y si no el más reciente. Recuérdale brevemente que puede afinar
-  con `--list`, `--active`, `--run <id>`, `--agent <id>` o `--all`.
+- Por defecto el informe muestra **solo el/los workflow(s) activos en vivo** —
+  lo que está corriendo AHORA mismo, reconstruido desde el journal vivo. Si no
+  hay ninguno activo, la salida es una sola línea diciéndolo: muéstrala y nada
+  más (no vuelques el histórico).
+- El histórico de runs terminados queda detrás de `--all` (informe completo) y
+  `--list` (índice); `--run <id>` o `--agent <id>` para uno concreto.
