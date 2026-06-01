@@ -1,7 +1,7 @@
 ---
 description: Estado de los workflows del Workflow tool — progreso por fase (hechas/pendientes), tareas terminadas, qué queda, qué se está haciendo y el journal del agente en curso
 argument-hint: "[--list | --active | --run <id|nombre> | --agent <id|label> | --all] [--full]"
-allowed-tools: Bash(python3:*)
+allowed-tools: Bash(python3:*), Bash(py:*), Bash(python:*)
 ---
 
 # Estado de los workflows
@@ -12,7 +12,7 @@ su acción, pendientes, en curso y el resumen del journal del agente activo).
 
 Argumentos recibidos: `$ARGUMENTS`
 
-!`python3 "${CLAUDE_PLUGIN_ROOT}/scripts/workflow-status.py" --markdown $ARGUMENTS`
+!`py -X utf8 "${CLAUDE_PLUGIN_ROOT}/scripts/workflow-status.py" --markdown $ARGUMENTS 2>/dev/null || python3 -X utf8 "${CLAUDE_PLUGIN_ROOT}/scripts/workflow-status.py" --markdown $ARGUMENTS 2>/dev/null || python -X utf8 "${CLAUDE_PLUGIN_ROOT}/scripts/workflow-status.py" --markdown $ARGUMENTS`
 
 ## Tu tarea
 

@@ -39,6 +39,16 @@ import os
 import sys
 import time
 
+# Windows: la consola por defecto (cp1252) no puede codificar los emojis/caracteres
+# de caja que usamos (✅ ▶ ⏳ 🧩 ─ ·). Forzamos UTF-8 en stdout/stderr para que la
+# salida --markdown/ANSI no rompa con UnicodeEncodeError, también si se ejecuta el
+# script directamente sin `python -X utf8`.
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8")
+    except (AttributeError, ValueError):
+        pass
+
 HOME = os.path.expanduser("~")
 DEFAULT_ROOT = os.path.join(HOME, ".claude", "projects")
 
