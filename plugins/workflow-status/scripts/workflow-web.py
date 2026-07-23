@@ -1,0 +1,733 @@
+#!/usr/bin/env python3
+"""workflow-web.py — monitor web local de los workflows del Workflow tool.
+
+Sirve en 127.0.0.1 una SPA + API JSON sobre los mismos datos que
+workflow-status.py (que importa como módulo — ahí vive todo el parsing).
+
+Uso:
+  workflow-web.py                    # sirve en foreground (Ctrl-C para parar)
+  workflow-web.py --ensure           # arranca en background si no corre ya
+  workflow-web.py --stop | stop      # para el servidor
+  workflow-web.py --port N --root D  # puerto / raíz de datos alternativos
+"""
+import argparse
+import importlib.util
+import json
+import os
+import re
+import subprocess
+import sys
+import threading
+import time
+import urllib.parse
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+VERSION = "0.4.0"
+DEFAULT_PORT = 8377
+MAX_BLOB = 8192  # caracteres máx. de un input/output de tool en la API (spec: 8 KB)
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+
+def _load_ws():
+    spec = importlib.util.spec_from_file_location(
+        "workflow_status", os.path.join(HERE, "workflow-status.py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+ws = _load_ws()
+
+
+def _clip(s):
+    """(texto, truncated) — recorta a MAX_BLOB caracteres."""
+    if s is None:
+        return None, False
+    if len(s) > MAX_BLOB:
+        return s[:MAX_BLOB], True
+    return s, False
+
+
+def _result_text(block):
+    """Texto plano del content de un tool_result (str o lista de blocks)."""
+    c = block.get("content")
+    if isinstance(c, str):
+        return c
+    if isinstance(c, list):
+        return "\n".join(b.get("text", "") for b in c
+                         if isinstance(b, dict) and b.get("type") == "text")
+    return ""
+
+
+def parse_transcript_full(path, full=False):
+    """Transcript completo, mensaje a mensaje. Nunca lanza: error va en campo.
+
+    Eventos (orden de aparición): prompt | tool_use | tool_result |
+    assistant_text. inputs/outputs se recortan a MAX_BLOB salvo full=True.
+    """
+    out = {"agentType": None, "prompt": None, "outTokens": 0,
+           "firstTs": None, "lastTs": None, "events": [], "error": None}
+    if not path or not os.path.exists(path):
+        out["error"] = "sin transcript en disco"
+        return out
+    meta = path[:-6] + ".meta.json" if path.endswith(".jsonl") else None
+    if meta and os.path.exists(meta):
+        m = ws.read_json_retry(meta)
+        if isinstance(m, dict):
+            out["agentType"] = m.get("agentType")
+    tool_names = {}  # tool_use_id -> nombre, para etiquetar tool_results
+    valid = 0
+
+    def ev(**kw):
+        base = {"i": len(out["events"]), "ts": None, "kind": None,
+                "tool": None, "inputSummary": None, "inputJson": None,
+                "output": None, "text": None, "truncated": False}
+        base.update(kw)
+        out["events"].append(base)
+
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    rec = json.loads(line)
+                except ValueError:
+                    continue
+                valid += 1
+                try:
+                    ts = rec.get("timestamp")
+                    tse = ws.parse_ts(ts)
+                    if tse is not None:
+                        if out["firstTs"] is None:
+                            out["firstTs"] = tse
+                        out["lastTs"] = tse
+                    rtype = rec.get("type")
+                    msg = rec.get("message") or {}
+                    if not isinstance(msg, dict):
+                        msg = {}
+                    content = msg.get("content")
+                    if rtype == "user":
+                        if isinstance(content, str):
+                            if out["prompt"] is None:
+                                out["prompt"] = content
+                                txt, tr = (content, False) if full else _clip(content)
+                                ev(ts=ts, kind="prompt", text=txt, truncated=tr)
+                        elif isinstance(content, list):
+                            for b in content:
+                                if (isinstance(b, dict)
+                                        and b.get("type") == "tool_result"):
+                                    txt = _result_text(b)
+                                    txt, tr = (txt, False) if full else _clip(txt)
+                                    ev(ts=ts, kind="tool_result",
+                                       tool=tool_names.get(b.get("tool_use_id")),
+                                       output=txt, truncated=tr)
+                    elif rtype == "assistant":
+                        usage = msg.get("usage") or {}
+                        if not isinstance(usage, dict):
+                            usage = {}
+                        out["outTokens"] += usage.get("output_tokens", 0) or 0
+                        for b in (content if isinstance(content, list) else []):
+                            if not isinstance(b, dict):
+                                continue
+                            if b.get("type") == "tool_use":
+                                name = b.get("name", "?")
+                                tool_names[b.get("id")] = name
+                                ij = json.dumps(b.get("input"),
+                                                ensure_ascii=False, indent=2)
+                                ij, tr = (ij, False) if full else _clip(ij)
+                                ev(ts=ts, kind="tool_use", tool=name,
+                                   inputSummary=ws._tool_arg_summary(
+                                       b.get("input")),
+                                   inputJson=ij, truncated=tr)
+                            elif (b.get("type") == "text"
+                                    and (b.get("text") or "").strip()):
+                                txt, tr = ((b["text"], False) if full
+                                           else _clip(b["text"]))
+                                ev(ts=ts, kind="assistant_text", text=txt,
+                                   truncated=tr)
+                except (AttributeError, TypeError, KeyError):
+                    continue
+    except OSError as exc:
+        out["error"] = str(exc)
+        return out
+    if valid == 0:
+        out["error"] = "transcript ilegible o vacío"
+    return out
+
+
+class TranscriptCache(object):
+    """Cache en memoria por (mtime, size, full) — un poll cada 2 s no debe
+    re-parsear transcripts de MB que no cambiaron."""
+
+    def __init__(self):
+        self._d = {}
+        self._lock = threading.Lock()
+
+    def get(self, path, full=False):
+        try:
+            st = os.stat(path)
+            key = (st.st_mtime, st.st_size, bool(full))
+        except OSError:
+            return parse_transcript_full(path, full)
+        with self._lock:
+            hit = self._d.get((path, bool(full)))
+            if hit and hit[0] == key:
+                return hit[1]
+        data = parse_transcript_full(path, full)
+        with self._lock:
+            self._d[(path, bool(full))] = (key, data)
+        return data
+
+
+CACHE = TranscriptCache()
+
+
+def api_index(root, window):
+    """Runs activos (journal vivo) + histórico (journal final), sin duplicar:
+    si un runId está vivo, gana el vivo y no aparece en history."""
+    active = ws.discover_active(root, window)
+    active_ids = set()
+    act = []
+    now = time.time()
+    for m in active:
+        active_ids.add(m["runId"])
+        act.append({"runId": m["runId"], "name": m["name"],
+                    "agents": len(m["order"]), "done": len(m["done"]),
+                    "running": len(m["running"]),
+                    "lastActivityS": max(0, int(now - m["mtime"])),
+                    "phases": m["phases"]})
+    hist = []
+    for j, _p in ws.discover(root):
+        rid = j.get("runId")
+        if rid in active_ids:
+            continue
+        hist.append({"runId": rid, "name": j.get("workflowName"),
+                     "status": j.get("status"),
+                     "agentCount": j.get("agentCount"),
+                     "durationMs": j.get("durationMs"),
+                     "startTime": j.get("startTime"),
+                     "totalTokens": j.get("totalTokens")})
+    return {"active": act, "history": hist}
+
+
+def _find_live(root, window, run_id):
+    for m in ws.discover_active(root, window):
+        if m["runId"] == run_id:
+            return m
+    return None
+
+
+def _find_final(root, run_id):
+    for j, p in ws.discover(root):
+        if j.get("runId") == run_id:
+            return j, p
+    return None, None
+
+
+def _live_run_payload(m):
+    now = time.time()
+    agents = []
+    for i, aid in enumerate(m["order"], 1):
+        det = m["details"].get(aid, {})
+        running = aid in m["running"]
+        lt = det.get("last_tool")
+        role = det.get("role")
+        agents.append({
+            "agentId": aid, "index": i,
+            "label": role if role and role != "—" else aid,
+            "phase": "", "state": "running" if running else "done",
+            "bucket": "running" if running else "done",
+            "type": det.get("type"), "tokens": det.get("tokens") or 0,
+            "calls": det.get("calls") or 0,
+            "lastTool": lt[0] if lt else None,
+            "lastToolSummary": lt[1] if lt else None,
+            "result": None if running else det.get("result"),
+            "promptPreview": None,
+            "activeForS": (int(now - det["start_ts"])
+                           if running and det.get("start_ts") else None)})
+    return {"live": True, "runId": m["runId"], "name": m["name"],
+            "status": "running", "startTime": None, "durationMs": None,
+            "agentCount": len(agents),
+            "totalTokens": sum(a["tokens"] for a in agents),
+            "totalToolCalls": sum(a["calls"] for a in agents),
+            "model": None, "taskId": None,
+            "lastActivityS": max(0, int(now - m["mtime"])),
+            "phases": [{"index": i + 1, "title": t, "detail": "",
+                        "total": None, "counts": None}
+                       for i, t in enumerate(m["phases"])],
+            "logs": [], "agents": agents, "result": None}
+
+
+def _final_run_payload(j, path):
+    d = ws.run_to_dict(j, path)
+    agents = [{"agentId": a["agentId"], "index": a["index"],
+               "label": a["label"], "phase": a["phase"] or "",
+               "state": a["state"], "bucket": a["bucket"],
+               "type": a.get("model"), "tokens": a.get("tokens") or 0,
+               "calls": a.get("toolCalls") or 0,
+               "lastTool": a.get("lastToolName"),
+               "lastToolSummary": a.get("lastToolSummary"),
+               "result": a.get("resultPreview"),
+               "promptPreview": a.get("promptPreview"), "activeForS": None}
+              for a in d["agents"]]
+    phases = [{"index": ph["index"], "title": ph["title"],
+               "detail": ph["detail"], "total": ph["total"],
+               "counts": ph["counts"]} for ph in d["phaseProgress"]]
+    return {"live": False, "runId": d["runId"], "name": d["workflowName"],
+            "status": d["status"], "startTime": d["startTime"],
+            "durationMs": d["durationMs"], "agentCount": d["agentCount"],
+            "totalTokens": d["totalTokens"],
+            "totalToolCalls": d["totalToolCalls"],
+            "model": j.get("defaultModel"), "taskId": j.get("taskId"),
+            "lastActivityS": None, "phases": phases,
+            "logs": d["logs"] or [], "agents": agents,
+            "result": d["result"]}
+
+
+def api_run(root, window, run_id):
+    m = _find_live(root, window, run_id)
+    if m:
+        return _live_run_payload(m)
+    j, p = _find_final(root, run_id)
+    if j:
+        return _final_run_payload(j, p)
+    return None
+
+
+def api_agent(root, window, run_id, agent_id, full=False):
+    if "\\" in agent_id:
+        return None  # separador de path en Windows -> 404, no filename
+    m = _find_live(root, window, run_id)
+    if m:
+        tpath = os.path.join(m["dir"], "agent-%s.jsonl" % agent_id)
+        det = m["details"].get(agent_id, {})
+        role = det.get("role")
+        parsed = CACHE.get(tpath, full)
+        base = {"runId": run_id, "agentId": agent_id,
+                "label": role if role and role != "—" else agent_id,
+                "live": agent_id in m["running"]}
+        base.update(parsed)
+        return base
+    j, p = _find_final(root, run_id)
+    if j is None:
+        return None
+    entry = next((a for a in ws.agents_of(j)
+                  if a.get("agentId") == agent_id), None)
+    tpath = ws.agent_transcript_path(p, run_id, agent_id)
+    parsed = CACHE.get(tpath, full) if tpath else \
+        parse_transcript_full(None)  # -> error "sin transcript en disco"
+    base = {"runId": run_id, "agentId": agent_id,
+            "label": (entry or {}).get("label") or agent_id, "live": False}
+    base.update(parsed)
+    if base["prompt"] is None and entry:
+        base["prompt"] = entry.get("promptPreview")
+    return base
+
+
+PAGE = r"""<!doctype html>
+<html lang="es"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>workflow-web</title>
+<style>
+:root{--bg:#0b0e14;--panel:#141a26;--panel2:#1b2333;--line:#232d42;
+--text:#d8dee9;--dim:#8b94a7;--green:#4ade80;--blue:#60a5fa;--red:#f87171;
+--amber:#fbbf24;--mono:ui-monospace,'Cascadia Code',Consolas,monospace}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);
+font:14px/1.5 system-ui,'Segoe UI',sans-serif}
+a{color:var(--blue);text-decoration:none}a:hover{text-decoration:underline}
+header{position:sticky;top:0;z-index:9;display:flex;align-items:center;gap:12px;
+padding:10px 18px;background:var(--panel);border-bottom:1px solid var(--line)}
+header .logo{font-weight:700;color:var(--text)}
+header .crumb{color:var(--dim);font-family:var(--mono);font-size:12px;
+overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+main{max-width:1200px;margin:0 auto;padding:18px}
+h2{font-size:16px;margin:18px 0 10px}h3{font-size:13px;color:var(--dim);
+margin:16px 0 6px;text-transform:uppercase;letter-spacing:.06em}
+.dim{color:var(--dim)}.mono{font-family:var(--mono);font-size:12px}
+.err{color:var(--red)}
+.dot{display:inline-block;width:9px;height:9px;border-radius:50%;
+background:var(--dim);flex:none}
+.dot-run{background:var(--green)}.dot-ok{background:var(--blue)}
+.dot-err{background:var(--red)}.dot-dim{background:var(--dim)}
+.pulse{animation:pu 1.2s ease-in-out infinite}
+@keyframes pu{50%{opacity:.25}}
+.cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));
+gap:12px}
+.card{display:block;background:var(--panel);border:1px solid var(--line);
+border-radius:10px;padding:14px;color:var(--text)}
+.card:hover{border-color:var(--blue);text-decoration:none}
+.card.live{border-left:3px solid var(--green)}
+.cardhead{display:flex;align-items:center;gap:8px;margin-bottom:6px}
+.cardmeta{font-size:13px}
+.phasechips{margin-top:8px;display:flex;flex-wrap:wrap;gap:6px}
+.phasechips span{background:var(--panel2);border-radius:99px;padding:1px 10px;
+font-size:11px;color:var(--dim)}
+table{width:100%;border-collapse:collapse;background:var(--panel);
+border:1px solid var(--line);border-radius:10px;overflow:hidden}
+th,td{padding:7px 10px;text-align:left;border-bottom:1px solid var(--line);
+font-size:13px}
+th{color:var(--dim);font-weight:600;font-size:11px;text-transform:uppercase;
+letter-spacing:.05em}
+tbody tr{cursor:pointer}tbody tr:hover{background:var(--panel2)}
+td.num{text-align:right;font-family:var(--mono);font-size:12px}
+.runhead h2{display:flex;align-items:center;gap:10px;margin:6px 0}
+.stats{display:flex;gap:14px;color:var(--dim);font-size:13px;flex-wrap:wrap}
+.stepper{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:14px 0;
+padding:10px;background:var(--panel);border:1px solid var(--line);
+border-radius:10px}
+.phase{display:flex;align-items:center;gap:7px;padding:4px 12px;
+border-radius:99px;background:var(--panel2);font-size:13px}
+.phase .phnum{color:var(--dim);font-family:var(--mono);font-size:11px}
+.ph-run{outline:1px solid var(--green)}.ph-done{outline:1px solid var(--blue)}
+.ph-part{outline:1px dashed var(--blue)}
+.arrow{color:var(--dim)}
+.arow{display:flex;align-items:center;gap:10px;padding:8px 12px;margin:4px 0;
+background:var(--panel);border:1px solid var(--line);border-radius:8px;
+color:var(--text);font-size:13px}
+.arow:hover{border-color:var(--blue);text-decoration:none}
+.arow .aid{color:var(--dim)}.arow .grow{flex:1;overflow:hidden;
+text-overflow:ellipsis;white-space:nowrap}
+.badge{background:var(--panel2);border-radius:5px;padding:0 7px;font-size:11px;
+color:var(--dim);font-family:var(--mono)}
+.logs li{color:var(--dim);font-size:13px}
+details{background:var(--panel);border:1px solid var(--line);border-radius:8px;
+padding:6px 10px;margin:6px 0}
+details summary{cursor:pointer;color:var(--dim);font-size:12px}
+details pre{margin:8px 0 2px;white-space:pre-wrap;word-break:break-word;
+font-family:var(--mono);font-size:12px;color:var(--text);max-height:480px;
+overflow:auto}
+.agenthead{display:flex;align-items:center;gap:10px;flex-wrap:wrap;
+padding:10px 0;border-bottom:1px solid var(--line);margin-bottom:10px}
+.events{display:flex;flex-direction:column;gap:2px}
+.ev{padding:5px 8px;border-radius:6px;font-size:13px}
+.ev .ts{color:var(--dim);font-family:var(--mono);font-size:11px;
+margin-right:8px}
+.ev .delta{color:var(--dim);font-size:10px;margin-right:8px}
+.ev-tool code.tool{color:var(--amber);font-family:var(--mono)}
+.ev-res{margin-left:22px}.ev-res details{margin:2px 0}
+.ev-text .bubble{background:var(--panel);border:1px solid var(--line);
+border-left:3px solid var(--blue);border-radius:8px;padding:8px 12px;
+margin:4px 0;white-space:pre-wrap;word-break:break-word}
+label.chk{display:flex;gap:5px;align-items:center;font-size:12px;
+color:var(--dim);margin-left:auto}
+</style></head><body>
+<header><a class="logo" href="#/">⚙ workflow-web</a>
+<span class="crumb" id="crumb"></span></header>
+<main id="app"><p class="dim">cargando…</p></main>
+<script>
+const POLL=2000;
+let lastBody=null,timer=null,ascChecked=true;
+const $=s=>document.querySelector(s);
+const esc=s=>(s==null?"":String(s)).replace(/[&<>"']/g,
+ c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const fmtTok=n=>!n?"0":(n>=1000?(n/1000).toFixed(1)+"k":String(n));
+const fmtDur=ms=>{if(!ms)return"—";let s=Math.floor(ms/1000),
+ h=Math.floor(s/3600),m=Math.floor(s%3600/60),x=s%60;
+ return h?h+"h"+String(m).padStart(2,"0")+"m":m?m+"m"+
+ String(x).padStart(2,"0")+"s":x+"s"};
+const fmtTs=iso=>iso?new Date(iso).toLocaleTimeString():"—";
+const ago=s=>s==null?"—":(s<90?s+"s":Math.floor(s/60)+"m"+
+ String(s%60).padStart(2,"0")+"s");
+const dotOf=st=>st==="running"?"dot-run":(st==="completed"?"dot-ok":
+ (["aborted","failed","cancelled","error","killed"].includes(st)?
+  "dot-err":"dot-dim"));
+function route(){const h=location.hash||"#/";let m;
+ if(m=h.match(/^#\/run\/([^/]+)\/agent\/(.+)$/))
+  return{v:"agent",run:m[1],agent:m[2]};
+ if(m=h.match(/^#\/run\/(.+)$/))return{v:"run",run:m[1]};
+ return{v:"dash"}}
+function apiFor(r){return r.v==="agent"?
+ "/api/run/"+r.run+"/agent/"+r.agent:
+ r.v==="run"?"/api/run/"+r.run:"/api/index"}
+async function tick(){clearTimeout(timer);const r=route();let data,body;
+ try{const resp=await fetch(apiFor(r),{cache:"no-store"});
+  body=await resp.text();
+  if(!resp.ok)throw new Error("HTTP "+resp.status);
+  data=JSON.parse(body)}
+ catch(e){$("#app").innerHTML='<p class="err">⚠ '+esc(e.message)+
+  ' — ¿servidor parado?</p>';timer=setTimeout(tick,POLL);return}
+ if(body!==lastBody){lastBody=body;render(r,data)}
+ if(r.v==="dash"||data.live)timer=setTimeout(tick,POLL)}
+addEventListener("hashchange",()=>{lastBody=null;scrollTo(0,0);tick()});
+document.addEventListener("click",e=>{
+ const tr=e.target.closest("tr[data-run]");
+ if(tr)location.hash="#/run/"+tr.dataset.run});
+function render(r,data){
+ const open=new Set(Array.from(
+  document.querySelectorAll("details[open][data-id]"),d=>d.dataset.id));
+ const cb=$("#autoscroll");if(cb)ascChecked=cb.checked;
+ const nearBottom=innerHeight+scrollY>=document.body.scrollHeight-80;
+ $("#app").innerHTML=r.v==="dash"?vDash(data):
+  r.v==="run"?vRun(data):vAgent(data);
+ document.querySelectorAll("details[data-id]").forEach(d=>{
+  if(open.has(d.dataset.id))d.open=true});
+ $("#crumb").textContent=r.v==="dash"?"":
+  r.v==="run"?(data.name||r.run):
+  r.run+" · "+(data.label||r.agent);
+ if(r.v==="agent"&&data.live&&ascChecked&&nearBottom)
+  scrollTo(0,document.body.scrollHeight)}
+function vDash(d){
+ const act=d.active.map(a=>'<a class="card live" href="#/run/'+esc(a.runId)+'">'+
+  '<div class="cardhead"><span class="dot dot-run pulse"></span><strong>'+
+  esc(a.name)+'</strong></div>'+
+  '<div class="cardmeta">'+a.agents+' agentes · ✅ '+a.done+' · ▶ '+
+  a.running+' en curso</div>'+
+  '<div class="cardmeta dim">última actividad hace '+ago(a.lastActivityS)+
+  '</div>'+(a.phases.length?'<div class="phasechips">'+
+  a.phases.map(t=>'<span>'+esc(t)+'</span>').join("")+'</div>':"")+
+  '</a>').join("");
+ const rows=d.history.map(h=>'<tr data-run="'+esc(h.runId)+
+  '"><td><span class="dot '+dotOf(h.status)+'"></span> '+
+  esc(h.status)+'</td><td class="mono">'+esc(h.runId)+'</td><td>'+
+  esc(h.name)+'</td><td class="num">'+(h.agentCount??"?")+
+  '</td><td class="num">'+fmtTok(h.totalTokens)+'</td><td class="num">'+
+  fmtDur(h.durationMs)+'</td><td class="dim">'+
+  (h.startTime?new Date(h.startTime).toLocaleString():"—")+
+  '</td></tr>').join("");
+ return '<h2>▶ Activos ('+d.active.length+')</h2>'+
+  (d.active.length?'<div class="cards">'+act+'</div>':
+   '<p class="dim">ninguno ahora mismo</p>')+
+  '<h2>Histórico ('+d.history.length+')</h2>'+
+  (d.history.length?'<table><thead><tr><th>estado</th><th>run</th>'+
+   '<th>nombre</th><th>ag.</th><th>tok</th><th>duración</th>'+
+   '<th>inicio</th></tr></thead><tbody>'+rows+'</tbody></table>':
+   '<p class="dim">sin runs en disco</p>')}
+function vRun(d){
+ const stepper=d.phases.length?'<div class="stepper">'+d.phases.map(p=>{
+  const c=p.counts;let cls="",txt="";
+  if(c){const tot=p.total||0;
+   if(c.running)cls="ph-run";
+   else if(tot&&c.done+c.error+c.skipped>=tot)cls="ph-done";
+   else if(c.done||c.error)cls="ph-part";
+   txt=c.done+"/"+tot+(c.error?" ✖"+c.error:"")}
+  return '<div class="phase '+cls+'"><span class="phnum">'+p.index+
+   '</span>'+esc(p.title)+' <span class="dim">'+txt+'</span></div>'})
+  .join('<span class="arrow">→</span>')+'</div>':"";
+ const groups={};
+ d.agents.forEach(a=>{const k=a.phase||"—";
+  (groups[k]=groups[k]||[]).push(a)});
+ const agentRows=Object.entries(groups).map(([ph,list])=>
+  (ph!=="—"||Object.keys(groups).length>1?'<h3>'+esc(ph)+'</h3>':"")+
+  list.map(a=>'<a class="arow" href="#/run/'+esc(d.runId)+'/agent/'+
+   esc(a.agentId)+'"><span class="dot '+
+   (a.bucket==="running"?"dot-run pulse":a.bucket==="done"?"dot-ok":
+    a.bucket==="error"?"dot-err":"dot-dim")+'"></span>'+
+   '<span class="mono aid">'+esc(a.agentId)+'</span><strong>'+
+   esc(a.label||"")+'</strong><span class="badge">'+esc(a.type||"?")+
+   '</span><span class="dim">'+(a.calls??"?")+' calls · '+
+   fmtTok(a.tokens)+' tok</span><span class="dim grow">'+
+   (a.bucket==="running"?"→ "+esc(a.lastTool||"—")+" · "+
+    esc(a.lastToolSummary||""):esc(a.result||a.lastToolSummary||""))+
+   '</span>'+(a.activeForS!=null?'<span class="dim">'+
+   ago(a.activeForS)+'</span>':"")+'</a>').join("")).join("");
+ return '<div class="runhead"><a href="#/">← workflows</a>'+
+  '<h2><span class="dot '+dotOf(d.status)+(d.live?" pulse":"")+
+  '"></span> '+esc(d.name)+' <span class="dim">'+esc(d.status)+
+  '</span></h2><div class="stats"><span>'+(d.agentCount??"?")+
+  ' agentes</span><span>'+fmtTok(d.totalTokens)+' tok</span><span>'+
+  (d.totalToolCalls??"?")+' tool-calls</span><span>'+
+  fmtDur(d.durationMs)+'</span>'+
+  (d.model?'<span class="mono">'+esc(d.model)+'</span>':"")+
+  (d.lastActivityS!=null?'<span>últ. act. hace '+
+   ago(d.lastActivityS)+'</span>':"")+'</div></div>'+stepper+agentRows+
+  (d.logs&&d.logs.length?'<h3>Narrador</h3><ul class="logs">'+
+   d.logs.map(l=>'<li>'+esc(l)+'</li>').join("")+'</ul>':"")+
+  (d.result!=null?'<details data-id="result"><summary>🎯 Resultado '+
+   'final</summary><pre>'+esc(JSON.stringify(d.result,null,2))+
+   '</pre></details>':"")}
+function vAgent(d){
+ const head='<div class="agenthead"><a href="#/run/'+esc(d.runId)+
+  '">← run</a><strong class="mono">'+esc(d.agentId)+
+  '</strong><span class="badge">'+esc(d.agentType||"?")+'</span>'+
+  (d.live?'<span class="dot dot-run pulse"></span> en curso':"")+
+  '<span class="dim">'+fmtTok(d.outTokens)+' tok out · '+
+  d.events.filter(e=>e.kind==="tool_use").length+' tool calls</span>'+
+  '<label class="chk"><input type="checkbox" id="autoscroll"'+
+  (ascChecked?" checked":"")+'> auto-scroll</label></div>';
+ if(d.error)return head+'<p class="err">⚠ '+esc(d.error)+'</p>'+
+  (d.prompt?'<details data-id="prompt" open><summary>📋 tarea '+
+   'asignada</summary><pre>'+esc(d.prompt)+'</pre></details>':"");
+ const ev=d.events.map((e,i)=>{
+  const prev=d.events[i-1];
+  const delta=prev&&e.ts&&prev.ts?
+   "+"+((new Date(e.ts)-new Date(prev.ts))/1000).toFixed(1)+"s":"";
+  if(e.kind==="prompt")return '<details class="ev" data-id="p'+e.i+
+   '"><summary>📋 tarea asignada'+(e.truncated?" (truncada)":"")+
+   '</summary><pre>'+esc(e.text)+'</pre></details>';
+  if(e.kind==="tool_use")return '<div class="ev ev-tool">'+
+   '<span class="ts">'+fmtTs(e.ts)+'</span><span class="delta">'+delta+
+   '</span><code class="tool">'+esc(e.tool)+'</code> <span class="dim">'+
+   esc(e.inputSummary||"")+'</span>'+
+   (e.inputJson?'<details data-id="in'+e.i+'"><summary>args'+
+    (e.truncated?" (truncados)":"")+'</summary><pre>'+esc(e.inputJson)+
+    '</pre></details>':"")+'</div>';
+  if(e.kind==="tool_result")return '<div class="ev ev-res">'+
+   '<details data-id="out'+e.i+'"><summary>↳ resultado'+
+   (e.tool?" de "+esc(e.tool):"")+(e.truncated?
+    ' (truncado — <a href="'+esc(apiFor(route()))+'?full=1" target='+
+    '"_blank">JSON completo</a>)':"")+'</summary><pre>'+esc(e.output)+
+   '</pre></details></div>';
+  return '<div class="ev ev-text"><span class="ts">'+fmtTs(e.ts)+
+   '</span><span class="delta">'+delta+'</span>'+
+   '<div class="bubble">'+esc(e.text)+'</div></div>'}).join("");
+ return head+'<div class="events">'+ev+'</div>'}
+tick();
+</script></body></html>"""
+
+
+class ApiHandler(BaseHTTPRequestHandler):
+    root = ws.DEFAULT_ROOT
+    window = ws.ACTIVE_WINDOW_SEC
+    server_version = "workflow-web/" + VERSION
+
+    def log_message(self, fmt, *args):  # sin ruido en stdout
+        pass
+
+    def _json(self, obj, code=200):
+        body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _host_ok(self):
+        host = (self.headers.get("Host") or "").split(":")[0].lower()
+        return host in ("127.0.0.1", "localhost")
+
+    def do_GET(self):
+        if not self._host_ok():
+            return self._json({"error": "host no permitido"}, 403)
+        path, _, query = self.path.partition("?")
+        qs = urllib.parse.parse_qs(query)
+        full = qs.get("full", ["0"])[0] in ("1", "true")
+        if path == "/" or path == "/index.html":
+            body = PAGE.encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        if path == "/api/health":
+            return self._json({"ok": True, "version": VERSION,
+                               "root": self.root})
+        if path == "/api/index":
+            return self._json(api_index(self.root, self.window))
+        m = re.match(r"^/api/run/([^/]+)/agent/([^/]+)$", path)
+        if m:
+            payload = api_agent(self.root, self.window,
+                                m.group(1), m.group(2), full)
+            if payload is None:
+                return self._json({"error": "run desconocido"}, 404)
+            return self._json(payload)
+        m = re.match(r"^/api/run/([^/]+)$", path)
+        if m:
+            payload = api_run(self.root, self.window, m.group(1))
+            if payload is None:
+                return self._json({"error": "run desconocido"}, 404)
+            return self._json(payload)
+        return self._json({"error": "ruta desconocida: %s" % path}, 404)
+
+    def do_POST(self):
+        if not self._host_ok():
+            return self._json({"error": "host no permitido"}, 403)
+        if self.path == "/api/shutdown":
+            self._json({"ok": True})
+            threading.Thread(target=self.server.shutdown,
+                             daemon=True).start()
+            return
+        return self._json({"error": "ruta desconocida"}, 404)
+
+
+def _health_at(base):
+    """dict del /api/health o None si no responde."""
+    try:
+        with urllib.request.urlopen(base + "/api/health", timeout=1) as r:
+            return json.loads(r.read().decode("utf-8"))
+    except Exception:
+        return None
+
+
+def _health(port):
+    return _health_at("http://127.0.0.1:%d" % port)
+
+
+def make_server(root, port=DEFAULT_PORT, window=ws.ACTIVE_WINDOW_SEC):
+    handler = type("Handler", (ApiHandler,),
+                   {"root": root, "window": window})
+    return ThreadingHTTPServer(("127.0.0.1", port), handler)
+
+
+def main():
+    ap = argparse.ArgumentParser(
+        description="Monitor web de los workflows de Claude Code.")
+    ap.add_argument("action", nargs="?", choices=["stop"],
+                    help="'stop' = parar el servidor")
+    ap.add_argument("--port", type=int, default=DEFAULT_PORT)
+    ap.add_argument("--root", default=ws.DEFAULT_ROOT,
+                    help="dir de proyectos (def: ~/.claude/projects)")
+    ap.add_argument("--active-window", type=int,
+                    default=ws.ACTIVE_WINDOW_SEC, dest="active_window")
+    ap.add_argument("--ensure", action="store_true",
+                    help="arranca en background si no corre ya; imprime URL")
+    ap.add_argument("--stop", action="store_true")
+    ap.add_argument("--ensure-tries", type=int, default=50,
+                    help=argparse.SUPPRESS)
+    args = ap.parse_args()
+    url = "http://127.0.0.1:%d" % args.port
+
+    if args.stop or args.action == "stop":
+        if _health(args.port) is None:
+            print("workflow-web: no hay servidor en %s" % url)
+            return
+        try:
+            req = urllib.request.Request(url + "/api/shutdown",
+                                         data=b"", method="POST")
+            urllib.request.urlopen(req, timeout=2).read()
+        except Exception as exc:
+            print("workflow-web: no se pudo parar (%s): %s" % (url, exc))
+            sys.exit(1)
+        print("workflow-web: servidor parado (%s)" % url)
+        return
+
+    if args.ensure:
+        if _health(args.port):
+            print("workflow-web ya está corriendo: %s" % url)
+            return
+        cmd = [sys.executable, os.path.abspath(__file__),
+               "--port", str(args.port), "--root", args.root,
+               "--active-window", str(args.active_window)]
+        kw = {"stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL,
+              "stdin": subprocess.DEVNULL, "close_fds": True}
+        if os.name == "nt":
+            # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
+            kw["creationflags"] = 0x00000008 | 0x00000200
+        else:
+            kw["start_new_session"] = True
+        subprocess.Popen(cmd, **kw)
+        for _ in range(args.ensure_tries):
+            if _health(args.port):
+                print("workflow-web arrancado: %s" % url)
+                return
+            time.sleep(0.1)
+        print("workflow-web: ERROR — el servidor no respondió en %s "
+              "(¿puerto ocupado? ¿python sin permisos?)" % url)
+        sys.exit(1)
+
+    srv = make_server(args.root, args.port, args.active_window)
+    print("workflow-web escuchando en %s" % url)
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == "__main__":
+    main()

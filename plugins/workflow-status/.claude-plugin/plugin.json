@@ -1,7 +1,7 @@
 {
   "name": "workflow-status",
-  "description": "Inspecciona el estado de los workflows del Workflow tool de Claude Code (lee los journals wf_*.json y los transcripts de subagentes). Reporta progreso por fase, tareas terminadas, qué queda, qué se está haciendo y el journal del agente en curso, con tipo/duración/carga por agente. Comandos: /workflow-status:active, :list, :all, :run, :agent.",
-  "version": "0.3.0",
+  "description": "Inspecciona el estado de los workflows del Workflow tool de Claude Code (lee los journals wf_*.json y los transcripts de subagentes). Reporta progreso por fase, tareas terminadas, qué queda, qué se está haciendo y el journal del agente en curso, con tipo/duración/carga por agente. Comandos: /workflow-status:active, :list, :all, :run, :agent, :web.",
+  "version": "0.4.0",
   "author": {
     "name": "Ignacio J. Ortega",
     "email": "nacho@apache.org"

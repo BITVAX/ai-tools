@@ -2,7 +2,8 @@
 
 Plugin de Claude Code para **inspeccionar el estado de los workflows** lanzados
 con el `Workflow` tool (multi-agente). Aporta los comandos
-**`/workflow-status:active`**, **`:list`**, **`:all`**, **`:run`** y **`:agent`**.
+**`/workflow-status:active`**, **`:list`**, **`:all`**, **`:run`**, **`:agent`**
+y **`:web`**.
 
 ## Qué muestra
 
@@ -56,6 +57,21 @@ El script subyacente también es ejecutable directamente (acepta los flags
 python3 scripts/workflow-status.py --markdown --list
 python3 scripts/workflow-status.py --json --run <id>      # salida machine-readable
 ```
+
+### `/workflow-status:web` — monitor en el navegador
+
+Servidor web local (stdlib, sin dependencias) con dashboard en vivo:
+runs activos e históricos, fases, agentes y el transcript completo de cada
+agente (tools, argumentos, resultados y textos), refrescado cada 2 s.
+
+- `/workflow-status:web` — arranca (o reutiliza) el servidor y da la URL
+  (por defecto `http://127.0.0.1:8377`).
+- `/workflow-status:web stop` — lo para.
+- `/workflow-status:web --port 9000 --root /otro/projects` — puerto/datos
+  alternativos.
+
+También se puede lanzar a mano:
+`python3 scripts/workflow-web.py` (foreground) o `--ensure` (background).
 
 ## Cómo funciona (origen de datos)
 
