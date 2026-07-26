@@ -1,4 +1,10 @@
-"""Tests de los endpoints HTTP de workflow-web."""
+"""Tests de los endpoints HTTP de workflow-web.
+
+Aparte del contrato de cada ruta, aquí se fija lo que la API NO puede fingir:
+el prompt y el reloj de un run vivo salen del transcript (única fuente mientras
+no hay journal final), un uid nunca se disfraza de nombre ni de etiqueta, y de
+una tool se enseña su 'description' —prosa para humanos— antes que el comando.
+"""
 import json
 import os
 import tempfile
@@ -6,6 +12,39 @@ import time
 import unittest
 
 import fixtures
+
+
+PROJ = "-home-user-proj"
+# Una tool con 'description': la frase es para humanos, el comando no.
+BASH_CMD = 'cd "C:/Users/nacho/git/ai-tools" && git status --short'
+BASH_DESC = "Confirm worktree and git state"
+EARLY_TS = "2026-07-23T09:00:00.000Z"     # una hora antes que fixtures.TS
+
+
+def write(path, text):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write(text)
+
+
+def live_dir(root, run_id="wf_live01", session="sess-bbb"):
+    return os.path.join(root, PROJ, session, "subagents", "workflows", run_id)
+
+
+def user_rec(agent_id, text, ts=None):
+    rec = {"type": "user", "agentId": agent_id,
+           "message": {"role": "user", "content": text}}
+    if ts:
+        rec["timestamp"] = ts
+    return rec
+
+
+def tool_rec(agent_id, tid, name, inp, ts):
+    return {"type": "assistant", "agentId": agent_id,
+            "message": {"usage": {"output_tokens": 10},
+                        "content": [{"type": "tool_use", "id": tid,
+                                     "name": name, "input": inp}]},
+            "timestamp": ts}
 
 
 class ApiTestCase(unittest.TestCase):
@@ -274,6 +313,212 @@ class TestScript(ApiTestCase):
     def test_script_is_not_in_the_polled_run_payload(self):
         for path in ("/api/run/wf_live01", "/api/run/wf_final01"):
             self.assertNotIn("source", self.get(path))
+
+
+class TestToolSummaryEndToEnd(ApiTestCase):
+    """Lo que se enseña de una tool es su 'description' cuando la trae: es la
+    frase que el agente escribió para humanos, no el argumento en crudo. Y el
+    argumento no se pierde: sigue entero en los args del evento."""
+
+    def setUp(self):
+        super(TestToolSummaryEndToEnd, self).setUp()
+        write(os.path.join(live_dir(self.root), "agent-alive2.jsonl"),
+              fixtures.jl(
+                  user_rec("alive2", "ROLE: revisor\nRevisa X",
+                           fixtures.TS.format(0)),
+                  tool_rec("alive2", "t1", "Read", {"file_path": "/tmp/a.py"},
+                           fixtures.TS.format(1)),
+                  tool_rec("alive2", "t2", "Bash",
+                           {"command": BASH_CMD, "description": BASH_DESC},
+                           fixtures.TS.format(3))))
+
+    def test_last_tool_summary_is_the_description_not_the_command(self):
+        by_id = {a["agentId"]: a
+                 for a in self.get("/api/run/wf_live01")["agents"]}
+        a = by_id["alive2"]
+        self.assertEqual(a["lastTool"], "Bash")
+        self.assertEqual(a["lastToolSummary"], BASH_DESC)
+        self.assertNotIn("command=", a["lastToolSummary"])
+        self.assertNotIn("git status", a["lastToolSummary"])
+
+    def test_event_summary_is_the_description_and_the_command_survives(self):
+        uses = [e for e in self.get("/api/run/wf_live01/agent/alive2")["events"]
+                if e["kind"] == "tool_use"]
+        self.assertEqual([e["tool"] for e in uses], ["Read", "Bash"])
+        self.assertEqual(uses[1]["inputSummary"], BASH_DESC)
+        # el comando no desaparece: sigue en los args desplegables
+        self.assertIn("git status --short", uses[1]["inputJson"])
+
+    def test_tools_without_description_keep_their_argument(self):
+        # Read/Grep no definen 'description' -> se sigue viendo la ruta
+        uses = [e for e in
+                self.get("/api/run/wf_final01/agent/afinal1")["events"]
+                if e["kind"] == "tool_use"]
+        self.assertEqual([e["inputSummary"] for e in uses],
+                         ["/tmp/f0.py", "/tmp/f1.py"])
+        self.assertEqual(self.get("/api/run/wf_live01/agent/alive2")
+                         ["events"][1]["inputSummary"], "/tmp/a.py")
+
+
+class TestLivePrompts(ApiTestCase):
+    """El prompt de un agente vivo sólo existe en su transcript (no hay journal
+    final que lo traiga), y la etiqueta no finge ser un nombre."""
+
+    def test_prompt_preview_is_one_line_and_capped(self):
+        long_prompt = "PROJECT: ai-tools\n" + "\n".join(
+            "  línea %d con relleno de sobra" % i for i in range(40))
+        write(os.path.join(live_dir(self.root), "agent-alive2.jsonl"),
+              fixtures.jl(user_rec("alive2", long_prompt,
+                                   fixtures.TS.format(0))))
+        p = {a["agentId"]: a for a in
+             self.get("/api/run/wf_live01")["agents"]}["alive2"]["promptPreview"]
+        self.assertTrue(p.startswith("PROJECT: ai-tools línea 0"), p)
+        self.assertNotIn("\n", p)
+        self.assertEqual(len(p), self.web.ws.PROMPT_PREVIEW_CHARS)
+        self.assertTrue(p.endswith("…"))
+
+    def test_without_role_the_label_is_null_and_never_the_uid(self):
+        for aid in ("alive1", "alive2"):
+            write(os.path.join(live_dir(self.root), "agent-%s.jsonl" % aid),
+                  fixtures.jl(user_rec(aid, "PROJECT: ai-tools\n  Haz X",
+                                       fixtures.TS.format(0))))
+        for a in self.get("/api/run/wf_live01")["agents"]:
+            self.assertIsNone(a["label"], a["agentId"])
+            self.assertNotEqual(a["label"], a["agentId"])
+            self.assertEqual(a["promptPreview"], "PROJECT: ai-tools Haz X")
+        for aid in ("alive1", "alive2"):
+            d = self.get("/api/run/wf_live01/agent/%s" % aid)
+            self.assertIsNone(d["label"])
+            self.assertEqual(d["agentId"], aid)
+
+    def test_illegible_transcript_gives_no_prompt_and_no_label(self):
+        # agente con 'started' en el journal vivo pero transcript corrupto:
+        # ni prompt ni rol inventados, y el run sigue contestando
+        with open(os.path.join(live_dir(self.root), "journal.jsonl"),
+                  "a", encoding="utf-8") as fh:
+            fh.write(fixtures.jl({"type": "started", "key": "k3",
+                                  "agentId": "abroken"}))
+        d = self.get("/api/run/wf_live01")
+        by_id = {a["agentId"]: a for a in d["agents"]}
+        self.assertIn("abroken", by_id)
+        self.assertIsNone(by_id["abroken"]["promptPreview"])
+        self.assertIsNone(by_id["abroken"]["label"])
+        self.assertIsNotNone(d["elapsedS"])   # los otros dos sí tienen reloj
+
+    def test_final_run_agents_carry_the_prompt_of_the_journal(self):
+        d = self.get("/api/run/wf_final01")
+        self.assertEqual([a["promptPreview"] for a in d["agents"]],
+                         ["Busca bugs", "Verifica"])
+
+    def test_agent_without_transcript_falls_back_to_the_journal_prompt(self):
+        d = self.get("/api/run/wf_final01/agent/afinal2")
+        self.assertIn("sin transcript", d["error"])   # HTTP 200
+        self.assertEqual(d["prompt"], "Verifica")
+
+
+class TestLabelParity(ApiTestCase):
+    """La etiqueta vale lo mismo en la fila del run que en la cabecera de su
+    transcript: si el journal no aporta más que el uid, es null en las dos."""
+
+    def journal_with_label(self, label):
+        write(os.path.join(self.root, PROJ, "sess-aaa", "workflows",
+                           "wf_lab01.json"),
+              json.dumps({"runId": "wf_lab01", "workflowName": "labels",
+                          "status": "completed", "startTime": 1753254000000,
+                          "agentCount": 1, "workflowProgress": [
+                              {"type": "workflow_agent", "index": 1,
+                               "agentId": "alab1", "label": label,
+                               "state": "completed",
+                               "promptPreview": "Haz X"}]},
+                         ensure_ascii=False))
+
+    def labels(self):
+        return (self.get("/api/run/wf_lab01")["agents"][0]["label"],
+                self.get("/api/run/wf_lab01/agent/alab1")["label"])
+
+    def test_label_equal_to_the_agent_id_is_no_label_in_either_view(self):
+        self.journal_with_label("alab1")
+        self.assertEqual(self.labels(), (None, None))
+
+    def test_empty_label_is_null_not_empty_string(self):
+        self.journal_with_label("")
+        self.assertEqual(self.labels(), (None, None))
+
+    def test_missing_label_is_null(self):
+        self.journal_with_label(None)
+        self.assertEqual(self.labels(), (None, None))
+
+    def test_a_real_label_survives_in_both_views(self):
+        self.journal_with_label("review:bugs")
+        self.assertEqual(self.labels(), ("review:bugs", "review:bugs"))
+
+
+class TestElapsedClock(ApiTestCase):
+    """El reloj de un run vivo son los transcripts de sus agentes: ni el mtime
+    del journal ni una duración final que todavía no existe."""
+
+    def test_elapsed_starts_at_the_earliest_agent(self):
+        before = self.get("/api/run/wf_live01")["elapsedS"]
+        write(os.path.join(live_dir(self.root), "agent-alive2.jsonl"),
+              fixtures.jl(user_rec("alive2", "PROJECT: x", EARLY_TS)))
+        after = self.get("/api/run/wf_live01")["elapsedS"]
+        self.assertAlmostEqual(after - before, 3600, delta=5)
+
+    def test_elapsed_is_not_the_journal_mtime(self):
+        d = self.get("/api/run/wf_live01")
+        self.assertLess(d["lastActivityS"], 60)    # journal recién escrito
+        self.assertGreater(d["elapsedS"], 3600)    # transcripts del 23-jul
+
+    def test_live_run_without_dated_transcripts_has_no_clock(self):
+        run = live_dir(self.root, "wf_live02", "sess-ddd")
+        write(os.path.join(run, "journal.jsonl"),
+              fixtures.jl({"type": "started", "key": "k1",
+                           "agentId": "amudo"}))
+        write(os.path.join(run, "agent-amudo.jsonl"),
+              fixtures.jl(user_rec("amudo", "PROJECT: sin fechas")))
+        d = self.get("/api/run/wf_live02")
+        self.assertTrue(d["live"])
+        self.assertIsNone(d["elapsedS"])       # sin fechas no se inventa
+        self.assertIsNone(d["durationMs"])
+        self.assertEqual(d["agents"][0]["promptPreview"], "PROJECT: sin fechas")
+        card = next(a for a in self.get("/api/index")["active"]
+                    if a["runId"] == "wf_live02")
+        self.assertIsNone(card["elapsedS"])
+        self.assertLess(card["lastActivityS"], 60)
+
+
+class TestNameFlagParity(ApiTestCase):
+    """hasName dice lo mismo en el índice, en el run y en su script."""
+
+    def views(self, run_id):
+        return (next(a for a in self.get("/api/index")["active"]
+                     if a["runId"] == run_id),
+                self.get("/api/run/" + run_id),
+                self.get("/api/run/%s/script" % run_id))
+
+    def test_a_named_run_is_flagged_in_every_view(self):
+        for d in self.views("wf_live01"):
+            self.assertEqual(d["name"], "live-audit")
+            self.assertTrue(d["hasName"])
+
+    def test_a_run_without_script_is_flagged_in_every_view(self):
+        os.remove(os.path.join(self.root, PROJ, "sess-bbb", "workflows",
+                               "scripts", "wf-x-wf_live01.js"))
+        for d in self.views("wf_live01"):
+            self.assertEqual(d["name"], "wf_live01")   # pintable, de relleno
+            self.assertFalse(d["hasName"])
+
+    def test_workflow_name_equal_to_the_run_id_is_not_a_name(self):
+        write(os.path.join(self.root, PROJ, "sess-aaa", "workflows",
+                           "wf_eq01.json"),
+              json.dumps({"runId": "wf_eq01", "workflowName": "wf_eq01",
+                          "status": "completed", "startTime": 1753250001000,
+                          "workflowProgress": []}))
+        row = next(h for h in self.get("/api/index")["history"]
+                   if h["runId"] == "wf_eq01")
+        self.assertEqual(row["name"], "wf_eq01")
+        self.assertFalse(row["hasName"])
+        self.assertFalse(self.get("/api/run/wf_eq01")["hasName"])
 
 
 class TestShutdown(ApiTestCase):

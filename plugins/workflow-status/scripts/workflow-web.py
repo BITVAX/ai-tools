@@ -203,6 +203,21 @@ def _name_fields(name, run_id):
     return (name if real else run_id), real
 
 
+def _agent_label(label, agent_id):
+    """Etiqueta pintable de un agente, o None si no dice nada que el uid no diga.
+
+    Misma honestidad que con el nombre del run: cuando no hay label —o el label
+    ES el propio agentId— devolvemos None para que la vista pinte el uid UNA
+    vez, en vez de repetirlo a los dos lados como si fuera un nombre. Se aplica
+    en los cuatro sitios que publican una etiqueta (run vivo, run final y sus
+    dos vistas de agente) para que las dos vistas del MISMO agente no
+    discrepen.
+    """
+    if not label or label == agent_id:
+        return None
+    return label
+
+
 def _live_session_dir(m):
     """<sesión> de un run vivo: m['dir'] es <sesión>/subagents/workflows/<runId>."""
     return os.path.dirname(os.path.dirname(os.path.dirname(m["dir"])))
@@ -285,7 +300,7 @@ def _live_run_payload(m):
         lt = det.get("last_tool")
         agents.append({
             "agentId": aid, "index": i,
-            "label": det.get("role") or None,
+            "label": _agent_label(det.get("role"), aid),
             "phase": "", "state": "running" if running else "done",
             "bucket": "running" if running else "done",
             "type": det.get("type"), "tokens": det.get("tokens") or 0,
@@ -315,7 +330,8 @@ def _live_run_payload(m):
 def _final_run_payload(j, path):
     d = ws.run_to_dict(j, path)
     agents = [{"agentId": a["agentId"], "index": a["index"],
-               "label": a["label"], "phase": a["phase"] or "",
+               "label": _agent_label(a["label"], a["agentId"]),
+               "phase": a["phase"] or "",
                "state": a["state"], "bucket": a["bucket"],
                "type": a.get("model"), "tokens": a.get("tokens") or 0,
                "calls": a.get("toolCalls") or 0,
@@ -362,7 +378,7 @@ def api_agent(root, window, run_id, agent_id, full=False):
         det = m["details"].get(agent_id, {})
         parsed = CACHE.get(tpath, full)
         base = {"runId": run_id, "agentId": agent_id,
-                "label": det.get("role") or None,
+                "label": _agent_label(det.get("role"), agent_id),
                 "live": agent_id in m["running"]}
         base.update(parsed)
         return base
@@ -375,7 +391,8 @@ def api_agent(root, window, run_id, agent_id, full=False):
     parsed = CACHE.get(tpath, full) if tpath else \
         parse_transcript_full(None)  # -> error "sin transcript en disco"
     base = {"runId": run_id, "agentId": agent_id,
-            "label": (entry or {}).get("label") or None, "live": False}
+            "label": _agent_label((entry or {}).get("label"), agent_id),
+            "live": False}
     base.update(parsed)
     if base["prompt"] is None and entry:
         base["prompt"] = entry.get("promptPreview")
