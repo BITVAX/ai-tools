@@ -138,6 +138,80 @@ def build_tree(root):
     return root
 
 
+# .js persistido realista: mismo formato que los de ~/.claude/projects
+# (export const meta con name/description/phases + plantillas y comentarios).
+# Lleva acentos, flechas y un emoji a propósito: el endpoint lo sirve dentro de
+# un JSON y el round-trip por UTF-8 tiene que ser exacto.
+FINAL_SCRIPT_NAME = "review-changes-2-wf_final02.js"
+FINAL_SCRIPT_JS = """export const meta = {
+  name: 'review-changes-2',
+  description: 'Revisión por dimensiones → verificación adversarial 🔍',
+  phases: [
+    { title: 'Revisar', detail: 'una dimensión por agente' },
+    { title: 'Verificar', detail: 'sin piedad' },
+  ],
+}
+
+// El prompt va en una plantilla multilínea, como en los scripts reales.
+const PROMPT = `Eres un revisor de código.
+Busca defectos REALES; si no hay ninguno, dilo.`
+
+export default async function ({ agent, parallel, phase, log }) {
+  await phase(1)
+  const hallazgos = await parallel(
+    ['corrección', 'rendimiento'].map((dim) =>
+      agent({ prompt: PROMPT + '\\nDIMENSIÓN: ' + dim })),
+  )
+  log(`${hallazgos.length} hallazgos`)
+  return { findings: hallazgos }
+}
+"""
+
+
+def build_tree_with_scripts(root):
+    """build_tree() + un SEGUNDO run terminado (wf_final02, sess-ddd) que sí
+    conservó su script .js persistido.
+
+    Va en su propia función y no dentro de build_tree() porque el contenido
+    exacto de ese árbol ya es contrato de tests existentes (uno afirma que el
+    histórico es *exactamente* [wf_final01], otro que wf_final01 NO tiene .js),
+    así que meter el run nuevo ahí cambiaría el comportamiento de lo que ya
+    existe. Aquí el reparto queda: wf_final02 = terminado CON script,
+    wf_final01 = terminado SIN script, wf_live01 = vivo CON script (y con un
+    journal final obsoleto en otra sesión que NO tiene scripts, para que se
+    note si alguien deja de mirar la sesión viva).
+    """
+    build_tree(root)
+    proj = os.path.join(root, "-home-user-proj")
+    sd = os.path.join(proj, "sess-ddd")
+    _wj(os.path.join(sd, "workflows", "wf_final02.json"), {
+        "runId": "wf_final02", "workflowName": "review-changes-2",
+        "status": "completed", "startTime": 1753254000000,
+        "durationMs": 120000, "agentCount": 1, "totalTokens": 900,
+        "totalToolCalls": 3, "taskId": "task_2",
+        "defaultModel": "claude-fable-5", "summary": "review 2",
+        "logs": ["2 hallazgos"],
+        "phases": [{"title": "Revisar", "detail": "una dimensión por agente"}],
+        "workflowProgress": [
+            {"type": "workflow_phase", "index": 1, "title": "Revisar"},
+            {"type": "workflow_agent", "index": 1, "agentId": "adone1",
+             "label": "review:corrección", "state": "completed",
+             "phaseIndex": 1, "phaseTitle": "Revisar", "tokens": 900,
+             "toolCalls": 3, "model": "claude-fable-5",
+             "lastToolName": "Read", "lastToolSummary": "/y.py",
+             "resultPreview": "1 bug", "promptPreview": "Revisa",
+             "startedAt": 1753254000000}],
+        "result": {"confirmed": 1}})
+    _w(os.path.join(sd, "workflows", "scripts", FINAL_SCRIPT_NAME),
+       FINAL_SCRIPT_JS)
+    return root
+
+
+def script_path(root, session, name):
+    return os.path.join(root, "-home-user-proj", session,
+                        "workflows", "scripts", name)
+
+
 def start_server(web, root):
     """Servidor real en puerto efímero (0) en un thread daemon."""
     srv = web.make_server(root, port=0)
