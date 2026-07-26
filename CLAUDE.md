@@ -123,7 +123,7 @@ to break when the CLI changes:
 | File | Role |
 |------|------|
 | `workflows/wf_<runId>.json` | **Final** journal: global state + `workflowProgress[]` (one entry per agent). Written when a run *ends* (`completed`/`aborted`/`failed`). |
-| `subagents/workflows/<runId>/journal.jsonl` | **Live** journal: append-only `started`/`result` events. **These events carry NO timestamp**, and the file is only written on agent hand-offs (18 agents = 34 lines total) — so its mtime is *not* a measure of activity. It is written by the *session* that launched the run, so it **stops forever if that session changes cwd** (leaving a git worktree). It is therefore not the run's census — see below; all it still decides is who emitted `result`. |
+| `subagents/workflows/<runId>/journal.jsonl` | **Live** journal: append-only `started`/`result` events. **These events carry NO timestamp**, and the file is only written on agent hand-offs — two lines per agent at most, so `wf_26d2a35d-85c`'s 18 agents amount to 36 lines for a two-hour run — and its mtime is therefore *not* a measure of activity. It is written by the *session* that launched the run, so it **stops forever if that session changes cwd** (leaving a git worktree). It is therefore not the run's census — see below; all it still decides is who emitted `result`. |
 | `subagents/workflows/<runId>/agent-<id>.jsonl` | Per-agent tool-by-tool transcript. **The census of a live run**: one file = one agent, the id is in the filename. Each record has an ISO-8601 `timestamp` — the **only** per-agent clock. Grows every few seconds while an agent works, so its **mtime is the run's real activity signal**. `.meta.json` sidecar holds `agentType`. |
 | `workflows/scripts/*<runId>.js` | The persisted workflow script — parsed best-effort for the run `name` and phase titles. Roughly half the runs on the real tree don't have one (`hasScript`), and served raw by `/api/run/<id>/script`. |
 
@@ -136,7 +136,10 @@ from the transcript**: start = first record's `timestamp`, end = last record's
 This split is central and easy to get wrong:
 
 - **Default / `--active`** (the `/workflow-status:active` command passes *no* flag)
-  → `discover_active()` reconstructs running runs from the *live* `journal.jsonl`.
+  → `discover_active()` reconstructs running runs from
+  `subagents/workflows/<runId>/` — from the **transcripts**, not from
+  `journal.jsonl` (the journal only locates the directory and answers who
+  finished; see the census bullet below).
   A run counts as active only if the run **wrote something** within
   `ACTIVE_WINDOW_SEC` (1800s, override with `--active-window`) **and** no final
   journal exists yet — this excludes "zombie" runs killed without a final journal.
@@ -413,6 +416,34 @@ breaks both loaders silently.
   renderers, `error` in `/api/run/<id>`): an unexplained zero reads as a fact.
   `ApiHandler.do_GET`/`do_POST` wrap the dispatch and answer 500 as a last
   resort; that net is a backstop, never an excuse to skip the guard.
+- **`journal.jsonl` is not a source of truth — neither as a clock nor as a
+  census.** Two independent lies, both *measured* on the real tree, both from
+  the same root cause: the file is written by the **session** that launched the
+  run, only at agent hand-offs, and its events carry **no timestamp**.
+  - As a **clock** it is written *rarely*: two lines per agent, so
+    `wf_26d2a35d-85c` filled 36 lines in two hours of work. A run whose
+    single long agent is grinding hasn't touched it for hours — journal 3634 s
+    stale while the run wrote 2 s ago — so its mtime as "last activity" made
+    live runs vanish from `:active`.
+  - As a **census** it *freezes*. `wf_583949fc-7c3`: run born `09:43:41Z`, its
+    session's `cwd` was `…\.claude\worktrees\main-slimdown` at `09:43:17Z` and
+    `…\tb303-synth` at `09:43:46Z` — it left the worktree **5 s into the run**.
+    The journal stopped there at 500 bytes with 4 `started` / 0 `result`, while
+    **nine** agents ran to completion writing transcripts until `11:26Z`.
+    Enumerating from it painted 4 ghosts «activo 3h08m» (they had finished
+    hours earlier) and none of the 5 agents born after the freeze. Re-check it
+    yourself the same way: copy the session dir with `cp -a`, delete
+    `workflows/wf_<runId>.json`, and run with `--root`. This is not a rare
+    accident — a session entering or leaving a worktree with a workflow in
+    flight is the *normal* way this repo is developed.
+  Anything that must be **true** comes from `agent-*.jsonl`: who exists
+  (`_agent_ids_on_disk`), when anything last happened (`_fs_activity`), how long
+  each agent took, what it did. The journal keeps exactly the two things it is
+  the only witness to — who emitted `result`, and the arrival order of an agent
+  that hasn't written yet — and must never be given a third. In particular:
+  **its silence is not evidence.** A journal that stops proves its writer went
+  away, not that the run did; that is why a transcript that stops writing is
+  reported as `silent` («sin noticias hace X»), never as `done`.
 - **One clock for "last activity", read through the accessors.** Whatever
   answers "when did this run last do something" is computed once in
   `_live_activity()`, stored as `m["activity"]`, and read *only* via

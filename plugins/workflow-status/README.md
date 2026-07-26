@@ -12,26 +12,44 @@ y **`:web`**.
   (✅ completa · ▶ en curso · ⏳ pendiente · ◐ parcial).
 - **Tareas terminadas** + la acción/resultado de cada agente.
 - **Qué queda** (en cola / bloqueados) y **qué se está haciendo** (en curso).
-- **Resumen del journal** del agente en curso (traza tool-a-tool + último
+- **Resumen del transcript** del agente en curso (traza tool-a-tool + último
   texto). Si no hay ninguno vivo, resume el último agente finalizado.
 
-Funciona igual con workflows **vivos** (journal actualizándose) que
+Funciona igual con workflows **vivos** (agentes escribiendo su transcript) que
 **inactivos** (`completed` / `aborted` / `failed`).
 
 ## Uso
 
 Cada subcomando es un modo del inspector (salvo `:web`, que levanta el monitor en
 el navegador — ver más abajo). `:active` muestra **solo el/los
-workflow(s) activos en vivo** — lo que corre AHORA mismo, reconstruido del journal
-vivo; si no hay ninguno, una sola línea lo dice. El histórico queda en `:all` /
-`:list`.
+workflow(s) activos en vivo** — lo que corre AHORA mismo, reconstruido de los
+**transcripts** de sus agentes; si no hay ninguno, una sola línea lo dice. El
+histórico queda en `:all` / `:list`.
 
-En `:active`, **cada agente** (terminado o en curso) muestra su **tipo**
-(`agentType`), su **duración** (los terminados el total; los en curso el tiempo
-transcurrido), la **carga** (nº de tool-calls + out-tokens) y su **última tool /
-acción en curso**. La duración se reconstruye del transcript del agente porque el
-journal vivo no lleva timestamps. Debajo se listan las **fases** del workflow
+En `:active`, **cada agente** muestra su **tipo** (`agentType`), su **duración**
+(los terminados el total; los en curso el tiempo transcurrido), la **carga** (nº
+de tool-calls + out-tokens), su **última tool / acción en curso** y la **tarea
+que se le encargó**. La duración se reconstruye del transcript del agente porque
+el journal vivo no lleva timestamps. Debajo se listan las **fases** del workflow
 como plan; los agentes aún no arrancados no se listan (se crean dinámicamente).
+
+Los agentes de un run vivo se cuentan **por su transcript en disco**
+(`agent-<id>.jsonl`), no por el journal, y salen en **tres** estados:
+
+- **✅ terminado** — el journal registró su `result`.
+- **▶ en curso** — está escribiendo.
+- **💤 sin noticias** — tiene transcript, nadie anotó su `result` y lleva más de
+  10 min sin escribir. **No** significa que haya muerto: puede llevar 12 min
+  dentro de una sola tool-call, o haber terminado sin que nadie lo apuntase. Se
+  dice lo que consta («sin escribir hace X»), no un diagnóstico; y no cuenta
+  como terminado ni empuja la barra de progreso.
+
+Un run con **0 en curso y N sin noticias** delata casi siempre un journal
+congelado: quien lo escribe es la sesión que lanzó el workflow, y deja de
+escribir para siempre si esa sesión cambia de directorio (p.ej. al entrar o
+salir de un worktree de git). Antes, enumerar los agentes desde ese journal
+pintaba agentes fantasma «activo 3h08m» que en realidad habían terminado hacía
+horas, y escondía a los que arrancaron después de la congelación.
 
 ```text
 /workflow-status:active            # SOLO lo activo en vivo (o "nada activo")
@@ -94,7 +112,7 @@ Cuatro vistas, cada una con su URL (el hash es navegable y compartible):
 | Vista | Ruta | Qué enseña |
 |-------|------|------------|
 | dashboard | `#/` | tarjetas de los runs activos (tiempo en curso, última actividad, chips de fases) + tabla del histórico |
-| run | `#/run/<id>` | las fases como stepper —o, si el workflow no declara ninguna, el progreso por agentes— y la fila de cada agente con tipo, carga, última tool y su tarea asignada |
+| run | `#/run/<id>` | las fases como stepper —o, si el workflow no declara ninguna, el progreso por agentes— y la fila de cada agente con tipo, carga, última tool y su tarea asignada; los que llevan rato sin escribir salen como «sin noticias» |
 | agente | `#/run/<id>/agent/<aid>` | transcript completo tool a tool, con auto-scroll para seguirlo en vivo |
 | script | `#/run/<id>/script` | el `.js` del workflow tal cual se persistió, numerado y con resaltado |
 
@@ -120,8 +138,8 @@ persiste por sesión bajo `~/.claude/projects/<cwd>/<session>/`:
 | Fichero | Contenido |
 |---------|-----------|
 | `workflows/wf_<runId>.json` | journal FINAL: estado global + `workflowProgress[]` (se escribe al **terminar/abortar**) |
-| `subagents/workflows/<runId>/journal.jsonl` | journal **VIVO** (eventos `started`/`result`) — base de la vista en vivo de los runs activos; sólo se escribe en los hand-off entre agentes |
-| `subagents/workflows/<runId>/agent-<id>.jsonl` | transcript tool-a-tool de cada agente; crece cada pocos segundos, así que es la señal real de que el run sigue trabajando |
+| `subagents/workflows/<runId>/journal.jsonl` | journal **VIVO** (eventos `started`/`result`, **sin fechas**); sólo se escribe en los hand-off entre agentes y lo escribe la sesión que lanzó el run, así que **ni es el censo ni sirve de reloj**: aporta quién dio `result` y poco más |
+| `subagents/workflows/<runId>/agent-<id>.jsonl` | transcript tool-a-tool de cada agente. Un fichero = un agente: es **el censo** de un run vivo, y como crece cada pocos segundos, también **el reloj** (la señal real de que el run sigue trabajando) |
 | `workflows/scripts/*<runId>.js` | el script del workflow (nombre y fases) — lo que enseña el visor de `:web` cuando el run lo conservó |
 
 El histórico (`--all`/`--list`) deduplica por `runId` quedándose con el journal

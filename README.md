@@ -102,10 +102,11 @@ python3 -m unittest discover -s plugins/workflow-status/tests   # suite (stdlib)
 git commit -am "..." && git push              # actualiza el repo; los clientes hacen 'plugin update'
 ```
 
-La suite es de stdlib puro salvo por un extra **opcional**: los tests de la SPA
-ejecutan su JavaScript en `node` si lo encuentran en el PATH, y se saltan si no
-está (sin `node` la suite acaba en `OK (skipped=17)`, en verde pero sin haber
-probado la interfaz web). El plugin nunca necesita `node`; sólo esos 17 tests.
+La suite (281 tests) es de stdlib puro salvo por un extra **opcional**: los tests
+de la SPA ejecutan su JavaScript en `node` si lo encuentran en el PATH, y se
+saltan si no está (sin `node` la suite acaba en `Ran 281 tests … OK
+(skipped=20)`: en verde, con el mismo recuento, pero sin haber probado la
+interfaz web). El plugin nunca necesita `node`; sólo esos 20 tests.
 
 ## Estructura del repositorio
 
@@ -143,11 +144,11 @@ dependencias— lo que Claude Code persiste por sesión en
 | Fichero | Contenido |
 |---------|-----------|
 | `workflows/wf_<runId>.json` | journal final: estado global + `workflowProgress[]` |
-| `subagents/workflows/<runId>/journal.jsonl` | journal **vivo** (eventos `started`/`result`) |
-| `subagents/workflows/<runId>/agent-<id>.jsonl` | transcript tool-a-tool de cada agente |
+| `subagents/workflows/<runId>/journal.jsonl` | journal **vivo** (eventos `started`/`result`, sin fechas); sólo dice quién terminó — no es el censo del run |
+| `subagents/workflows/<runId>/agent-<id>.jsonl` | transcript tool-a-tool de cada agente: **el censo y el reloj** de un run vivo |
 | `workflows/scripts/*<runId>.js` | el script del workflow tal cual se persistió (no todos los runs lo conservan) |
 
-Funciona igual con workflows **vivos** (journal actualizándose) que **inactivos**
+Funciona igual con workflows **vivos** (con agentes escribiendo) que **inactivos**
 (`completed` / `aborted` / `failed`). Más detalle en
 [`plugins/workflow-status/README.md`](plugins/workflow-status/README.md).
 
