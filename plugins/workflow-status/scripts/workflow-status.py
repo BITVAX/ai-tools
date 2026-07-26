@@ -26,19 +26,23 @@ Uso:
   workflow-status.py --all            # informe completo de todos los runs
   workflow-status.py --run <id|substr># un run concreto (por runId o nombre)
   workflow-status.py --active         # sólo lo que corre AHORA (vista viva)
-  workflow-status.py --agent <id|lbl> # traza completa del journal de un agente del run
+  workflow-status.py --agent <id|lbl> # traza de UN agente, buscado en TODOS los
+                                      # runs (vivos e históricos); el id puede ir
+                                      # abreviado. --run sólo acota la búsqueda
   workflow-status.py --full           # no truncar previews largos
   workflow-status.py --json           # salida estructurada (machine-readable)
   workflow-status.py --root <dir>     # override de ~/.claude/projects
 """
 
 import argparse
+import collections
 import datetime
 import glob
 import json
 import os
 import re
 import sys
+import threading
 import time
 
 # Windows: la consola por defecto (cp1252) no puede codificar los emojis/caracteres
@@ -148,6 +152,115 @@ def fmt_span(start, end):
     return fmt_dur(ms) if ms >= 0 else "—"
 
 
+# --- caché de lecturas de disco --------------------------------------------
+# POR QUÉ VIVE AQUÍ Y NO EN EL MONITOR WEB: el parser caro es de este módulo
+# (summarize_agent_transcript / read_json_retry), y la web lo alcanza SIEMPRE a
+# través de discover_active() -> _live_model() -> _live_agent_detail(). Desde
+# fuera no hay punto donde interceptarlo sin monkeypatchear el módulo, y
+# re-implementar el parseo en la web está prohibido por diseño (ver CLAUDE.md).
+# Medido: /api/index re-parseaba 6,6 MB de transcripts + 2 MB de journals en
+# CADA tick del dashboard (uno cada 2 s) porque nada de eso pasaba por la
+# TranscriptCache de la web, que sólo cubre /api/run/<id>/agent/<id>.
+#
+# El CLI no gana nada (proceso de un solo uso: todo son fallos de caché) pero
+# tampoco pierde: un dict que se construye y se tira, cero syscalls extra
+# —el os.stat del sello ya se hacía en _live_agent_detail—, cero I/O extra.
+# Lo que NO se podía hacer es cachear "por N segundos": un transcript que crece
+# tiene que releerse en el tick siguiente, si no el monitor miente.
+class FileCache(object):
+    """Memo de lecturas de fichero invalidada por el propio fichero.
+
+    - **Nada rancio**: el valor sólo vale mientras el sello (mtime_ns, size) no
+      cambie. Un transcript que crece cambia de tamaño y de mtime -> fallo de
+      caché -> se relee. No hay TTL: el disco es la autoridad, no el reloj.
+      Además se re-sella DESPUÉS de leer y sólo se guarda si el sello no se
+      movió: un fichero que crece MIENTRAS lo parseamos no deja en la caché una
+      lectura a medias sellada como si fuera la definitiva.
+    - **Acotada**: LRU de `maxsize` entradas. El monitor vive días y cada run
+      nuevo trae agentes nuevos; sin tope, la caché sería una fuga lenta.
+    - **Thread-safe**: el servidor es ThreadingHTTPServer. El lock protege sólo
+      el dict; el parseo ocurre FUERA de él, así que dos hilos pueden parsear a
+      la vez el mismo fichero (trabajo desperdiciado, nunca corrupción) en vez
+      de serializar el servidor entero detrás de una lectura de MB.
+
+    Los valores se devuelven COMPARTIDOS, sin copiar (igual que la
+    TranscriptCache de la web, que ya funcionaba así): quien los recibe los
+    trata como de SÓLO LECTURA. Mutar un resultado cacheado se lo estaría
+    mutando a todos los que vengan detrás.
+    """
+
+    def __init__(self, maxsize):
+        self._d = collections.OrderedDict()
+        self._lock = threading.Lock()
+        self._maxsize = max(1, int(maxsize))
+        self._hits = 0
+        self._misses = 0
+
+    @staticmethod
+    def _stamp(path):
+        """(mtime_ns, size) del fichero, o None si no se puede sellar.
+
+        ValueError además de OSError: una ruta con un NUL sube «embedded null
+        character», que no es OSError. Sin sello no se cachea NADA — es la
+        respuesta honesta a "no sé si esto ha cambiado".
+        """
+        try:
+            st = os.stat(path)
+        except (OSError, ValueError):
+            return None
+        return (st.st_mtime_ns, st.st_size)
+
+    def get(self, path, variant, produce):
+        """Valor cacheado para (path, variant) o `produce()` recién ejecutado.
+
+        `variant` distingue lecturas distintas del MISMO fichero (p. ej. el
+        flag full), y `produce` es un callable sin argumentos para que la caché
+        no tenga que saber nada de lo que cachea.
+        """
+        before = self._stamp(path)
+        if before is None:
+            return produce()
+        key = (path, variant)
+        with self._lock:
+            hit = self._d.get(key)
+            if hit is not None and hit[0] == before:
+                self._d.move_to_end(key)
+                self._hits += 1
+                return hit[1]
+            self._misses += 1
+        data = produce()
+        if self._stamp(path) != before:
+            return data      # cambió mientras leíamos: no se guarda
+        with self._lock:
+            self._d[key] = (before, data)
+            self._d.move_to_end(key)
+            while len(self._d) > self._maxsize:
+                self._d.popitem(last=False)
+        return data
+
+    def clear(self):
+        with self._lock:
+            self._d.clear()
+            self._hits = self._misses = 0
+
+    def stats(self):
+        with self._lock:
+            return {"entries": len(self._d), "maxsize": self._maxsize,
+                    "hits": self._hits, "misses": self._misses}
+
+
+# Topes. Un transcript resumido pesa poco (traza de tools + último texto), pero
+# el último texto de un agente no está recortado en origen: 128 entradas son de
+# sobra para el dashboard (los agentes de los runs vivos + los que se abren a
+# mano) y acotan el peor caso en unas pocas decenas de MB. Los journals finales
+# del árbol real son 19 y ~105 KB cada uno; 64 cubre un árbol tres veces mayor.
+TRANSCRIPT_CACHE_MAX = 128
+JSON_CACHE_MAX = 64
+
+TRANSCRIPT_CACHE = FileCache(TRANSCRIPT_CACHE_MAX)
+JSON_CACHE = FileCache(JSON_CACHE_MAX)
+
+
 # --- descubrimiento de journals --------------------------------------------
 def read_json_retry(path, tries=3):
     """Lee un JSON tolerando una escritura a medio camino (workflow vivo).
@@ -161,7 +274,18 @@ def read_json_retry(path, tries=3):
     Sólo se notaba en el monitor web, porque los comandos lo tapaban lanzando el
     inspector con `py -X utf8` mientras que el servidor de --ensure no lo hacía:
     5 de 16 runs reales eran invisibles en la web y visibles en el CLI.
+
+    CACHEADO por (mtime_ns, size) del fichero: el dashboard llama aquí una vez
+    por journal final (2 MB en el árbol real) y una vez por .meta.json de cada
+    agente en CADA tick de 2 s. El dict devuelto es COMPARTIDO: sólo lectura.
+    Además la caché se traga los reintentos de un fichero corrupto, que costaban
+    150 ms de sleep por llamada mientras el fichero no cambiara.
     """
+    return JSON_CACHE.get(path, ("json", tries),
+                          lambda: _read_json_uncached(path, tries))
+
+
+def _read_json_uncached(path, tries=3):
     last = None
     for _ in range(tries):
         try:
@@ -1064,9 +1188,23 @@ def _tool_arg_summary(inp):
 
 
 def summarize_agent_transcript(path, full=False):
-    """Extrae del .jsonl: prompt, traza de tool_use, último texto, usage."""
+    """Extrae del .jsonl: prompt, traza de tool_use, último texto, usage.
+
+    ESTE es el parser caro del proyecto —lee el transcript entero, línea a
+    línea— y el dashboard lo alcanza una vez por agente de cada run vivo en
+    cada tick de 2 s (medido: 6,6 MB por petición). Va cacheado por
+    (mtime_ns, size) del fichero: mientras el transcript no crezca se devuelve
+    el MISMO dict, y en cuanto crece se relee. El dict es compartido: quien lo
+    recibe lo trata como de sólo lectura.
+    """
     if not path or not os.path.exists(path):
         return None
+    return TRANSCRIPT_CACHE.get(
+        path, ("summary", bool(full)),
+        lambda: _summarize_agent_transcript(path, full))
+
+
+def _summarize_agent_transcript(path, full=False):
     prompt = None
     tools = []           # (tool_name, arg_summary)
     last_text = None
@@ -1181,7 +1319,7 @@ def print_index(runs):
     print()
 
 
-def render_run(journal, journal_path, full=False, focus_agent=None):
+def render_run(journal, journal_path, full=False):
     rid = journal.get("runId", "?")
     status = journal.get("status", "?")
     agents = agents_of(journal)
@@ -1224,12 +1362,6 @@ def render_run(journal, journal_path, full=False, focus_agent=None):
         for key, lbl, emoji, _ in BUCKETS if buckets[key])
     print(H("\n  AGENTES  ") + counts)
 
-    # En modo --agent saltamos los listados completos: sólo cabecera + journal.
-    if focus_agent:
-        _render_journal_section(journal, journal_path, buckets, full, focus_agent)
-        print()
-        return
-
     # --- ✅ TERMINADAS + acción tomada ---
     if buckets["done"]:
         print(H(f"\n  ✅ TAREAS TERMINADAS ({len(buckets['done'])})"))
@@ -1259,11 +1391,11 @@ def render_run(journal, journal_path, full=False, focus_agent=None):
             _print_agent_line(a, full, with_result=False, live=True)
 
     # --- 📓 resumen del journal del agente en curso ---
-    _render_journal_section(journal, journal_path, buckets, full, focus_agent)
+    _render_journal_section(journal, journal_path, buckets, full)
 
     # --- 🎯 resultado final ---
     result = journal.get("result")
-    if result is not None and not focus_agent:
+    if result is not None:
         print(H("\n  🎯 RESULTADO FINAL (return del workflow)"))
         txt = json.dumps(result, ensure_ascii=False, indent=2)
         lim = 4000 if full else 1200
@@ -1299,22 +1431,20 @@ def _print_agent_line(a, full, with_result, live=False):
               f"{trunc(a['resultPreview'], 220, full)}")
 
 
-def _render_journal_section(journal, journal_path, buckets, full, focus_agent):
+def _render_journal_section(journal, journal_path, buckets, full):
+    """Journal del agente que representa al run: el que está en curso o, si no
+    hay ninguno, el último que terminó.
+
+    Ya NO tiene modo 'agente concreto': inspeccionar un agente por id o label
+    es `--agent`, que lo busca en TODOS los runs (find_agent_hits) en vez de en
+    éste, y con matching por prefijo. El filtro que vivía aquí exigía el
+    agentId exacto — imposible de teclear desde una vista que imprime aid[:15].
+    """
     rid = journal.get("runId", "?")
     target = None
     label = None
 
-    if focus_agent:
-        for a in agents_of(journal):
-            if (focus_agent == a.get("agentId")
-                    or focus_agent.lower() in (a.get("label") or "").lower()):
-                target = a
-                break
-        if target is None:
-            print(H(f"\n  📓 (sin coincidencia para agente '{focus_agent}')"))
-            return
-        label = "agente seleccionado"
-    elif buckets["running"]:
+    if buckets["running"]:
         # el primero en curso (orden por arranque)
         target = sorted(buckets["running"],
                         key=lambda x: x.get("startedAt") or 0)[0]
@@ -1513,21 +1643,13 @@ def print_index_md(runs):
     print()
 
 
-def _md_journal_section(journal, journal_path, buckets, full, focus_agent):
+def _md_journal_section(journal, journal_path, buckets, full):
+    """Igual que _render_journal_section, en markdown (y sin modo 'agente
+    concreto', que ahora es `--agent` / find_agent_hits)."""
     rid = journal.get("runId", "?")
     target = None
     label = None
-    if focus_agent:
-        for a in agents_of(journal):
-            if (focus_agent == a.get("agentId")
-                    or focus_agent.lower() in (a.get("label") or "").lower()):
-                target = a
-                break
-        if target is None:
-            print(f"\n### 📓 (sin coincidencia para agente `{focus_agent}`)")
-            return
-        label = "agente seleccionado"
-    elif buckets["running"]:
+    if buckets["running"]:
         target = sorted(buckets["running"],
                         key=lambda x: x.get("startedAt") or 0)[0]
         label = "AGENTE EN CURSO"
@@ -1569,7 +1691,7 @@ def _md_journal_section(journal, journal_path, buckets, full, focus_agent):
             print(f"> {ln}")
 
 
-def render_run_md(journal, journal_path, full=False, focus_agent=None):
+def render_run_md(journal, journal_path, full=False):
     rid = journal.get("runId", "?")
     status = journal.get("status", "?")
     agents = agents_of(journal)
@@ -1608,11 +1730,6 @@ def render_run_md(journal, journal_path, full=False, focus_agent=None):
                           for k, lbl, emoji, _ in BUCKETS if buckets[k])
     print(f"\n**Agentes:** {counts}")
 
-    if focus_agent:
-        _md_journal_section(journal, journal_path, buckets, full, focus_agent)
-        print()
-        return
-
     if buckets["done"]:
         print(f"\n### ✅ Tareas terminadas ({len(buckets['done'])})\n")
         print(_md_agent_table(buckets["done"], full, with_result=True))
@@ -1629,7 +1746,7 @@ def render_run_md(journal, journal_path, full=False, focus_agent=None):
         print(f"\n### ▶ En curso ahora ({len(buckets['running'])})\n")
         print(_md_agent_table(buckets["running"], full, with_result=False))
 
-    _md_journal_section(journal, journal_path, buckets, full, None)
+    _md_journal_section(journal, journal_path, buckets, full)
 
     result = journal.get("result")
     if result is not None:
@@ -1641,6 +1758,345 @@ def render_run_md(journal, journal_path, full=False, focus_agent=None):
                            else f"\n… (+{len(txt)-lim} chars — usa --json o --full)"))
         print("```")
     print()
+
+
+# --- búsqueda de UN agente (modo --agent) -----------------------------------
+# `--agent <id>` era una promesa incumplida: el comando /workflow-status:agent
+# lanza el inspector con `--markdown --agent $ARGUMENTS` y NADA más, pero la
+# condición que elige la vista viva no miraba args.agent, así que la petición
+# se tiraba EN SILENCIO y salía el workflow activo — una vista que no tiene
+# nada que ver con lo que se pidió. Sólo funcionaba añadiendo --run, y aun
+# entonces exigía el agentId exacto contra un journal FINAL: el de un run vivo
+# no aparecía nunca, y el id que las vistas imprimen va cortado a 15 caracteres.
+# Ahora `--agent` es un modo propio: busca en runs vivos e históricos, acepta
+# prefijos, y `--run` sólo ACOTA la búsqueda.
+def _agent_matches(query, agent_id, label):
+    """¿Casa 'query' con este agente?
+
+    - Por id: igual o PREFIJO, sin distinguir mayúsculas. El prefijo no es un
+      lujo: las dos vistas vivas imprimen `aid[:15]`, o sea que el id que el
+      usuario tiene delante para copiar YA está truncado y un match exacto no
+      podía funcionar desde la propia UI.
+    - Por label: substring, que es lo que el comando anuncia ("id o substring
+      del label").
+    """
+    if not query:
+        return False
+    q = query.strip().lower()
+    if not q:
+        return False
+    aid = (agent_id or "").lower()
+    if aid and (aid == q or aid.startswith(q)):
+        return True
+    return q in (label or "").lower()
+
+
+def _run_matches(query, run_id, name):
+    """Mismo criterio que pick_runs para --run: substring de runId o nombre."""
+    if not query:
+        return True
+    return query.lower() in ((run_id or "") + " " + (name or "")).lower()
+
+
+def _hit(**kw):
+    """Un agente encontrado, con la MISMA forma venga de un run vivo o de un
+    journal final: quien lo pinta no tiene que saber de dónde salió."""
+    base = {"runId": None, "runName": None, "runStatus": None, "live": False,
+            "agentId": None, "label": None, "index": None, "state": None,
+            "phase": None, "type": None, "tokens": 0, "calls": 0,
+            "result": None, "prompt": None, "transcript": None}
+    base.update(kw)
+    return base
+
+
+def _live_hits(m, query):
+    hits = []
+    quiet = set(m.get("silent") or [])
+    for i, aid in enumerate(m.get("order") or [], 1):
+        det = (m.get("details") or {}).get(aid) or {}
+        label = det.get("role")
+        if not _agent_matches(query, aid, label):
+            continue
+        state = ("done" if aid in (m.get("done") or {})
+                 else "silent" if aid in quiet else "running")
+        tpath = os.path.join(m["dir"], "agent-%s.jsonl" % aid)
+        hits.append(_hit(
+            runId=m.get("runId"), runName=m.get("name"), runStatus="running",
+            live=True, agentId=aid, label=label, index=i, state=state,
+            type=det.get("type"), tokens=det.get("tokens") or 0,
+            calls=det.get("calls") or 0,
+            result=det.get("result") if state == "done" else None,
+            prompt=det.get("prompt"),
+            transcript=tpath if os.path.exists(tpath) else None))
+    return hits
+
+
+def _final_hits(journal, path, query):
+    hits = []
+    rid = journal.get("runId")
+    for a in agents_of(journal):
+        aid = a.get("agentId")
+        if not _agent_matches(query, aid, a.get("label")):
+            continue
+        hits.append(_hit(
+            runId=rid, runName=journal.get("workflowName"),
+            runStatus=journal.get("status"), live=False, agentId=aid,
+            label=a.get("label"), index=a.get("index"), state=a.get("state"),
+            phase=a.get("phaseTitle"), type=a.get("model"),
+            tokens=a.get("tokens") or 0, calls=a.get("toolCalls") or 0,
+            result=a.get("resultPreview"), prompt=a.get("promptPreview"),
+            transcript=agent_transcript_path(path, rid, aid)))
+    return hits
+
+
+def find_agent_hits(root, query, runs=None, run_filter=None,
+                    window_sec=ACTIVE_WINDOW_SEC):
+    """Todos los agentes que casan con 'query', vivos primero.
+
+    Busca en los dos sitios porque el agente que a uno le interesa mirar suele
+    ser justamente el que está corriendo, y ése NO está en ningún journal final
+    todavía. `run_filter` (el --run del usuario) sólo acota: no es obligatorio.
+
+    Dedup por runId igual que /api/index: si un runId está vivo, su journal
+    final —que puede ser el obsoleto de un resume— no vuelve a aportar agentes.
+    """
+    live = [m for m in discover_active(root, window_sec)
+            if _run_matches(run_filter, m.get("runId"), m.get("name"))]
+    hits = []
+    live_ids = set()
+    for m in live:
+        live_ids.add(m.get("runId"))
+        hits.extend(_live_hits(m, query))
+    for j, p in (discover(root) if runs is None else runs):
+        if j.get("runId") in live_ids:
+            continue
+        if not _run_matches(run_filter, j.get("runId"), j.get("workflowName")):
+            continue
+        hits.extend(_final_hits(j, p, query))
+    return hits
+
+
+def _hit_state_label(hit):
+    """Estado del agente con su emoji. En vivo son tres ('running'/'silent'/
+    'done', ver live_agent_state); en un journal final se pinta el estado que
+    dice el CLI con el emoji de su bucket, sin traducirlo."""
+    st = hit.get("state") or "—"
+    if hit.get("live"):
+        return {"running": "▶ en curso", "silent": "💤 sin noticias",
+                "done": "✅ terminado"}.get(st, st)
+    key = bucket_of(st)
+    for k, _lbl, emoji, _members in BUCKETS:
+        if k == key:
+            return f"{emoji} {st}"
+    return st
+
+
+def _run_label(run_id, name):
+    """'<runId> · <nombre>', o sólo el runId cuando no hay nombre de verdad.
+
+    Misma honestidad que _name_fields() en la web: el inspector rellena el
+    nombre de un run sin título con su propio runId, y pintarlo entonces lo
+    imprimiría dos veces disfrazado de nombre.
+    """
+    rid = run_id or "?"
+    return f"{rid} · {name}" if name and name != rid else rid
+
+
+def _hit_run_label(hit):
+    return _run_label(hit.get("runId"), hit.get("runName"))
+
+
+# Topes de los mensajes de desambiguación: una lista de 200 líneas dentro de
+# una respuesta de chat no ayuda a acotar, sólo tapa la pregunta.
+MAX_CANDIDATES_LISTED = 25
+MAX_AGENT_IDS_LISTED = 12
+
+
+def _no_agent_match_lines(query, run_filter, hits_runs, markdown):
+    """Mensaje de 'no hay coincidencia' con lo que hace falta para acertar a la
+    siguiente. Nunca sale con código != 0: el comando encadena los tres
+    lanzadores de Python con `||`, así que un exit code de error re-ejecutaría
+    el script entero con el siguiente intérprete."""
+    code = "`" if markdown else "'"
+    out = [f"No hay ningún agente que case con {code}{query}{code}."]
+    if run_filter is not None and not hits_runs:
+        out.append(f"Tampoco hay ningún run que case con "
+                   f"{code}{run_filter}{code} (prueba `--list`).")
+        return out
+    out.append("El id puede ir abreviado —basta el principio, que es lo que "
+               "imprimen las vistas— o ser un trozo del label.")
+    if run_filter is not None and hits_runs:
+        out.append("Agentes en los runs que casan con "
+                   f"{code}{run_filter}{code}:")
+        for rid, name, ids in hits_runs:
+            shown = ids[:MAX_AGENT_IDS_LISTED]
+            extra = ("" if len(ids) == len(shown)
+                     else f" … (+{len(ids)-len(shown)} más)")
+            out.append(f"  - {_run_label(rid, name)}: "
+                       + ((", ".join(shown) + extra) if ids else "sin agentes"))
+    else:
+        out.append("Acota con `--run <id|nombre>` o mira `--list` para ver "
+                   "qué runs hay en disco.")
+    return out
+
+
+def _agents_of_matching_runs(root, run_filter, window_sec):
+    """[(runId, nombre, [agentIds])] de los runs que casan con --run. Sólo se
+    calcula para el mensaje de error: si el usuario acotó a un run, lo útil es
+    enseñarle los ids que ese run SÍ tiene."""
+    out = []
+    live_ids = set()
+    for m in discover_active(root, window_sec):
+        if _run_matches(run_filter, m.get("runId"), m.get("name")):
+            live_ids.add(m.get("runId"))
+            out.append((m.get("runId"), m.get("name"), list(m.get("order") or [])))
+    for j, _p in discover(root):
+        rid = j.get("runId")
+        if rid in live_ids:
+            continue
+        if _run_matches(run_filter, rid, j.get("workflowName")):
+            out.append((rid, j.get("workflowName"),
+                        [a.get("agentId") for a in agents_of(j)]))
+    return out
+
+
+def print_agent_candidates_text(query, hits):
+    shown = hits[:MAX_CANDIDATES_LISTED]
+    print(f"\n{len(hits)} agentes casan con '{query}'. "
+          f"Acota con --run <id> o con un id más largo:\n")
+    for h in shown:
+        print(f"  {h['agentId']}   {_hit_state_label(h):<16} "
+              f"{'vivo' if h['live'] else 'histórico':<10} "
+              f"{_hit_run_label(h)}"
+              + (f"   [{h['label']}]" if h.get("label") else ""))
+    if len(hits) > len(shown):
+        print(f"  … (+{len(hits)-len(shown)} más)")
+    print()
+
+
+def print_agent_candidates_md(query, hits):
+    shown = hits[:MAX_CANDIDATES_LISTED]
+    print(f"## 🔎 {len(hits)} agentes casan con `{query}`\n")
+    print("Acota con `--run <id>` o con un id más largo.\n")
+    print("| agentId | estado | run | label |")
+    print("|---------|--------|-----|-------|")
+    for h in shown:
+        print(f"| `{h['agentId']}` | {_hit_state_label(h)} | "
+              f"{_td_clean(_hit_run_label(h), 50)} | "
+              f"{_td_clean(h.get('label') or '—', 40)} |")
+    if len(hits) > len(shown):
+        print(f"\n_… y {len(hits)-len(shown)} más._")
+    print()
+
+
+def _hit_summary(hit, full=False):
+    """(summary, error) del transcript del agente. error != None cuando no hay
+    nada que enseñar, con el motivo ya redactado."""
+    tpath = hit.get("transcript")
+    if not tpath:
+        return None, f"sin transcript en disco para {hit.get('agentId')}"
+    summary = summarize_agent_transcript(tpath, full)
+    if summary is None:
+        return None, f"sin transcript en disco para {hit.get('agentId')}"
+    if "__error__" in summary:
+        return None, f"error leyendo el transcript: {summary['__error__']}"
+    return summary, None
+
+
+def print_agent_text(hit, full=False):
+    print(H("\n" + "═" * 96))
+    print(H(f"AGENTE  {hit.get('agentId')}   [{_hit_state_label(hit)}]"))
+    print(H("═" * 96))
+    print(f"  run          {_hit_run_label(hit)}   "
+          f"[{'▶ VIVO' if hit['live'] else STATUS_EMOJI.get(hit.get('runStatus'), hit.get('runStatus') or '—')}]")
+    print(f"  agente       [{hit.get('index','?')}] {hit.get('label') or '—'}"
+          + (f"   (fase: {hit['phase']})" if hit.get("phase") else ""))
+    print(f"  carga        {hit.get('calls', 0)} tool-calls (journal) · "
+          f"{fmt_tokens(hit.get('tokens'))} tokens")
+    print(f"  transcript   {D(hit.get('transcript') or '—')}")
+    if hit.get("prompt"):
+        print(f"  {D('tarea asignada:')} {trunc(hit['prompt'], 200, full)}")
+    if hit.get("result"):
+        print(f"  {D('resultado:')} {trunc(hit['result'], 220, full)}")
+
+    summary, err = _hit_summary(hit, full)
+    if err:
+        print(D(f"\n  ({err})"))
+        print()
+        return
+    tools = summary["tools"]
+    print(f"\n  {D('tipo:')} {summary.get('agent_type') or '—'}"
+          f"   {D('tool-calls en transcript:')} {len(tools)}"
+          f"   {D('out-tokens:')} {fmt_tokens(summary['out_tokens'])}")
+    if tools:
+        print(H("  traza de acciones:"))
+        shown = tools if full else tools[:25]
+        for i, (name, arg) in enumerate(shown, 1):
+            print(f"    {i:>2}. {name}  {D(arg)}")
+        if len(tools) > len(shown):
+            print(D(f"    … (+{len(tools)-len(shown)} más — usa --full)"))
+    if summary["last_text"]:
+        print(H("  último texto del agente:"))
+        for ln in trunc(summary["last_text"], 6000 if full else 600,
+                        full).split(" ⏎ "):
+            print(f"    {ln}")
+    print()
+
+
+def print_agent_md(hit, full=False):
+    print(f"## 📓 Agente `{hit.get('agentId')}` — {_hit_state_label(hit)}\n")
+    print(f"- **run**: `{hit.get('runId')}`"
+          + (f" · {hit['runName']}" if hit.get("runName")
+             and hit["runName"] != hit.get("runId") else "")
+          + f"  ·  {'▶ VIVO' if hit['live'] else STATUS_EMOJI.get(hit.get('runStatus'), hit.get('runStatus') or '—')}")
+    print(f"- **agente**: [{hit.get('index','?')}] "
+          f"{('`' + hit['label'] + '`') if hit.get('label') else '(sin label)'}"
+          + (f"  ·  fase: {hit['phase']}" if hit.get("phase") else ""))
+    print(f"- **carga (journal)**: {hit.get('calls', 0)} tool-calls  ·  "
+          f"{fmt_tokens(hit.get('tokens'))} tokens")
+    print(f"- **transcript**: `{hit.get('transcript') or '—'}`")
+    if hit.get("prompt"):
+        print(f"\n**Tarea asignada:** {md_inline(hit['prompt'], full, 260)}")
+    if hit.get("result"):
+        print(f"\n**Resultado:** {md_inline(hit['result'], full, 260)}")
+
+    summary, err = _hit_summary(hit, full)
+    if err:
+        print(f"\n_({err})_\n")
+        return
+    tools = summary["tools"]
+    print(f"\n_tipo: {summary.get('agent_type') or '—'} · "
+          f"tool-calls: {len(tools)} · "
+          f"out-tokens: {fmt_tokens(summary['out_tokens'])}_\n")
+    if tools:
+        print("**Traza de acciones:**\n")
+        shown = tools if full else tools[:25]
+        for i, (name, arg) in enumerate(shown, 1):
+            print(f"{i}. `{name}` — {md_inline(arg, full, 100)}")
+        if len(tools) > len(shown):
+            print(f"… (+{len(tools)-len(shown)} más — usa `--full`)")
+    if summary["last_text"]:
+        print("\n**Último texto del agente:**\n")
+        for ln in trunc(summary["last_text"], 6000 if full else 700,
+                        full).split(" ⏎ "):
+            print(f"> {ln}")
+    print()
+
+
+def agent_hit_to_dict(hit, full=False):
+    """PARIDAD: --agent también existe en --json. Antes `--json --agent X`
+    imprimía el índice completo de runs, ignorando el --agent igual que la
+    salida de texto."""
+    d = dict(hit)
+    summary, err = _hit_summary(hit, full)
+    d["transcriptError"] = err
+    d["agentType"] = summary.get("agent_type") if summary else None
+    d["outTokens"] = summary.get("out_tokens") if summary else None
+    d["tools"] = ([{"name": n, "arg": a} for n, a in summary["tools"]]
+                  if summary else [])
+    d["lastText"] = (trunc(summary["last_text"], 6000, full)
+                     if summary and summary.get("last_text") else None)
+    return d
 
 
 # --- selección de runs ------------------------------------------------------
@@ -1671,7 +2127,10 @@ def main():
     ap.add_argument("--active", action="store_true",
                     help="sólo lo que corre ahora (vista viva)")
     ap.add_argument("--run", help="runId o substring de nombre")
-    ap.add_argument("--agent", help="agentId o substring de label a inspeccionar")
+    ap.add_argument("--agent",
+                    help="traza de UN agente: agentId (basta el principio) o "
+                         "substring de su label. Lo busca en los runs vivos y "
+                         "en los históricos; --run sólo acota la búsqueda")
     ap.add_argument("--full", action="store_true", help="no truncar previews")
     ap.add_argument("--json", action="store_true", help="salida JSON")
     ap.add_argument("--markdown", "--md", action="store_true", dest="markdown",
@@ -1689,6 +2148,37 @@ def main():
         sys.exit(2)
 
     runs = discover(args.root)
+
+    # --agent es un MODO, no un adorno de --run: busca el agente en los runs
+    # vivos y en los históricos y enseña su traza. Va ANTES QUE TODO LO DEMÁS,
+    # incluida la vista viva en json, porque quien pasa --agent ha pedido un
+    # agente concreto y eso es más específico que cualquier otra vista; el bug
+    # que esto cierra era exactamente que la petición se caía por un `if` que
+    # no la nombraba y salía otra vista sin avisar.
+    if args.agent:
+        hits = find_agent_hits(args.root, args.agent, runs, args.run,
+                               args.active_window)
+        if args.json:
+            print(json.dumps([agent_hit_to_dict(h, args.full) for h in hits],
+                             ensure_ascii=False, indent=2))
+            return
+        if not hits:
+            ctx = (_agents_of_matching_runs(args.root, args.run,
+                                            args.active_window)
+                   if args.run else [])
+            lines = _no_agent_match_lines(args.agent, args.run, ctx,
+                                          args.markdown)
+            print(("_" + lines[0] + "_" if args.markdown else lines[0]))
+            for ln in lines[1:]:
+                print(ln)
+            return
+        if len(hits) > 1:
+            (print_agent_candidates_md if args.markdown
+             else print_agent_candidates_text)(args.agent, hits)
+            return
+        (print_agent_md if args.markdown else print_agent_text)(hits[0],
+                                                                args.full)
+        return
 
     if args.json and args.active:
         # PARIDAD: --active significa lo mismo en las tres salidas — lo que
@@ -1710,7 +2200,10 @@ def main():
     # Por defecto (y con --active): SOLO lo que corre AHORA mismo, en vivo
     # (reconstruido desde journal.jsonl). El histórico de runs terminados
     # queda detrás de --all / --list / --run. Sin run activo -> una línea.
-    if not (args.all or args.list or args.run or args.json):
+    # args.agent está en la lista aunque su rama de arriba siempre haga return:
+    # el fallo que esto arregla fue justo un modo que no aparecía aquí y caía
+    # sin ruido en la vista viva.
+    if not (args.all or args.list or args.run or args.json or args.agent):
         active = discover_active(args.root, args.active_window)
         (print_active_md if args.markdown else print_active_text)(active)
         return
@@ -1737,15 +2230,16 @@ def main():
                          ensure_ascii=False, indent=2))
         return
 
-    # índice arriba como contexto si hay más de uno
-    if len(runs) > 1 and not args.agent:
+    # índice arriba como contexto si hay más de uno (--agent ya ha vuelto
+    # arriba: aquí nunca es un modo, sólo un filtro que no existe)
+    if len(runs) > 1:
         (print_index_md if args.markdown else print_index)(runs)
 
     for j, p in selected:
         if args.markdown:
-            render_run_md(j, p, full=args.full, focus_agent=args.agent)
+            render_run_md(j, p, full=args.full)
         else:
-            render_run(j, p, full=args.full, focus_agent=args.agent)
+            render_run(j, p, full=args.full)
 
 
 if __name__ == "__main__":

@@ -167,33 +167,29 @@ def parse_transcript_full(path, full=False):
 
 
 class TranscriptCache(object):
-    """Cache en memoria por (mtime, size, full) — un poll cada 2 s no debe
-    re-parsear transcripts de MB que no cambiaron."""
+    """Cache de parse_transcript_full por (mtime, size, full) — un poll cada
+    2 s no debe re-parsear transcripts de MB que no cambiaron.
 
-    def __init__(self):
-        self._d = {}
-        self._lock = threading.Lock()
+    Delega en ws.FileCache, el mismo mecanismo que cachea el parser del
+    inspector: sello (mtime_ns, size), LRU ACOTADA (esto antes era un dict sin
+    tope en un proceso que vive días: una entrada por cada agente que alguien
+    abriera, para siempre) y thread-safe. Cuando el fichero no se puede sellar
+    —ruta con un NUL, que sube `stat: embedded null character`, un ValueError
+    que NO es OSError— FileCache cae directamente al parser, que sí lo aguanta
+    (os.path.exists() devuelve False y el error va en su campo). Sin ese
+    camino, la excepción subía por do_GET, el hilo del handler moría y el
+    cliente se quedaba sin respuesta: conexión cortada, ni siquiera un 500.
+    """
+
+    def __init__(self, maxsize=ws.TRANSCRIPT_CACHE_MAX):
+        self._c = ws.FileCache(maxsize)
 
     def get(self, path, full=False):
-        try:
-            st = os.stat(path)
-            key = (st.st_mtime, st.st_size, bool(full))
-        # ValueError además de OSError, por lo mismo que en _read_script: una
-        # ruta con un NUL sube `stat: embedded null character`, que NO es
-        # OSError. Aquí eso no era un campo 'error' en la respuesta: la
-        # excepción subía por do_GET, el hilo del handler moría y el cliente se
-        # quedaba sin respuesta (conexión cortada, ni siquiera un 500).
-        # parse_transcript_full sí lo aguanta: os.path.exists() devuelve False.
-        except (OSError, ValueError):
-            return parse_transcript_full(path, full)
-        with self._lock:
-            hit = self._d.get((path, bool(full)))
-            if hit and hit[0] == key:
-                return hit[1]
-        data = parse_transcript_full(path, full)
-        with self._lock:
-            self._d[(path, bool(full))] = (key, data)
-        return data
+        return self._c.get(path, ("full", bool(full)),
+                           lambda: parse_transcript_full(path, full))
+
+    def stats(self):
+        return self._c.stats()
 
 
 CACHE = TranscriptCache()

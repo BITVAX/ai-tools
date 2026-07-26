@@ -29,14 +29,14 @@ keeps commands short and utility-scoped (`/workflow-status:active`) instead of
 # Validate the marketplace + all plugins (run before committing/publishing)
 claude plugin validate . --strict
 
-# Tests (stdlib unittest, no runner config, 192 tests, ~48s)
+# Tests (stdlib unittest, no runner config, 236 tests, ~49s)
 python3 -m unittest discover -s plugins/workflow-status/tests
 
 # Exercise the inspector directly (the fastest dev loop — no plugin reinstall)
 python3 plugins/workflow-status/scripts/workflow-status.py --markdown --all
 python3 plugins/workflow-status/scripts/workflow-status.py --json --list
 python3 plugins/workflow-status/scripts/workflow-status.py --run <id|name-substr>
-python3 plugins/workflow-status/scripts/workflow-status.py --agent <id|label>
+python3 plugins/workflow-status/scripts/workflow-status.py --agent <id-prefix|label>
 
 # Point either script at a fixture/other tree instead of ~/.claude/projects
 python3 plugins/workflow-status/scripts/workflow-status.py --root <dir> --all
@@ -85,6 +85,33 @@ holds all discovery/parsing/rendering behind a flag-based CLI (`--active`/`--lis
 [scripts/workflow-web.py](plugins/workflow-status/scripts/workflow-web.py) imports
 it and serves the same data over HTTP. **Never re-implement parsing in the web
 script** — it loads the inspector as a module for exactly that reason.
+
+That single-parser rule is also why the **read cache lives in the inspector**,
+not in the server. `FileCache` (in `workflow-status.py`) memoizes
+`summarize_agent_transcript` and `read_json_retry`; the web reaches both only
+from *inside* `discover_active() → _live_model() → _live_agent_detail()`, so
+there is no seam to cache from outside without monkey-patching. Measured on the
+real tree: `/api/index` re-parsed every transcript of every live run **on every
+2 s tick** (6.6 MB + 2 MB of final journals; 51 ms → 8 ms per call once cached).
+The CLI gains nothing — one-shot process, all misses — and loses nothing. Rules
+for anything that touches it:
+
+- **Validity is the file, never a clock.** The key is `(path, variant)` and the
+  value is stamped `(st_mtime_ns, st_size)`; a transcript that grows misses and
+  is re-read. **Never add a TTL** — "fresh for N seconds" on a live transcript
+  is exactly the lie the monitor exists not to tell. The stamp is re-taken
+  *after* producing and the value is dropped unless it matches, so a file
+  written *while* being parsed never gets stored as if it were final.
+- **Bounded** (`TRANSCRIPT_CACHE_MAX` 128 / `JSON_CACHE_MAX` 64, LRU): the web
+  process lives for days and every new run brings new agents.
+- **Thread-safe**, with the producer running *outside* the lock — the server is
+  a `ThreadingHTTPServer` and a 6 MB parse must not serialize it. Two threads
+  may parse the same file: wasted work, never corruption.
+- **Cached values are shared and read-only.** Nothing may mutate a dict that
+  came out of `summarize_agent_transcript`/`read_json_retry` — build a new one
+  (`_live_agent_detail` does).
+- No stamp (`os.stat` raising `OSError` *or* `ValueError` — a path with a NUL
+  raises the latter) means "I don't know if it changed": produce, don't cache.
 
 ### Data model the script reads (undocumented CLI internals)
 
@@ -172,6 +199,27 @@ This split is central and easy to get wrong:
     tool-call or may have finished with nobody to write it down.
   - `m["silent"]` is a **new list in the model** alongside `running`/`done`;
     printers read it with `.get()` so an older model dict can't crash them.
+- **`--agent <q>` is a mode, not a filter of `--run`.** It searches *both*
+  worlds (`find_agent_hits`: live census first, then final journals, dropping
+  the final record of a `runId` that is live) and renders that agent's trace
+  with `print_agent_text/md` — or, in `--json`, `agent_hit_to_dict`. Three
+  things it fixes, all of them promises `commands/agent.md` was already making:
+  - the mode **did not exist in the dispatcher**. `main()` chose the live view
+    with `if not (args.all or args.list or args.run or args.json)`, which never
+    named `args.agent`, so `--agent <id>` *alone* — exactly what the slash
+    command runs, `--markdown --agent $ARGUMENTS` — fell through, dropped the
+    request **in silence** and printed the active workflow instead. Keep
+    `args.agent` in that condition even though its branch returns first.
+  - it only ever looked inside **final** journals, so an agent of a *live* run
+    (the one you actually want to watch) could not be found at all.
+  - matching required the **exact** agentId while both live views print
+    `aid[:15]`: the id in front of the user was already truncated. `--agent`
+    now takes an id **prefix** (case-insensitive) or a label substring.
+  With several matches it prints the candidates and how to narrow instead of
+  picking one; with none, a message that says where it looked. **Never exit
+  non-zero on "not found"**: the command file chains the three Python launchers
+  with `||`, so any non-zero status re-runs the whole script with the next
+  interpreter and prints everything twice.
 - **`--all` / `--list` / `--run` / `--json`** → `discover()` reads *final*
   `wf_*.json` journals. It **dedups by `runId`, keeping the most recently written
   file by mtime** (not by `startTime`), so a resumed run replaces the stale prior
@@ -189,8 +237,11 @@ JSON API plus a **single-page UI embedded as the `PAGE` string inside the `.py`*
 (vanilla HTML/CSS/JS — no CDN, no build step: the whole UI ships in that one
 file). It reuses the inspector for everything except `parse_transcript_full()`,
 which re-reads an agent transcript message by message into ordered events
-(`prompt` / `tool_use` / `tool_result` / `assistant_text`); `TranscriptCache` keys on
-`(path, mtime, size, full)` so the client's 2 s poll doesn't re-parse MB-sized files.
+(`prompt` / `tool_use` / `tool_result` / `assistant_text`); `TranscriptCache` is a
+thin wrapper over the inspector's `FileCache` (same stamp, same bound, same
+lock) so the client's 2 s poll doesn't re-parse MB-sized files. It covers only
+`/api/run/<id>/agent/<id>` — everything the *dashboard* polls is cached one
+layer down, inside the inspector.
 
 Endpoints, and the hash route of the view that consumes each one:
 
@@ -277,9 +328,11 @@ than mocking. Coverage by file:
 | `test_activity.py` | the "last activity" clock: `_fs_activity()`, `_live_activity()`, the active gate, the accessors, and that both live printers and the API agree |
 | `test_page.py` | the embedded SPA (`PAGE`): substrings the UI contract needs (pure Python) **plus** the pure JS helpers and the `vDash`/`vRun`/`vScript`/`vAgent` renders, executed in `node` |
 | `test_censo.py` | the live census: frozen journal (2 `started`, 0 `result`) vs 5 transcripts, the `running`/`silent`/`done` split, stable order, `started` with no transcript, and the **no-regression half** — a healthy run's census is byte-for-byte the journal's. Builds its own runs (`build_run()`), not `build_tree()` |
+| `test_agent.py` | the `--agent` mode: live *and* historical hits, id prefix, label substring, ambiguity, no match, `--run` as a narrowing filter, `--json` parity. Most of it drives **`main()`** (in-process, `run_cli()`) plus one real subprocess — the bug was in the dispatcher, so a test that called `find_agent_hits()` would pass with it intact |
+| `test_cache.py` | `FileCache`: growth re-reads, same bytes don't, same-size rewrite caught by mtime, written-while-read isn't stored, LRU bound + eviction order, unstampable path, threads; and end-to-end that a second `/api/index` parses **zero** transcripts (counted by wrapping `_summarize_agent_transcript`) while a grown one is re-parsed |
 
-The historical renderers (`--all`/`--run`/`--agent` text and markdown) still have
-no tests.
+The historical run renderers (`--all`/`--run`, text and markdown) still have no
+tests.
 
 **Optional dependency — `node`.** `test_page.py` shells out to whatever
 `shutil.which("node")` finds, and its three JS classes (`TestPageJs`,
@@ -288,7 +341,7 @@ does `test_censo.TestSilentAgentInTheUI` (2 more, which import
 `test_page`'s `render`/`WellFormed` rather than duplicating the node harness).
 This does **not** break the "pure stdlib, no dependencies" rule: nothing the
 plugin *ships* needs node, only these tests. The trap is that a host without it
-still **ends green** — `Ran 192 tests … OK (skipped=19)`, same test count,
+still **ends green** — `Ran 236 tests … OK (skipped=19)`, same test count,
 `OK` — while the *only* checks that the hand-rolled highlighter doesn't break
 HTML escaping and that `vDash`/`vRun`/`vScript`/`vAgent` emit well-formed HTML
 have quietly not run. So `(skipped=…)` on the last line is not cosmetic: on a UI

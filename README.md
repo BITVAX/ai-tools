@@ -58,7 +58,8 @@ del subcomando:
 /workflow-status:list              # índice de todos los runs (dedup por runId)
 /workflow-status:all               # informe completo del histórico
 /workflow-status:run <id|nombre>   # detalle de un run concreto
-/workflow-status:agent <id|label>  # deep-dive del journal de un agente
+/workflow-status:agent <id|label>  # deep-dive del journal de UN agente, buscado
+                                   # en todos los runs (el id puede ir abreviado)
 /workflow-status:web               # monitor web local: arranca (o reutiliza) el
                                    # servidor y devuelve la URL
 

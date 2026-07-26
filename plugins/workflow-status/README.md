@@ -38,9 +38,15 @@ como plan; los agentes aún no arrancados no se listan (se crean dinámicamente)
 /workflow-status:list              # índice de todos los runs (dedup por runId)
 /workflow-status:all               # informe completo de todos los runs (histórico)
 /workflow-status:run <id|nombre>   # detalle de un run concreto
-/workflow-status:agent <id|label>  # deep-dive del journal de un agente
+/workflow-status:agent <id|label>  # deep-dive del journal de UN agente
 /workflow-status:web               # monitor web local (ver más abajo)
 ```
+
+**`:agent` busca en todos los runs, vivos e históricos**, y el id puede ir
+**abreviado**: basta el principio, que es justo lo que puedes copiar de las
+vistas (imprimen el agentId cortado a 15 caracteres). `--run` sólo *acota* la
+búsqueda; no hace falta. Si lo que escribes casa con varios agentes, en vez de
+elegir uno te lista los candidatos con su run y su estado.
 
 Los parámetros van **después** del subcomando, p.ej.:
 
