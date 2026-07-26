@@ -10,7 +10,7 @@ el marketplace irá creciendo con plugins independientes.
 
 | Plugin | Comandos | Qué hace |
 |--------|----------|----------|
-| [`workflow-status`](plugins/workflow-status/) | `/workflow-status:active` · `:list` · `:all` · `:run` · `:agent` | Inspecciona el estado de los workflows del `Workflow` tool: progreso por fase (hechas/pendientes), tareas terminadas con su acción, qué queda, qué se está haciendo y el journal del agente en curso. En la vista en vivo, cada agente muestra tipo, duración, carga (tool-calls + tokens) y acción actual. |
+| [`workflow-status`](plugins/workflow-status/) | `/workflow-status:active` · `:list` · `:all` · `:run` · `:agent` · `:web` | Inspecciona el estado de los workflows del `Workflow` tool: progreso por fase (hechas/pendientes), tareas terminadas con su acción, qué queda, qué se está haciendo y el journal del agente en curso. En la vista en vivo, cada agente muestra tipo, duración, carga (tool-calls + tokens) y acción actual. Con `:web`, además, un monitor web local en el navegador (dashboard de runs, transcript de cada agente y el script del workflow). |
 
 ## Requisitos
 
@@ -59,11 +59,20 @@ del subcomando:
 /workflow-status:all               # informe completo del histórico
 /workflow-status:run <id|nombre>   # detalle de un run concreto
 /workflow-status:agent <id|label>  # deep-dive del journal de un agente
+/workflow-status:web               # monitor web local: arranca (o reutiliza) el
+                                   # servidor y devuelve la URL
 
 /workflow-status:active --full                # no truncar previews largos
 /workflow-status:run wf_91ca6e12 --full
 /workflow-status:agent verify --run wf_91ca6e12
+/workflow-status:web stop                     # parar el monitor web
+/workflow-status:web --port 9000              # puerto alternativo (def: 8377)
 ```
+
+`:web` abre un dashboard en el navegador (`http://127.0.0.1:8377` por defecto)
+con los runs activos e históricos —con filtro por nombre/uid y estado—, el
+transcript completo de cada agente y el script `.js` del workflow. Es un servidor
+local de stdlib: sin red hacia fuera, sin build y sin dependencias.
 
 El autocompletado te ofrece `workflow-status:…` al teclear `/workflow…`, así que
 no hace falta escribir el prefijo entero.
@@ -88,8 +97,14 @@ Para publicar cambios (mantenedores):
 
 ```bash
 claude plugin validate . --strict             # valida marketplace + plugins
+python3 -m unittest discover -s plugins/workflow-status/tests   # suite (stdlib)
 git commit -am "..." && git push              # actualiza el repo; los clientes hacen 'plugin update'
 ```
+
+La suite es de stdlib puro salvo por un extra **opcional**: los tests de la SPA
+ejecutan su JavaScript en `node` si lo encuentran en el PATH, y se saltan si no
+está (sin `node` la suite acaba en `OK (skipped=17)`, en verde pero sin haber
+probado la interfaz web). El plugin nunca necesita `node`; sólo esos 17 tests.
 
 ## Estructura del repositorio
 
@@ -106,17 +121,22 @@ ai-tools/                              # repo (GitHub: BITVAX/ai-tools)
         │   ├── list.md
         │   ├── all.md
         │   ├── run.md
-        │   └── agent.md
+        │   ├── agent.md
+        │   └── web.md
         ├── scripts/
-        │   └── workflow-status.py     # el inspector (Python 3 stdlib)
+        │   ├── workflow-status.py     # el inspector (Python 3 stdlib)
+        │   └── workflow-web.py        # el monitor web (API + SPA embebida)
+        ├── tests/                     # unittest de stdlib (fixtures + API + SPA)
         └── README.md                  # doc específica del plugin
 ```
 
 ## Cómo funciona `workflow-status` (resumen)
 
-Cada comando ejecuta, vía `${CLAUDE_PLUGIN_ROOT}`, el script empaquetado con el
-flag de su modo y muestra su salida Markdown. El script lee —sin red ni
-dependencias— los ficheros que Claude Code persiste por sesión en
+Cada comando ejecuta, vía `${CLAUDE_PLUGIN_ROOT}`, un script empaquetado y
+muestra su salida Markdown: los cinco modos del inspector llaman a
+`workflow-status.py` con el flag de su modo, y `:web` a `workflow-web.py`, que
+importa al inspector y sirve los mismos datos por HTTP. Se lee —sin red ni
+dependencias— lo que Claude Code persiste por sesión en
 `~/.claude/projects/<cwd>/<session>/`:
 
 | Fichero | Contenido |
@@ -124,6 +144,7 @@ dependencias— los ficheros que Claude Code persiste por sesión en
 | `workflows/wf_<runId>.json` | journal final: estado global + `workflowProgress[]` |
 | `subagents/workflows/<runId>/journal.jsonl` | journal **vivo** (eventos `started`/`result`) |
 | `subagents/workflows/<runId>/agent-<id>.jsonl` | transcript tool-a-tool de cada agente |
+| `workflows/scripts/*<runId>.js` | el script del workflow tal cual se persistió (no todos los runs lo conservan) |
 
 Funciona igual con workflows **vivos** (journal actualizándose) que **inactivos**
 (`completed` / `aborted` / `failed`). Más detalle en

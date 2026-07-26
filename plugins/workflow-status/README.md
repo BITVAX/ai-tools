@@ -20,7 +20,8 @@ Funciona igual con workflows **vivos** (journal actualizándose) que
 
 ## Uso
 
-Cada subcomando es un modo del inspector. `:active` muestra **solo el/los
+Cada subcomando es un modo del inspector (salvo `:web`, que levanta el monitor en
+el navegador — ver más abajo). `:active` muestra **solo el/los
 workflow(s) activos en vivo** — lo que corre AHORA mismo, reconstruido del journal
 vivo; si no hay ninguno, una sola línea lo dice. El histórico queda en `:all` /
 `:list`.
@@ -38,17 +39,29 @@ como plan; los agentes aún no arrancados no se listan (se crean dinámicamente)
 /workflow-status:all               # informe completo de todos los runs (histórico)
 /workflow-status:run <id|nombre>   # detalle de un run concreto
 /workflow-status:agent <id|label>  # deep-dive del journal de un agente
+/workflow-status:web               # monitor web local (ver más abajo)
 ```
 
 Los parámetros van **después** del subcomando, p.ej.:
 
 ```text
 /workflow-status:active --full                # no truncar previews largos
-/workflow-status:active --active-window 3600  # antigüedad máx. (seg) para contar
-                                              # un run como activo (def: 1800)
+/workflow-status:active --active-window 3600  # segundos desde la última ESCRITURA
+                                              # del run para seguir contándolo
+                                              # como activo (def: 1800)
 /workflow-status:run wf_91ca6e12 --full
 /workflow-status:agent verify --run wf_91ca6e12
 ```
+
+**Qué mide la ventana de `--active-window`:** la última vez que el run
+**escribió algo** — lo más nuevo entre el journal vivo y los transcripts de sus
+agentes —, no el mtime del journal. El journal vivo sólo se toca en los
+*hand-off* entre agentes (`started`/`result`), así que un run con un único agente
+trabajando lleva horas sin tocarlo aunque esté a pleno rendimiento (medido en
+el árbol real: journal parado 3634 s mientras el run escribía hacía 2 s). Con la
+escritura real como señal, esos runs ya no desaparecen de `:active`. Límite
+conocido: un agente atascado dentro de **una sola** tool-call no escribe nada y
+sí acaba cayéndose de la lista.
 
 El script subyacente también es ejecutable directamente (acepta los flags
 `--active`/`--list`/`--all`/`--run`/`--agent`/`--full`/`--json`):
@@ -70,6 +83,26 @@ agente (tools, argumentos, resultados y textos), refrescado cada 2 s.
 - `/workflow-status:web --port 9000 --root /otro/projects` — puerto/datos
   alternativos.
 
+Cuatro vistas, cada una con su URL (el hash es navegable y compartible):
+
+| Vista | Ruta | Qué enseña |
+|-------|------|------------|
+| dashboard | `#/` | tarjetas de los runs activos (tiempo en curso, última actividad, chips de fases) + tabla del histórico |
+| run | `#/run/<id>` | las fases como stepper —o, si el workflow no declara ninguna, el progreso por agentes— y la fila de cada agente con tipo, carga, última tool y su tarea asignada |
+| agente | `#/run/<id>/agent/<aid>` | transcript completo tool a tool, con auto-scroll para seguirlo en vivo |
+| script | `#/run/<id>/script` | el `.js` del workflow tal cual se persistió, numerado y con resaltado |
+
+**Visor del script.** El enlace «📜 ver script» de la cabecera del run abre el
+fichero `workflows/scripts/*<runId>.js` que Claude Code guardó: es la fuente real
+de las fases y del nombre del workflow. No todos los runs lo conservan; cuando
+falta, en vez del enlace aparece la etiqueta «sin script» explicando por qué (y
+no se inventa nada). Esta vista **no** entra en el refresco de 2 s —un `.js`
+puede ocupar decenas de KB—: se carga una vez al entrar.
+
+**Filtro del histórico.** Encima de la tabla hay una caja de búsqueda (por nombre
+o por uid) y un desplegable de estados; filtran en el cliente, sin recargar, y el
+contador dice cuántos runs quedan a la vista («7 de 18»).
+
 También se puede lanzar a mano:
 `python3 scripts/workflow-web.py` (foreground) o `--ensure` (background).
 
@@ -81,8 +114,9 @@ persiste por sesión bajo `~/.claude/projects/<cwd>/<session>/`:
 | Fichero | Contenido |
 |---------|-----------|
 | `workflows/wf_<runId>.json` | journal FINAL: estado global + `workflowProgress[]` (se escribe al **terminar/abortar**) |
-| `subagents/workflows/<runId>/journal.jsonl` | journal **VIVO** (eventos `started`/`result`) — base de la vista en vivo de los runs activos |
-| `subagents/workflows/<runId>/agent-<id>.jsonl` | transcript tool-a-tool de cada agente |
+| `subagents/workflows/<runId>/journal.jsonl` | journal **VIVO** (eventos `started`/`result`) — base de la vista en vivo de los runs activos; sólo se escribe en los hand-off entre agentes |
+| `subagents/workflows/<runId>/agent-<id>.jsonl` | transcript tool-a-tool de cada agente; crece cada pocos segundos, así que es la señal real de que el run sigue trabajando |
+| `workflows/scripts/*<runId>.js` | el script del workflow (nombre y fases) — lo que enseña el visor de `:web` cuando el run lo conservó |
 
 El histórico (`--all`/`--list`) deduplica por `runId` quedándose con el journal
 escrito más recientemente, así un run reanudado reemplaza al registro viejo en

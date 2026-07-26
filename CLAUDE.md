@@ -29,7 +29,7 @@ keeps commands short and utility-scoped (`/workflow-status:active`) instead of
 # Validate the marketplace + all plugins (run before committing/publishing)
 claude plugin validate . --strict
 
-# Tests (stdlib unittest, no runner config, ~12s)
+# Tests (stdlib unittest, no runner config, 159 tests, ~45s)
 python3 -m unittest discover -s plugins/workflow-status/tests
 
 # Exercise the inspector directly (the fastest dev loop — no plugin reinstall)
@@ -54,7 +54,9 @@ interpreter the host has: `python3` on Linux/macOS, `py` on Windows (where a bar
 already cover both: they try `py -X utf8` first, then `python3`, then `python` (see
 the `!` line in e.g. [active.md](plugins/workflow-status/commands/active.md)).
 
-The tests cover `workflow-web.py` only; verify inspector/renderer changes by eye
+The suite covers both scripts (see [Tests](#tests)), but the page tests need
+**`node`** on the PATH or they self-skip — run the suite on a host that has it
+before claiming the UI is green. Either way, also sanity-check changes by eye
 against real journals under `~/.claude/projects/`.
 
 ## Architecture
@@ -95,8 +97,8 @@ to break when the CLI changes:
 |------|------|
 | `workflows/wf_<runId>.json` | **Final** journal: global state + `workflowProgress[]` (one entry per agent). Written when a run *ends* (`completed`/`aborted`/`failed`). |
 | `subagents/workflows/<runId>/journal.jsonl` | **Live** journal: append-only `started`/`result` events. Basis for the live view of *active* runs. **These events carry NO timestamp**, and the file is only written on agent hand-offs (18 agents = 34 lines total) — so its mtime is *not* a measure of activity. |
-| `subagents/workflows/<runId>/agent-<id>.jsonl` | Per-agent tool-by-tool transcript. Each record has an ISO-8601 `timestamp` — the **only** per-agent clock. `.meta.json` sidecar holds `agentType`. |
-| `workflows/scripts/*<runId>.js` | The persisted workflow script — parsed best-effort for the run `name` and phase titles. |
+| `subagents/workflows/<runId>/agent-<id>.jsonl` | Per-agent tool-by-tool transcript. Each record has an ISO-8601 `timestamp` — the **only** per-agent clock. Grows every few seconds while an agent works, so its **mtime is the run's real activity signal**. `.meta.json` sidecar holds `agentType`. |
+| `workflows/scripts/*<runId>.js` | The persisted workflow script — parsed best-effort for the run `name` and phase titles. Roughly half the runs on the real tree don't have one (`hasScript`), and served raw by `/api/run/<id>/script`. |
 
 Because `journal.jsonl` has no timestamps, **per-agent duration is reconstructed
 from the transcript**: start = first record's `timestamp`, end = last record's
@@ -149,13 +151,50 @@ which re-reads an agent transcript message by message into ordered events
 (`prompt` / `tool_use` / `tool_result` / `assistant_text`); `TranscriptCache` keys on
 `(path, mtime, size, full)` so the client's 2 s poll doesn't re-parse MB-sized files.
 
+Endpoints, and the hash route of the view that consumes each one:
+
+| Endpoint | Hash route | Notes |
+|----------|------------|-------|
+| `GET /api/health` | — | `{ok, version, root}`; also the "already running?" probe |
+| `GET /api/index` | `#/` (`vDash`) | active + history, polled every 2 s |
+| `GET /api/run/<id>` | `#/run/<id>` (`vRun`) | live *or* final payload, same shape |
+| `GET /api/run/<id>/agent/<aid>` | `#/run/<id>/agent/<aid>` (`vAgent`) | full transcript; `?full=1` unclips |
+| `GET /api/run/<id>/script` | `#/run/<id>/script` (`vScript`) | the persisted `.js`, own endpoint on purpose |
+| `POST /api/shutdown` | — | `stop` |
+
+`/api/run/<id>/script` is **not** folded into `/api/run/<id>` because that one is
+re-fetched every 2 s and the script is tens of KB; the client leaves the script
+view out of the poll for the same reason (`r.v!=="script"` in `tick()`). It
+clips at `MAX_SCRIPT` with `truncated: true`, and `vScript` renders it with a
+line gutter and a hand-rolled highlighter (`hi()` escapes *first*, then wraps
+tokens — regexes never see raw `<`).
+
+Fields the payloads carry beyond the obvious, each answering "what does this
+view genuinely know?":
+
+- `elapsedS` — how long a *live* run has been going (min `start_ts` across its
+  agents), `null` when no transcript gives a date. `durationMs` stays `null` for
+  live runs: a run in flight has no final duration and mustn't fake one.
+- `lastActivityS` — age of the real activity clock (see above), `null` when no
+  clock is readable; the UI paints "sin actividad legible", never "hace —".
+- `promptPreview` — what the agent was actually asked, served for live *and*
+  finished agents; the same string the inspector falls back to in its
+  `rol / prompt` column.
+- `label` — `null` when there is no name beyond the `agentId` the client already
+  has. Painting the uid as if it were a label printed it twice.
+- `hasName` / `hasScript` — see the bullet below.
+
 Contract points the tests pin down — don't change them casually:
 
 - `GET /api/index` merges live + historical and **drops the final record when that
   `runId` is live**, so a resumed run never shows twice.
-- **Data errors are a field, not a status.** Missing/corrupt transcript → HTTP 200
-  with `error` set and the UI paints a warning; 404 is only for an unknown
-  route/run/agent.
+- **Data errors are a field, not a status.** Anything about the *data* — missing
+  or corrupt transcript, a run that kept no `.js`, undecodable bytes — is HTTP
+  200 with `error` set and the UI paints a warning. 404 is only for an unknown
+  *route* or an unknown *run*: an `agentId` that doesn't exist inside a known run
+  answers 200 with the transcript error, because the API can't tell "never
+  existed" from "not written yet" (pinned by
+  `test_api.TestAgent.test_agent_errors_as_field`).
 - **`hasName` is not `hasScript`.** Two independent facts that the UI once
   merged into one label: `_name_fields()` says whether we know the run's *name*
   (`workflowName`, or `name:` inside the `.js`), `_has_script()` whether the
@@ -181,8 +220,32 @@ Contract points the tests pin down — don't change them casually:
 `fixtures.build_tree()` writes a synthetic `~/.claude/projects` tree (finished run,
 live run, *obsolete final journal for the live run*, corrupt transcript, agent with
 no transcript) so tests never touch real journals; add new edge cases there rather
-than mocking. They cover `workflow-web.py` plus the inspector helpers the API rides
-on (`test_inspector.py`, `test_activity.py`); the historical renderers have none.
+than mocking. Coverage by file:
+
+| File | What it pins |
+|------|--------------|
+| `test_api.py` | the HTTP endpoints end to end (health/version, index merge+dedup, run, agent, script, host check, `--ensure`/shutdown) |
+| `test_script.py` | `GET /api/run/<id>/script` on its own: live vs. finished run, no script on disk, clipping, unreadable bytes |
+| `test_transcript.py` | `parse_transcript_full()` + `TranscriptCache` |
+| `test_inspector.py` | inspector helpers the API rides on: tool-arg summary, `_role_or_prompt()`, `script_path_of()`, odd/undecodable records |
+| `test_activity.py` | the "last activity" clock: `_fs_activity()`, `_live_activity()`, the active gate, the accessors, and that both live printers and the API agree |
+| `test_page.py` | the embedded SPA (`PAGE`): substrings the UI contract needs (pure Python) **plus** the pure JS helpers and the `vDash`/`vRun`/`vScript`/`vAgent` renders, executed in `node` |
+
+The historical renderers (`--all`/`--run`/`--agent` text and markdown) still have
+no tests.
+
+**Optional dependency — `node`.** `test_page.py` shells out to whatever
+`shutil.which("node")` finds, and its three JS classes (`TestPageJs`,
+`TestPageRender`, `TestHistoryFilter`, 17 tests) carry `@skipUnless(NODE)`. This
+does **not** break the "pure stdlib, no dependencies" rule: nothing the plugin
+*ships* needs node, only this one test file. The trap is that a host without it
+still **ends green** — `Ran 159 tests … OK (skipped=17)`, same test count,
+`OK` — while the *only* checks that the hand-rolled highlighter doesn't break
+HTML escaping and that `vDash`/`vRun`/`vScript`/`vAgent` emit well-formed HTML
+have quietly not run. So `(skipped=…)` on the last line is not cosmetic: on a UI
+change it means the UI wasn't tested. Verify node is on the PATH before claiming
+a green run covers the page. Never make node mandatory either: it must stay a
+`skipUnless`, never an import or a hard failure.
 
 `build_tree()` writes every file in one go, so all clocks are equal and any
 mtime-vs-real-activity bug is invisible: anything about *time* must call
@@ -209,6 +272,15 @@ breaks both loaders silently.
   view (`_live_model` → `discover_active` → `/api/index`) hanging off a keyword
   argument someone can drop in a cleanup. A docstring that promises "never
   raises" must be backed by the `except`, not by the encoding kwarg.
+- **One clock for "last activity", read through the accessors.** Whatever
+  answers "when did this run last do something" is computed once in
+  `_live_activity()`, stored as `m["activity"]`, and read *only* via
+  `live_activity_of(m)` / `live_activity_age_s(m, now)` — inspector printers and
+  both web payloads alike, no second `os.stat()` downstream. `m["mtime"]` stays
+  in the model as the last hand-off and is **never painted**; re-deriving
+  activity from it is the exact bug this replaced. The accessors return `None`
+  when no clock is readable, and `None` must be rendered as "unknown", never as
+  age zero.
 - **State vocabulary** is normalized via the `*_STATES` sets and `BUCKETS` near
   the top of the script. Add new CLI states there, not with scattered string
   checks.
@@ -226,6 +298,13 @@ breaks both loaders silently.
   marketplace *entry* has no `version` field; what it does carry is a plugin
   `description` listing the commands, which silently drifts when you add one
   (`metadata.version` there is the marketplace's own, tracked separately).
+  **Bump the minor on every feature branch** (0.1 → 0.2 → … → 0.5): shipping a
+  new endpoint or view under the version already on `master` makes
+  `/api/health` lie about which build is answering. That matters because
+  `--ensure` reuses *any* server that answers health on the port without
+  comparing versions — a long-lived process from the previous release keeps
+  serving the old UI, and `version` is the only clue that the code you edited
+  isn't the code running.
 
 ### Publishing
 

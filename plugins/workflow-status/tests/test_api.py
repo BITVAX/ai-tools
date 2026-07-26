@@ -69,7 +69,7 @@ class TestHealth(ApiTestCase):
     def test_health(self):
         h = self.get("/api/health")
         self.assertTrue(h["ok"])
-        self.assertEqual(h["version"], "0.4.0")
+        self.assertEqual(h["version"], "0.5.0")
         self.assertEqual(h["root"], self.root)
 
 
