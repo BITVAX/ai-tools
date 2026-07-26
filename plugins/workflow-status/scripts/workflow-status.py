@@ -150,11 +150,22 @@ def fmt_span(start, end):
 
 # --- descubrimiento de journals --------------------------------------------
 def read_json_retry(path, tries=3):
-    """Lee un JSON tolerando una escritura a medio camino (workflow vivo)."""
+    """Lee un JSON tolerando una escritura a medio camino (workflow vivo).
+
+    encoding="utf-8" NO es opcional: el CLI escribe estos journals en UTF-8 y
+    llevan emojis y flechas (✅ ▶ → 🎯) en logs y resultados. Sin el encoding
+    explícito, open() usa la codificación local — cp1252 en Windows — y un solo
+    emoji lanza UnicodeDecodeError, que al ser subclase de ValueError caía en el
+    except de abajo, agotaba los reintentos y devolvía __error__: el journal se
+    descartaba EN SILENCIO y el run desaparecía del histórico.
+    Sólo se notaba en el monitor web, porque los comandos lo tapaban lanzando el
+    inspector con `py -X utf8` mientras que el servidor de --ensure no lo hacía:
+    5 de 16 runs reales eran invisibles en la web y visibles en el CLI.
+    """
     last = None
     for _ in range(tries):
         try:
-            with open(path, "r") as fh:
+            with open(path, "r", encoding="utf-8") as fh:
                 return json.load(fh)
         except (json.JSONDecodeError, ValueError) as exc:
             last = exc

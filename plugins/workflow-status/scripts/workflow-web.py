@@ -1047,7 +1047,13 @@ def main():
         if _health(args.port):
             print("workflow-web ya está corriendo: %s" % url)
             return
-        cmd = [sys.executable, os.path.abspath(__file__),
+        # -X utf8: el servidor hereda el modo UTF-8 que los comandos ya se
+        # aplican en su línea `!`. Sin él, el hijo arranca con la codificación
+        # local (cp1252 en Windows) y cualquier lectura de fichero que no fije
+        # encoding explícito trata los journals —que el CLI escribe en UTF-8—
+        # como cp1252. Es defensa en profundidad: read_json_retry ya fija el
+        # suyo, pero el servidor no puede depender de que nadie lo olvide.
+        cmd = [sys.executable, "-X", "utf8", os.path.abspath(__file__),
                "--port", str(args.port), "--root", args.root,
                "--active-window", str(args.active_window)]
         kw = {"stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL,
