@@ -14,7 +14,7 @@ Design rule: **one utility = one plugin.** The marketplace grows by adding more
 small plugins, not by piling commands into one. It currently ships one plugin,
 `workflow-status`, installed with `/plugin install workflow-status@bitvax-ai`,
 which inspects runs launched with Claude Code's `Workflow` tool. Its commands are
-`/workflow-status:active`, `:list`, `:all`, `:run`, `:agent`.
+`/workflow-status:active`, `:list`, `:all`, `:run`, `:agent`, `:web`.
 
 **Command namespacing is fixed to the plugin name** — `/<plugin-name>:<command>`,
 and subdirectories under `commands/` only *add* segments
@@ -29,21 +29,33 @@ keeps commands short and utility-scoped (`/workflow-status:active`) instead of
 # Validate the marketplace + all plugins (run before committing/publishing)
 claude plugin validate . --strict
 
-# Exercise the core script directly (the fastest dev loop — no plugin reinstall)
-python plugins/workflow-status/scripts/workflow-status.py --markdown --all
-python plugins/workflow-status/scripts/workflow-status.py --json --list
-python plugins/workflow-status/scripts/workflow-status.py --run <id|name-substr>
-python plugins/workflow-status/scripts/workflow-status.py --agent <id|label>
+# Tests (stdlib unittest, no runner config, ~12s)
+python3 -m unittest discover -s plugins/workflow-status/tests
 
-# Point the script at a fixture/other tree instead of ~/.claude/projects
-python plugins/workflow-status/scripts/workflow-status.py --root <dir> --all
+# Exercise the inspector directly (the fastest dev loop — no plugin reinstall)
+python3 plugins/workflow-status/scripts/workflow-status.py --markdown --all
+python3 plugins/workflow-status/scripts/workflow-status.py --json --list
+python3 plugins/workflow-status/scripts/workflow-status.py --run <id|name-substr>
+python3 plugins/workflow-status/scripts/workflow-status.py --agent <id|label>
+
+# Point either script at a fixture/other tree instead of ~/.claude/projects
+python3 plugins/workflow-status/scripts/workflow-status.py --root <dir> --all
+
+# Web monitor (http://127.0.0.1:8377)
+python3 plugins/workflow-status/scripts/workflow-web.py            # foreground
+python3 plugins/workflow-status/scripts/workflow-web.py --ensure   # detached
+python3 plugins/workflow-status/scripts/workflow-web.py stop
 ```
 
-On Windows the launcher tries `py` first, then `python3`, then `python` (see the
-`!` line in any command file, e.g.
-[active.md](plugins/workflow-status/commands/active.md)); when testing locally use
-whichever is on PATH. There are no automated tests — verify changes by running the
-script against real journals under `~/.claude/projects/`.
+This repo is developed from **both Linux and Windows** — keep everything here
+portable (paths via `os.path`, no shell-specific glue) and use whichever
+interpreter the host has: `python3` on Linux/macOS, `py` on Windows (where a bare
+`python` may be the Microsoft Store stub that just errors out). The command files
+already cover both: they try `py -X utf8` first, then `python3`, then `python` (see
+the `!` line in e.g. [active.md](plugins/workflow-status/commands/active.md)).
+
+The tests cover `workflow-web.py` only; verify inspector/renderer changes by eye
+against real journals under `~/.claude/projects/`.
 
 ## Architecture
 
@@ -55,18 +67,22 @@ For each plugin, declaration layers point at one executable:
 2. [plugins/workflow-status/.claude-plugin/plugin.json](plugins/workflow-status/.claude-plugin/plugin.json)
    — the plugin manifest (name, version, keywords).
 3. [plugins/workflow-status/commands/](plugins/workflow-status/commands/) — **one
-   `.md` per subcommand** (`active`, `list`, `all`, `run`, `agent`). Each is a thin
-   wrapper: its frontmatter `allowed-tools` whitelists the Python launchers, and
-   its `!`-prefixed line runs the script via `${CLAUDE_PLUGIN_ROOT}` with that
+   `.md` per subcommand** (`active`, `list`, `all`, `run`, `agent`, `web`). Each is
+   a thin wrapper: its frontmatter `allowed-tools` whitelists the Python launchers,
+   and its `!`-prefixed line runs a script via `${CLAUDE_PLUGIN_ROOT}` with that
    command's mode flag (`active` passes *no* flag → the live view) plus
-   `$ARGUMENTS`, then injects the Markdown output. Every body tells Claude to print
-   the output **verbatim** — no summarizing. To add a subcommand, copy one and
-   change the flag.
+   `$ARGUMENTS`, then injects the output. Every body tells Claude to print the
+   output **verbatim** — no summarizing. To add a status subcommand, copy one and
+   change the flag; `web.md` is the exception — it targets `workflow-web.py
+   --ensure`, not a mode of the inspector.
 
-All real logic lives in
-[scripts/workflow-status.py](plugins/workflow-status/scripts/workflow-status.py),
-which keeps a single flag-based CLI (`--active`/`--list`/`--all`/`--run`/`--agent`/
-`--full`/`--json`); the command files are just per-mode wrappers over it.
+Two scripts, one parser.
+[scripts/workflow-status.py](plugins/workflow-status/scripts/workflow-status.py)
+holds all discovery/parsing/rendering behind a flag-based CLI (`--active`/`--list`/
+`--all`/`--run`/`--agent`/`--full`/`--json`/`--markdown`);
+[scripts/workflow-web.py](plugins/workflow-status/scripts/workflow-web.py) imports
+it and serves the same data over HTTP. **Never re-implement parsing in the web
+script** — it loads the inspector as a module for exactly that reason.
 
 ### Data model the script reads (undocumented CLI internals)
 
@@ -106,6 +122,47 @@ This split is central and easy to get wrong:
   file by mtime** (not by `startTime`), so a resumed run replaces the stale prior
   record instead of duplicating it or showing an obsolete state.
 
+### The web monitor (`workflow-web.py`)
+
+Backs `/workflow-status:web`: a `ThreadingHTTPServer` on `127.0.0.1:8377` serving a
+JSON API plus a **single-page UI embedded as the `PAGE` string inside the `.py`**
+(vanilla HTML/CSS/JS — no CDN, no build step: the whole UI ships in that one
+file). It reuses the inspector for everything except `parse_transcript_full()`,
+which re-reads an agent transcript message by message into ordered events
+(`prompt` / `tool_use` / `tool_result` / `assistant_text`); `TranscriptCache` keys on
+`(path, mtime, size, full)` so the client's 2 s poll doesn't re-parse MB-sized files.
+
+Contract points the tests pin down — don't change them casually:
+
+- `GET /api/index` merges live + historical and **drops the final record when that
+  `runId` is live**, so a resumed run never shows twice.
+- **Data errors are a field, not a status.** Missing/corrupt transcript → HTTP 200
+  with `error` set and the UI paints a warning; 404 is only for an unknown
+  route/run/agent.
+- Blobs clip to `MAX_BLOB` (8 KB) with `truncated: true`; `?full=1` returns whole.
+- **Security posture:** localhost-only bind *and* a per-request `Host` header check
+  (403 otherwise) against DNS rebinding. Keep both.
+- **Pid-less lifecycle:** "already running?" is `GET /api/health`, not a pidfile.
+  `--ensure` spawns a detached child (`DETACHED_PROCESS` on Windows,
+  `start_new_session` elsewhere), polls health, and exits non-zero printing `ERROR`
+  if it never answers; `stop` is `POST /api/shutdown`.
+
+### Tests
+
+[plugins/workflow-status/tests/](plugins/workflow-status/tests/) — stdlib
+`unittest`, no runner config, no network beyond an ephemeral loopback port.
+`fixtures.build_tree()` writes a synthetic `~/.claude/projects` tree (finished run,
+live run, *obsolete final journal for the live run*, corrupt transcript, agent with
+no transcript) so tests never touch real journals; add new edge cases there rather
+than mocking. They cover `workflow-web.py`; the inspector's renderers have no tests.
+
+Two gotchas: the tests `import fixtures` as a top-level module, so the **tests dir
+must be the discovery start dir** (`-s plugins/workflow-status/tests`); and both
+`fixtures.py` and `workflow-web.py` load their target through
+`importlib.util.spec_from_file_location` because `workflow-status.py` /
+`workflow-web.py` **have hyphens and cannot be `import`ed** — renaming either file
+breaks both loaders silently.
+
 ### Conventions to preserve
 
 - **Pure stdlib, no dependencies.** Never add an import that needs `pip`.
@@ -119,12 +176,17 @@ This split is central and easy to get wrong:
 - **Three output modes must stay in parity:** terminal/ANSI (default),
   `--markdown` (UI tables, used by the slash command), and `--json`
   (machine-readable). A change to what's reported usually needs touching all
-  three render paths.
+  three render paths — and, if it changes `run_to_dict()`/`_live_model()`, the
+  web API payloads that build on them too.
 - **Windows-safe output:** stdout/stderr are reconfigured to UTF-8 at startup so
   the box-drawing/emoji characters don't raise `UnicodeEncodeError` on cp1252
   consoles. Don't remove that shim.
-- **Version bumps** must be kept in sync across `plugin.json` and the marketplace
-  entry in `marketplace.json`.
+- **Version bumps touch three places:** `plugin.json`, the `VERSION` constant in
+  `workflow-web.py` (served by `/api/health`), and the assertion on it in
+  `tests/test_api.py` — a bump with a stale constant fails the suite. The
+  marketplace *entry* has no `version` field; what it does carry is a plugin
+  `description` listing the commands, which silently drifts when you add one
+  (`metadata.version` there is the marketplace's own, tracked separately).
 
 ### Publishing
 
