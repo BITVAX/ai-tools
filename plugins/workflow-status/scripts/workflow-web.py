@@ -252,7 +252,10 @@ def api_index(root, window):
         act.append({"runId": m["runId"], "name": name, "hasName": has_name,
                     "agents": len(m["order"]), "done": len(m["done"]),
                     "running": len(m["running"]),
-                    "lastActivityS": max(0, int(now - m["mtime"])),
+                    # actividad REAL (journal + transcripts), por el accesor
+                    # del inspector: aquí no se vuelve a mirar el disco, y
+                    # m["mtime"] —el último hand-off— no se publica jamás.
+                    "lastActivityS": ws.live_activity_age_s(m, now),
                     "elapsedS": _live_elapsed_s(m, now),
                     "phases": m["phases"]})
     hist = []
@@ -320,7 +323,9 @@ def _live_run_payload(m):
             "totalTokens": sum(a["tokens"] for a in agents),
             "totalToolCalls": sum(a["calls"] for a in agents),
             "model": None, "taskId": None,
-            "lastActivityS": max(0, int(now - m["mtime"])),
+            # misma fuente que el índice: la actividad real del run, no el
+            # mtime del journal (que sólo se mueve en los hand-off)
+            "lastActivityS": ws.live_activity_age_s(m, now),
             "phases": [{"index": i + 1, "title": t, "detail": "",
                         "total": None, "counts": None}
                        for i, t in enumerate(m["phases"])],
@@ -698,7 +703,9 @@ function vDash(d){
   a.running+' en curso</div>'+
   '<div class="cardmeta dim">'+
   (a.elapsedS!=null?'⏱ '+fmtSec(a.elapsedS)+' · ':"")+
-  'última actividad hace '+ago(a.lastActivityS)+
+  // null = ningún reloj legible; no se pinta "hace —" como si fuese una edad
+  (a.lastActivityS!=null?'última actividad hace '+ago(a.lastActivityS):
+   'sin actividad legible')+
   '</div>'+(a.phases.length?'<div class="phasechips">'+
   a.phases.map(t=>'<span>'+esc(t)+'</span>').join("")+'</div>':
   '<div class="phasechips"><span>sin fases declaradas</span></div>')+

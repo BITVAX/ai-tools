@@ -3,6 +3,7 @@ import importlib.util
 import json
 import os
 import threading
+import time
 import urllib.request
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
@@ -205,6 +206,21 @@ def build_tree_with_scripts(root):
     _w(os.path.join(sd, "workflows", "scripts", FINAL_SCRIPT_NAME),
        FINAL_SCRIPT_JS)
     return root
+
+
+def age_files(secs, *paths):
+    """Envejece ficheros: les deja mtime/atime = ahora - secs. Devuelve ese
+    epoch. Con secs NEGATIVO los manda al FUTURO (relojes desajustados).
+
+    Imprescindible para cualquier test de "última actividad": build_tree()
+    escribe el árbol entero de una tacada, así que todos los relojes valen lo
+    mismo y confundir el mtime del journal con la actividad real es INVISIBLE.
+    os.utime es lo único que separa un reloj de otro.
+    """
+    t = time.time() - secs
+    for p in paths:
+        os.utime(p, (t, t))
+    return t
 
 
 def script_path(root, session, name):

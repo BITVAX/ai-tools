@@ -94,7 +94,7 @@ to break when the CLI changes:
 | File | Role |
 |------|------|
 | `workflows/wf_<runId>.json` | **Final** journal: global state + `workflowProgress[]` (one entry per agent). Written when a run *ends* (`completed`/`aborted`/`failed`). |
-| `subagents/workflows/<runId>/journal.jsonl` | **Live** journal: append-only `started`/`result` events. Basis for the live view of *active* runs. **These events carry NO timestamp.** |
+| `subagents/workflows/<runId>/journal.jsonl` | **Live** journal: append-only `started`/`result` events. Basis for the live view of *active* runs. **These events carry NO timestamp**, and the file is only written on agent hand-offs (18 agents = 34 lines total) — so its mtime is *not* a measure of activity. |
 | `subagents/workflows/<runId>/agent-<id>.jsonl` | Per-agent tool-by-tool transcript. Each record has an ISO-8601 `timestamp` — the **only** per-agent clock. `.meta.json` sidecar holds `agentType`. |
 | `workflows/scripts/*<runId>.js` | The persisted workflow script — parsed best-effort for the run `name` and phase titles. |
 
@@ -108,10 +108,22 @@ This split is central and easy to get wrong:
 
 - **Default / `--active`** (the `/workflow-status:active` command passes *no* flag)
   → `discover_active()` reconstructs running runs from the *live* `journal.jsonl`.
-  A run counts as active only if that file was touched within `ACTIVE_WINDOW_SEC`
-  (1800s, override with `--active-window`) **and** no final journal exists yet —
-  this excludes "zombie" runs killed without a final journal. With nothing active,
-  output is a single line; the historical dump is intentionally withheld.
+  A run counts as active only if the run **wrote something** within
+  `ACTIVE_WINDOW_SEC` (1800s, override with `--active-window`) **and** no final
+  journal exists yet — this excludes "zombie" runs killed without a final journal.
+  "Wrote something" is *not* the journal's mtime: that file only moves on agent
+  hand-offs (`started`/`result`), so a run whose single long agent is grinding
+  looks idle for hours (measured on the real tree: journal 3634s stale while the
+  run was writing 2s ago). `_fs_activity()` takes the newest mtime of
+  `journal.jsonl` **and** every `agent-*.jsonl`; `_live_activity()` maxes that
+  with the journal mtime and the already-parsed `det['end_ts']`, dropping clocks
+  more than `FUTURE_GRACE_SEC` ahead of now (a future timestamp would otherwise
+  make a run immortal). Everything downstream — both live printers and both web
+  payloads — reads it through `live_activity_of()` /`live_activity_age_s()`
+  (`None` = no readable clock, paint a dash) and **never** `m["mtime"]`, which
+  stays in the model only as the last hand-off. Known limit: an agent stuck
+  inside a single tool-call writes nothing and still ages out. With nothing
+  active, output is a single line; the historical dump is intentionally withheld.
   `_live_model()` then enriches each agent via `_live_agent_detail()` (one
   transcript read per agent) with **type, duration, load (tool-calls + tokens),
   and last tool/action** — the columns shown by `print_active_md/text`. Phases are
@@ -154,7 +166,13 @@ Contract points the tests pin down — don't change them casually:
 `fixtures.build_tree()` writes a synthetic `~/.claude/projects` tree (finished run,
 live run, *obsolete final journal for the live run*, corrupt transcript, agent with
 no transcript) so tests never touch real journals; add new edge cases there rather
-than mocking. They cover `workflow-web.py`; the inspector's renderers have no tests.
+than mocking. They cover `workflow-web.py` plus the inspector helpers the API rides
+on (`test_inspector.py`, `test_activity.py`); the historical renderers have none.
+
+`build_tree()` writes every file in one go, so all clocks are equal and any
+mtime-vs-real-activity bug is invisible: anything about *time* must call
+`fixtures.age_files(secs, *paths)` (`os.utime`; negative = future) to pull the
+clocks apart first.
 
 Two gotchas: the tests `import fixtures` as a top-level module, so the **tests dir
 must be the discovery start dir** (`-s plugins/workflow-status/tests`); and both

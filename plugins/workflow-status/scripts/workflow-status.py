@@ -200,17 +200,149 @@ def discover(root):
 
 
 # --- runs EN VUELO (estado vivo: aún sin journal final) --------------------
-# Un run cuenta como "activo" sólo si su journal vivo se tocó hace menos de
-# esto. Generoso para no perder un agente largo, pero excluye runs zombies
-# (matados sin journal final, con un agente colgado) que si no saldrían como
-# activos para siempre. Override con --active-window <segundos>.
+# Un run cuenta como "activo" sólo si se le vio ESCRIBIR algo hace menos de
+# esto. El VALOR no ha cambiado (siguen siendo 30 min); lo que cambió es QUÉ
+# se mide. Antes era el mtime de journal.jsonl, y ese fichero sólo se toca en
+# los hand-off entre agentes ('started'/'result': un run de 18 agentes son 34
+# líneas EN TOTAL), así que un run con un agente largo y nadie arrancando ni
+# terminando dejaba de "tener actividad" y DESAPARECÍA de la vista de activos
+# justo mientras estaba trabajando: medido en el árbol real, un run con 4
+# agentes en marcha llevaba 3634 s sin tocar el journal (el doble de esta
+# ventana) y había escrito hacía 2 s.
+# Ahora se mide la última escritura observable del run: journal.jsonl **o**
+# cualquier agent-*.jsonl (ver _fs_activity/_live_activity).
+#
+# LÍMITE CONOCIDO: a un agente sólo se le "ve" cuando su transcript crece, o
+# sea cuando una tool VUELVE. Si se pasa 40 min dentro de UNA sola tool-call no
+# escribe nada y se sigue cayendo de la lista exactamente igual que antes; esta
+# ventana no lo arregla, sólo elimina los huecos ENTRE tools. Los huecos
+# medidos en el árbol real (máx. 279 s) son un máximo OBSERVADO, no una cota:
+# por eso la ventana sigue siendo generosa. Override con --active-window.
 ACTIVE_WINDOW_SEC = 1800  # 30 min
+
+# Un reloj por delante de 'now' no es actividad: es desajuste. Hasta esta
+# holgura se toma como "ahora" (entre que tomamos now y statamos los ficheros
+# el run puede escribir, y NTP mueve el reloj del sistema); más allá se
+# DESCARTA ese candidato y se cae a los otros relojes. Sin el descarte, un
+# timestamp adelantado —un mtime tocado a mano, un transcript con fecha
+# futura— haría que now - actividad fuese siempre negativo: el run quedaría
+# INMORTAL en la lista de activos y su edad clavada en 0 s para siempre.
+FUTURE_GRACE_SEC = 120
+
+
+def _fs_activity(d):
+    """Epoch de la última escritura observable en el dir de un run vivo.
+
+    Es el max de los mtimes de journal.jsonl y de todos los agent-*.jsonl: un
+    os.scandir + un os.stat por fichero, SIN abrir ni parsear nada, para poder
+    usarse ANTES de decidir si el run entra siquiera en la lista.
+
+    os.stat(e.path) a propósito, y NO e.stat(): en Windows el segundo devuelve
+    los datos CACHEADOS en la entrada de directorio, justo en los ficheros que
+    otro proceso tiene abiertos y está escribiendo — o sea, exactamente los que
+    aquí importan.
+
+    Devuelve 0.0 cuando no hay nada legible, incluido el OSError de scandir
+    (permisos, o el sharing violation transitorio de Windows sobre un dir que
+    otro proceso está escribiendo). Ese 0.0 significa "no sé", NO "hace mucho":
+    quien llama lo combina SIEMPRE con el mtime del journal en _live_activity,
+    que es la señal vieja y siempre está disponible. Usado a solas, un scandir
+    fallido borraría un run vivo de la lista sin dejar rastro — justo la clase
+    de fallo que este código existe para eliminar.
+    """
+    best = 0.0
+    try:
+        with os.scandir(d) as it:
+            for e in it:
+                n = e.name
+                if n != "journal.jsonl" and not (n.startswith("agent-")
+                                                 and n.endswith(".jsonl")):
+                    continue
+                try:
+                    m = os.stat(e.path).st_mtime
+                except OSError:
+                    continue
+                if m > best:
+                    best = m
+    except OSError:
+        return 0.0
+    return best
+
+
+def _live_activity(journal_mtime, fs_activity, details, now=None):
+    """Epoch de la última actividad REAL de un run vivo: el max de tres relojes.
+
+    1. journal_mtime: el ÚNICO que se mueve entre fases, cuando ningún
+       transcript crece (el hand-off de un agente al siguiente).
+    2. fs_activity: la última escritura de cualquier fichero del run.
+    3. det['end_ts']: el último timestamp que _live_agent_detail YA parseó de
+       cada transcript (cuesta 0 syscalls extra y salva el caso de un mtime
+       que no se corresponde con el contenido).
+
+    Los candidatos por delante de 'now' se tratan según FUTURE_GRACE_SEC.
+    Devuelve 0.0 si no hay ninguno legible. Nunca revienta: 'details' puede
+    traer valores que no son dicts y relojes que no son números.
+    """
+    now = time.time() if now is None else now
+    cands = [journal_mtime, fs_activity]
+    if isinstance(details, dict):
+        for det in details.values():
+            if isinstance(det, dict):
+                cands.append(det.get("end_ts"))
+    best = 0.0
+    for c in cands:
+        try:
+            c = float(c)
+        except (TypeError, ValueError):
+            continue
+        if not c > 0:                      # 0, negativo o NaN: no es un reloj
+            continue
+        if c > now:
+            if c > now + FUTURE_GRACE_SEC:
+                continue                   # reloj roto: descartar
+            c = now                        # desajuste normal: es "ahora"
+        if c > best:
+            best = c
+    return best
+
+
+def live_activity_of(m):
+    """Epoch de la última actividad real de un run vivo (0.0 si no hay reloj).
+
+    PUNTO ÚNICO DE ACCESO: las tres salidas del CLI y la web leen la actividad
+    por aquí y NUNCA por m['mtime'] — eso es el último hand-off entre agentes,
+    no actividad, y publicarlo como tal fue el bug que este accesor cierra.
+    Un modelo viejo sin 'activity' cae al mtime, que es lo que había antes.
+    """
+    if not isinstance(m, dict):
+        return 0.0
+    v = m.get("activity") or m.get("mtime") or 0.0
+    try:
+        v = float(v)
+    except (TypeError, ValueError):
+        return 0.0
+    return v if v > 0 else 0.0
+
+
+def live_activity_age_s(m, now=None):
+    """Segundos desde la última actividad real de un run vivo, o **None** si no
+    hay ningún reloj legible — el consumidor pinta un guion; no se inventa un
+    0, que se leería como "acaba de escribir"."""
+    act = live_activity_of(m)
+    if not act:
+        return None
+    return max(0, int((time.time() if now is None else now) - act))
 
 
 def discover_active(root, window_sec=ACTIVE_WINDOW_SEC):
     """Runs en marcha: cada dir subagents/workflows/<runId> cuya sesión aún NO
-    ha escrito el journal final workflows/<runId>.json y cuyo journal.jsonl se
-    tocó hace < window_sec. Reconstruye el estado vivo. Más reciente 1º."""
+    ha escrito el journal final workflows/<runId>.json y que haya ESCRITO algo
+    (journal o transcript) hace < window_sec. Más activo 1º.
+
+    El orden de los filtros es deliberado: primero los dos isfile() —un stat
+    cada uno, y el del journal final descarta 20 de los 23 dirs del árbol
+    real—, y sólo los supervivientes pagan el scandir de _fs_activity.
+    """
     out = []
     now = time.time()
     pattern = os.path.join(root, "*", "*", "subagents", "workflows", "wf_*")
@@ -218,23 +350,26 @@ def discover_active(root, window_sec=ACTIVE_WINDOW_SEC):
         jpath = os.path.join(d, "journal.jsonl")
         if not os.path.isfile(jpath):
             continue
-        try:
-            if now - os.path.getmtime(jpath) > window_sec:
-                continue  # actividad demasiado vieja: no está corriendo
-        except OSError:
-            continue
         run_id = os.path.basename(d)
         session = os.path.dirname(os.path.dirname(os.path.dirname(d)))
         if os.path.isfile(os.path.join(session, "workflows", run_id + ".json")):
             continue  # ya finalizó (existe journal final en su sesión)
-        model = _live_model(d, jpath, run_id, session)
+        try:
+            jmtime = os.path.getmtime(jpath)
+        except OSError:
+            jmtime = 0.0
+        fs = _fs_activity(d)
+        act = _live_activity(jmtime, fs, None, now)
+        if not act or now - act > window_sec:
+            continue  # no ha escrito nada en la ventana: no está corriendo
+        model = _live_model(d, jpath, run_id, session, fs)
         if model:
             out.append(model)
-    out.sort(key=lambda m: m["mtime"], reverse=True)
+    out.sort(key=live_activity_of, reverse=True)
     return out
 
 
-def _live_model(d, jpath, run_id, session):
+def _live_model(d, jpath, run_id, session, fs_activity=None):
     order, done = [], {}
     try:
         with open(jpath, "r", encoding="utf-8") as fh:
@@ -263,8 +398,15 @@ def _live_model(d, jpath, run_id, session):
         mtime = 0
     name, phases = _script_meta(session, run_id)
     details = {aid: _live_agent_detail(d, aid, done.get(aid)) for aid in order}
+    if fs_activity is None:            # llamada suelta (tests, reutilización)
+        fs_activity = _fs_activity(d)
     return {"runId": run_id, "name": name, "phases": phases, "dir": d,
-            "mtime": mtime, "order": order, "done": done,
+            # 'mtime' = último hand-off entre agentes (started/result), NO es
+            # actividad: mientras un agente trabaja este fichero no se toca.
+            # Lo que se pinta es 'activity', y siempre vía live_activity_of().
+            "mtime": mtime,
+            "activity": _live_activity(mtime, fs_activity, details),
+            "order": order, "done": done,
             "running": [a for a in order if a not in done],
             "details": details}
 
@@ -307,17 +449,22 @@ def _script_meta(session, run_id):
     return name, phases
 
 
-def _live_age(mtime):
-    if not mtime:
+def _fmt_ago(secs):
+    """Edad en segundos -> 'hace 12s' / 'hace 3m05s'; '—' si no se sabe.
+
+    Recibe la edad ya calculada (live_activity_age_s) en vez de un epoch: así
+    ningún llamador puede colar aquí el mtime del journal por descuido.
+    """
+    if secs is None:
         return "—"
-    secs = max(0, int(time.time() - mtime))
+    secs = max(0, int(secs))
     if secs < 90:
-        return f"{secs}s"
+        return f"hace {secs}s"
     mins, s = divmod(secs, 60)
     if mins < 60:
-        return f"{mins}m{s:02d}s"
+        return f"hace {mins}m{s:02d}s"
     h, mm = divmod(mins, 60)
-    return f"{h}h{mm:02d}m"
+    return f"hace {h}h{mm:02d}m"
 
 
 def _td_clean(s, width):
@@ -421,7 +568,8 @@ def print_active_md(models):
         print(f"- **runId**: `{m['runId']}`")
         print(f"- **agentes**: {n_all} lanzados · ✅ {n_done} hechos · "
               f"▶ {n_run} en curso")
-        print(f"- **última actividad**: hace {_live_age(m['mtime'])}")
+        print(f"- **última actividad**: "
+              f"{_fmt_ago(live_activity_age_s(m, now))}")
 
         if m["running"]:
             print(f"\n### ▶ En curso ahora ({n_run})\n")
@@ -470,8 +618,8 @@ def print_active_text(models):
         details = m.get("details", {})
         print(f"▶ ACTIVO  {m['name']}  ({m['runId']})")
         print(f"  agentes: {len(m['order'])} lanzados, {len(m['done'])} hechos, "
-              f"{len(m['running'])} en curso  ·  últ. act. hace "
-              f"{_live_age(m['mtime'])}")
+              f"{len(m['running'])} en curso  ·  últ. act. "
+              f"{_fmt_ago(live_activity_age_s(m, now))}")
         if m["running"]:
             print("  ▶ EN CURSO:")
             for aid in m["running"]:
@@ -1180,8 +1328,9 @@ def main():
                     help="salida Markdown (tablas/cabeceras para la UI)")
     ap.add_argument("--active-window", type=int, default=ACTIVE_WINDOW_SEC,
                     dest="active_window",
-                    help="seg. máx. desde la última actividad del journal vivo "
-                         f"para contar un run como activo (def: {ACTIVE_WINDOW_SEC})")
+                    help="seg. máx. desde la última escritura del run (journal "
+                         "vivo o transcript de cualquier agente) para contarlo "
+                         f"como activo (def: {ACTIVE_WINDOW_SEC})")
     args = ap.parse_args()
 
     if not os.path.isdir(args.root):

@@ -1,0 +1,324 @@
+"""El reloj de "última actividad" de un run vivo.
+
+journal.jsonl sólo se escribe en los hand-off entre agentes ('started' /
+'result'): un run de 18 agentes son 34 líneas EN TOTAL. Mientras un agente
+trabaja, lo único que crece es su agent-<id>.jsonl. Publicar el mtime del
+journal como "última actividad" mentía (desfases medidos de 71, 216 y 338 s
+en el árbol real) y —mucho peor— ese mismo mtime era el que decidía si un run
+seguía activo: un run con un agente largo y nadie arrancando ni terminando
+DESAPARECÍA de la vista mientras estaba escribiendo.
+
+Aquí se fija la actividad real (journal + transcripts + timestamps ya
+parseados) y las dos redes que la hacen segura: un reloj adelantado no
+inmortaliza un run, y un scandir que falla no lo borra.
+"""
+import io
+import os
+import tempfile
+import time
+import unittest
+from contextlib import redirect_stdout
+from unittest import mock
+
+import fixtures
+
+web = fixtures.load_web()
+ws = web.ws
+
+PROJ = "-home-user-proj"
+WINDOW = ws.ACTIVE_WINDOW_SEC       # 1800 s
+STALE = WINDOW + 100                # más viejo que la ventana
+
+
+def live_dir(root, run_id="wf_live01", session="sess-bbb"):
+    return os.path.join(root, PROJ, session, "subagents", "workflows", run_id)
+
+
+def write(path, text):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write(text)
+
+
+def scandir_failing_on(dirname):
+    """os.scandir que revienta sólo en un dir concreto (el sharing violation
+    de Windows sobre el dir que otro proceso está escribiendo). El resto pasa:
+    glob() usa os.scandir por dentro y no puede quedarse ciego."""
+    real = os.scandir
+
+    def fake(path="."):
+        if os.path.basename(str(path)) == dirname:
+            raise OSError(13, "sharing violation")
+        return real(path)
+    return fake
+
+
+def line_with(text, needle):
+    return next(l for l in text.splitlines() if needle in l)
+
+
+class TreeTestCase(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = fixtures.build_tree(self.tmp.name)
+        self.live = live_dir(self.root)
+        self.journal = os.path.join(self.live, "journal.jsonl")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def transcripts(self):
+        return [os.path.join(self.live, n) for n in os.listdir(self.live)
+                if n.startswith("agent-") and n.endswith(".jsonl")]
+
+    def active_ids(self):
+        return [m["runId"] for m in ws.discover_active(self.root)]
+
+    def model(self, run_id="wf_live01"):
+        return next(m for m in ws.discover_active(self.root)
+                    if m["runId"] == run_id)
+
+
+class TestFsActivity(TreeTestCase):
+    """La última escritura observable del dir de un run, sin parsear nada."""
+
+    def test_prefers_the_transcript_over_the_journal(self):
+        fixtures.age_files(1000, self.journal)
+        fs = ws._fs_activity(self.live)
+        self.assertGreater(fs, os.path.getmtime(self.journal) + 900)
+        self.assertAlmostEqual(fs, time.time(), delta=60)
+
+    def test_falls_back_to_the_journal_when_no_transcript_moved(self):
+        # el journal es el único reloj que se mueve entre fases
+        fixtures.age_files(1000, *self.transcripts())
+        self.assertAlmostEqual(ws._fs_activity(self.live),
+                               os.path.getmtime(self.journal), delta=1)
+
+    def test_ignores_files_that_are_not_writes_of_the_run(self):
+        # los .meta.json se escriben una vez al arrancar el agente: no cuentan
+        metas = [os.path.join(self.live, n) for n in os.listdir(self.live)
+                 if n.endswith(".meta.json")]
+        self.assertTrue(metas)
+        fixtures.age_files(1000, self.journal, *self.transcripts())
+        self.assertLess(ws._fs_activity(self.live), time.time() - 900)
+
+    def test_missing_dir_is_zero_not_an_exception(self):
+        self.assertEqual(ws._fs_activity(os.path.join(self.root, "no-existe")),
+                         0.0)
+
+
+class TestScandirFailsOpen(TreeTestCase):
+    """Si el dir no se puede listar se cae al mtime del journal —la señal
+    vieja, siempre disponible—, nunca a "sin actividad": con un 0 el filtro
+    haría continue y el run vivo desaparecería sin dejar traza."""
+
+    def test_fs_activity_is_zero_when_the_dir_cannot_be_listed(self):
+        with mock.patch("os.scandir", scandir_failing_on("wf_live01")):
+            self.assertEqual(ws._fs_activity(self.live), 0.0)
+
+    def test_a_failing_scandir_never_deletes_a_live_run(self):
+        # GUARDA: tampoco falla al revertir (el código viejo ni siquiera hacía
+        # scandir). Vigila que el reloj nuevo no se convierta en un requisito.
+        with mock.patch("os.scandir", scandir_failing_on("wf_live01")):
+            ids = self.active_ids()
+        self.assertIn("wf_live01", ids)
+
+    def test_and_the_run_still_reports_an_age(self):
+        with mock.patch("os.scandir", scandir_failing_on("wf_live01")):
+            m = self.model()
+        self.assertIsNotNone(ws.live_activity_age_s(m))
+        self.assertLess(ws.live_activity_age_s(m), 60)
+
+
+class TestLiveActivityClock(unittest.TestCase):
+    """_live_activity: el max de los tres relojes, a prueba de datos raros."""
+
+    NOW = 10000.0
+
+    def act(self, jm, fs, details=None):
+        return ws._live_activity(jm, fs, details, self.NOW)
+
+    def test_is_the_max_of_the_three_clocks(self):
+        n = self.NOW
+        det = lambda ts: {"a": {"end_ts": ts}}       # noqa: E731
+        self.assertEqual(self.act(n - 30, n - 900, det(n - 300)), n - 30)
+        self.assertEqual(self.act(n - 900, n - 30, det(n - 300)), n - 30)
+        self.assertEqual(self.act(n - 900, n - 300, det(n - 30)), n - 30)
+
+    def test_never_raises_on_odd_details(self):
+        n = self.NOW
+        self.assertEqual(
+            self.act(n - 10, 0, {"a": {"end_ts": None}, "b": "no-dict"}),
+            n - 10)
+        self.assertEqual(self.act(0, 0, None), 0.0)
+        self.assertEqual(self.act(None, "x", {"a": {"end_ts": "raro"}}), 0.0)
+        self.assertEqual(self.act(-5, float("nan"), ["ni una lista revienta"]),
+                         0.0)
+
+    def test_a_clock_ahead_of_now_is_discarded_not_trusted(self):
+        # un timestamp ISO adelantado dentro de un transcript no puede
+        # resucitar un run muerto ni clavar su edad en 0 s para siempre
+        n, stale = self.NOW, self.NOW - 4000
+        self.assertEqual(self.act(stale, stale, {"a": {"end_ts": n + 86400}}),
+                         stale)
+
+    def test_normal_skew_still_counts_as_now(self):
+        # el run escribe entre que tomamos 'now' y statamos: eso es ahora
+        n = self.NOW
+        self.assertEqual(self.act(n + 0.5, n - 4000), n)
+        self.assertEqual(self.act(n + ws.FUTURE_GRACE_SEC, n - 4000), n)
+
+
+class TestActiveGate(TreeTestCase):
+    """Qué entra y qué no en la lista de activos."""
+
+    def test_a_run_writing_transcripts_survives_a_stale_journal(self):
+        """EL test del bug: el hand-off es más viejo que la ventana entera y
+        los transcripts están frescos -> el run SIGUE activo. Con el código
+        anterior la lista se quedaba vacía."""
+        fixtures.age_files(STALE, self.journal)
+        self.assertGreater(STALE, WINDOW)
+        self.assertIn("wf_live01", self.active_ids())
+
+    def test_a_zombie_with_everything_stale_still_drops(self):
+        """GUARDA: este test NO falla al revertir el cambio (el código viejo
+        también lo excluía). Está para que un fix futuro más permisivo no
+        resucite a los zombies: un run matado sin journal final se queda con
+        TODO envejecido y no puede volver a aparecer como activo."""
+        fixtures.age_files(STALE, self.journal, *self.transcripts())
+        self.assertNotIn("wf_live01", self.active_ids())
+
+    def test_a_future_journal_mtime_does_not_make_a_run_immortal(self):
+        # sin descartar el reloj roto, now - actividad sale negativo, nunca
+        # supera la ventana y el run se queda en la lista para siempre
+        fixtures.age_files(4000, *self.transcripts())
+        fixtures.age_files(-7200, self.journal)
+        self.assertNotIn("wf_live01", self.active_ids())
+
+    def test_active_runs_are_sorted_by_real_activity_not_by_hand_off(self):
+        d2 = live_dir(self.root, "wf_live02", "sess-ddd")
+        write(os.path.join(d2, "journal.jsonl"),
+              fixtures.jl({"type": "started", "key": "k1",
+                           "agentId": "aotro"}))
+        write(os.path.join(d2, "agent-aotro.jsonl"),
+              fixtures.transcript_lines("aotro"))
+        # live02: hand-off viejo pero escribiendo AHORA
+        fixtures.age_files(100, os.path.join(d2, "journal.jsonl"))
+        # live01: hand-off recién hecho, pero sin escribir desde hace rato
+        fixtures.age_files(300, *self.transcripts())
+        fixtures.age_files(5, self.journal)
+        self.assertEqual(self.active_ids(), ["wf_live02", "wf_live01"])
+
+
+class TestModelAndAccessors(TreeTestCase):
+    def test_model_publishes_activity_and_keeps_the_hand_off_apart(self):
+        fixtures.age_files(600, self.journal)
+        m = self.model()
+        self.assertGreater(m["activity"], m["mtime"])
+        self.assertAlmostEqual(m["mtime"], os.path.getmtime(self.journal),
+                               delta=1)
+        self.assertGreater(time.time() - m["mtime"], 590)   # el hand-off, viejo
+        self.assertLess(ws.live_activity_age_s(m), 60)      # la actividad, no
+
+    def test_the_accessor_is_none_when_no_clock_is_readable(self):
+        self.assertIsNone(ws.live_activity_age_s({}))
+        self.assertIsNone(ws.live_activity_age_s({"activity": 0, "mtime": 0}))
+        self.assertIsNone(ws.live_activity_age_s({"activity": "raro"}))
+        self.assertIsNone(ws.live_activity_age_s("no soy un modelo"))
+
+    def test_the_accessor_measures_from_the_activity(self):
+        self.assertEqual(ws.live_activity_age_s({"activity": 940.0,
+                                                 "mtime": 100.0}, 1000.0), 60)
+        # modelo viejo sin 'activity': cae al mtime, como antes
+        self.assertEqual(ws.live_activity_age_s({"mtime": 900.0}, 1000.0), 100)
+
+
+class TestLivePrinters(TreeTestCase):
+    """Las dos vistas vivas del CLI pintan la actividad real. Con el reloj del
+    journal envejecido 1900 s dirían 'hace 31m40s' teniendo transcripts de
+    hace segundos (y, de hecho, ni siquiera llegarían a pintar el run)."""
+
+    def render(self, printer):
+        fixtures.age_files(1900, self.journal)
+        models = ws.discover_active(self.root)
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            printer(models)
+        return buf.getvalue()
+
+    def test_markdown_shows_the_real_activity(self):
+        out = self.render(ws.print_active_md)
+        self.assertIn("wf_live01", out)
+        linea = line_with(out, "última actividad")
+        self.assertRegex(linea, r"hace \d{1,2}s$")
+        self.assertNotIn("31m", linea)
+
+    def test_terminal_view_shows_the_real_activity(self):
+        out = self.render(ws.print_active_text)
+        self.assertIn("wf_live01", out)
+        linea = line_with(out, "últ. act.")
+        self.assertRegex(linea, r"últ\. act\. hace \d{1,2}s$")
+        self.assertNotIn("31m", linea)
+
+    def test_an_unreadable_clock_prints_a_dash_not_a_zero(self):
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            ws.print_active_text([{"runId": "wf_x", "name": "x", "phases": [],
+                                   "mtime": 0, "activity": 0, "order": [],
+                                   "done": {}, "running": [], "details": {}}])
+        self.assertIn("últ. act. —", buf.getvalue())
+
+
+class TestApiDoesNotLieAboutActivity(unittest.TestCase):
+    """La web consume el mismo accesor (no vuelve a leer disco): si el índice
+    y el run dicen edades distintas de la real, es que alguien volvió a pintar
+    el mtime del journal."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = fixtures.build_tree(self.tmp.name)
+        self.journal = os.path.join(live_dir(self.root), "journal.jsonl")
+        fixtures.age_files(600, self.journal)      # hand-off de hace 10 min
+        self.srv, self.base = fixtures.start_server(web, self.root)
+
+    def tearDown(self):
+        self.srv.shutdown()
+        self.srv.server_close()
+        self.tmp.cleanup()
+
+    def get(self, path):
+        return fixtures.get_json(self.base, path)
+
+    def test_index_card_shows_the_real_activity(self):
+        card = next(a for a in self.get("/api/index")["active"]
+                    if a["runId"] == "wf_live01")
+        self.assertLess(card["lastActivityS"], 60)     # con el bug: ~600
+
+    def test_run_payload_shows_the_real_activity(self):
+        d = self.get("/api/run/wf_live01")
+        self.assertTrue(d["live"])
+        self.assertLess(d["lastActivityS"], 60)
+
+    def test_both_views_agree(self):
+        # GUARDA de paridad: no falla al revertir (con el bug las dos vistas
+        # mentían lo mismo). Está para que nadie arregle sólo una de las dos.
+        card = next(a for a in self.get("/api/index")["active"]
+                    if a["runId"] == "wf_live01")
+        self.assertAlmostEqual(card["lastActivityS"],
+                               self.get("/api/run/wf_live01")["lastActivityS"],
+                               delta=5)
+
+    def test_a_run_with_a_journal_older_than_the_window_is_still_live(self):
+        # con el bug, /api/run caía al journal final OBSOLETO de sess-ccc y
+        # servía el run como 'killed' mientras seguía escribiendo
+        fixtures.age_files(STALE, self.journal)
+        d = self.get("/api/run/wf_live01")
+        self.assertTrue(d["live"])
+        self.assertEqual(d["status"], "running")
+        self.assertLess(d["lastActivityS"], 60)
+        self.assertIn("wf_live01",
+                      [a["runId"] for a in self.get("/api/index")["active"]])
+
+
+if __name__ == "__main__":
+    unittest.main()
