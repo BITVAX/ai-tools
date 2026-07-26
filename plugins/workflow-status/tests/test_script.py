@@ -9,6 +9,7 @@ queda para lo único que de verdad no existe: un runId desconocido.
 Todo corre contra un árbol sintético en un temporal y un servidor en puerto
 efímero — nunca los journals reales del usuario ni su puerto 8377.
 """
+import builtins
 import json
 import os
 import tempfile
@@ -71,6 +72,7 @@ class TestFinalRunWithScript(ScriptTestCase):
         self.assertEqual(d["runId"], "wf_final02")
         self.assertEqual(d["name"], "review-changes-2")
         self.assertTrue(d["hasName"])
+        self.assertTrue(d["hasScript"])
 
     def test_utf8_round_trip_is_exact(self):
         # acentos, flecha y emoji: el .js viaja dentro de un JSON y tiene que
@@ -112,16 +114,19 @@ class TestRunWithoutScript(ScriptTestCase):
         self.assertIsNone(d["path"])
         self.assertIsNone(d["bytes"])
         self.assertFalse(d["truncated"])
+        self.assertFalse(d["hasScript"])
         self.assertIn("no conservó", d["error"])
         self.assertIn("wf_final01", d["error"])
         self.assertIn("workflows/scripts", d["error"])
 
     def test_the_run_is_still_identified(self):
-        # sin script, pero el journal final sí tiene nombre: no se degrada
+        # sin script, pero el journal final sí tiene nombre: no se degrada.
+        # Es EL caso que demuestra que hasName no es hasScript.
         d = self.script("wf_final01")
         self.assertEqual(d["runId"], "wf_final01")
         self.assertEqual(d["name"], "review-changes")
         self.assertTrue(d["hasName"])
+        self.assertFalse(d["hasScript"])
 
 
 class TestLiveRun(ScriptTestCase):
@@ -215,6 +220,45 @@ class TestNeverCrashes(ScriptTestCase):
         self.assertIsNone(d["error"])
         self.assertIn("�", d["source"])
         self.assertTrue(d["source"].startswith("const a = 'caf"))
+
+    def test_a_decode_error_is_a_field_not_a_dropped_connection(self):
+        """UnicodeDecodeError ES un ValueError, así que capturar sólo OSError
+        dejaba la promesa 'nunca lanza' colgando de que el open llevara
+        errors='replace'. Quitando ese kwarg, la excepción sube por el handler
+        y el cliente se queda sin respuesta. Aquí se fuerza el fallo del decode
+        sin tocar el código: el .js falla al abrirse, nada más."""
+        p = fixtures.script_path(self.root, "sess-ddd",
+                                 fixtures.FINAL_SCRIPT_NAME)
+        real_open = builtins.open
+
+        def boom(file, *a, **kw):
+            if isinstance(file, str) and file.endswith(".js"):
+                raise UnicodeDecodeError("utf-8", b"\xe9", 0, 1,
+                                         "invalid start byte")
+            return real_open(file, *a, **kw)
+
+        builtins.open = boom
+        try:
+            src, size, trunc, err = self.web._read_script(p)
+            d = self.script("wf_final02")       # y por HTTP: 200, no un corte
+        finally:
+            builtins.open = real_open
+        self.assertIsNone(src)
+        self.assertEqual(size, os.path.getsize(p))   # el tamaño sí se supo
+        self.assertFalse(trunc)
+        self.assertIn("invalid start byte", err)
+        self.assertIsNone(d["source"])
+        self.assertIn("invalid start byte", d["error"])
+        self.assertTrue(d["hasScript"])         # existir, existe: no se pudo leer
+
+    def test_read_script_on_a_path_with_a_null_byte(self):
+        # otro ValueError real ('stat: embedded null character in path'), éste
+        # antes incluso del open: el except del getsize también lo tapa
+        src, size, trunc, err = self.web._read_script("x\x00y.js")
+        self.assertIsNone(src)
+        self.assertIsNone(size)
+        self.assertFalse(trunc)
+        self.assertIn("null", err)
 
     def test_read_script_on_a_missing_path(self):
         src, size, trunc, err = self.web._read_script(

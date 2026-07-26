@@ -372,7 +372,9 @@ def discover_active(root, window_sec=ACTIVE_WINDOW_SEC):
 def _live_model(d, jpath, run_id, session, fs_activity=None):
     order, done = [], {}
     try:
-        with open(jpath, "r", encoding="utf-8") as fh:
+        # el journal vivo se lee mientras se le añaden líneas: ni un decode a
+        # medias puede tumbar la vista (ver summarize_agent_transcript)
+        with open(jpath, "r", encoding="utf-8", errors="replace") as fh:
             for line in fh:
                 line = line.strip()
                 if not line:
@@ -390,7 +392,7 @@ def _live_model(d, jpath, run_id, session, fs_activity=None):
                     order.append(aid)
                 if ev.get("type") == "result":
                     done[aid] = ev.get("result")
-    except OSError:
+    except (OSError, ValueError):
         return None
     try:
         mtime = os.path.getmtime(jpath)
@@ -436,9 +438,12 @@ def _script_meta(session, run_id):
     if not sp:
         return name, phases
     try:
-        with open(sp, "r", encoding="utf-8") as fh:
+        # mismo blindaje que el resto de lectores: si el .js no decodifica
+        # (bytes raros, fichero a medio persistir) esto NO puede reventar —
+        # cuelga de _live_model, o sea del índice y del dashboard entero
+        with open(sp, "r", encoding="utf-8", errors="replace") as fh:
             src = fh.read()
-    except OSError:
+    except (OSError, ValueError):
         return name, phases
     m = re.search(r"name:\s*['\"]([^'\"]+)['\"]", src)
     if m:
@@ -517,6 +522,34 @@ def _prompt_preview(text, n=PROMPT_PREVIEW_CHARS):
     return s if len(s) <= n else s[: n - 1] + "…"
 
 
+def _role_or_prompt(det, width):
+    """Qué le pidieron a un agente: su rol si lo declara y, si no —el caso
+    HABITUAL: los workflows reales no escriben nunca una línea 'ROLE:'—, el
+    principio de su prompt. '—' sólo cuando no hay ni una cosa ni la otra
+    (transcript ausente o ilegible).
+
+    PARIDAD: det['prompt'] se calcula para todos los agentes en cada llamada,
+    pero durante un tiempo sólo lo consumió la web (promptPreview) mientras las
+    dos vistas vivas del CLI pintaban el rol a secas — o sea, un guion SIEMPRE,
+    con el prompt ya leído y tirado a la basura. Las tres salidas cuentan lo
+    mismo por aquí.
+
+    Recorta a 'width' y pasa por _td_clean: un prompt trae saltos de línea y
+    puede traer pipes, y en la tabla markdown eso rompe la fila entera.
+    """
+    if not isinstance(det, dict):
+        return "—"
+    for key in ("role", "prompt"):
+        v = det.get(key)
+        if v:
+            return _td_clean(v, width)
+    return "—"
+
+
+ROLE_COL_MD = 70      # ancho de la columna 'rol / prompt' en la tabla markdown
+ROLE_COL_TXT = 60     # ...y en la vista de terminal, donde va en línea
+
+
 def _live_agent_detail(d, aid, result):
     """Lee el transcript de un agente vivo y extrae lo que pide el listado
     activo: tipo (agentType), duración (start/end ts), carga (tool-calls +
@@ -573,7 +606,7 @@ def print_active_md(models):
 
         if m["running"]:
             print(f"\n### ▶ En curso ahora ({n_run})\n")
-            print("| # | agentId | tipo | rol (del prompt) | activo | "
+            print("| # | agentId | tipo | rol / prompt | activo | "
                   "carga | acción ahora |")
             print("|--:|---|---|---|--:|---|---|")
             for i, aid in enumerate(m["running"], 1):
@@ -581,7 +614,7 @@ def print_active_md(models):
                 lt = det.get("last_tool")
                 accion = f"{lt[0]} · {lt[1]}" if lt else "—"
                 print(f"| {i} | `{aid[:15]}` | {det.get('type', '—')} | "
-                      f"{det.get('role') or '—'} | "
+                      f"{_role_or_prompt(det, ROLE_COL_MD)} | "
                       f"{fmt_span(det.get('start_ts'), now)} | "
                       f"{_carga(det)} | {_td_clean(accion, 80)} |")
 
@@ -628,7 +661,8 @@ def print_active_text(models):
                 accion = f"{lt[0]} · {trunc(lt[1], 50)}" if lt else "—"
                 print(f"    ▶ {aid[:15]}  [{det.get('type', '—')}]  "
                       f"activo {fmt_span(det.get('start_ts'), now)}  ·  "
-                      f"{_carga(det)}  ·  {det.get('role') or '—'}  ·  "
+                      f"{_carga(det)}  ·  "
+                      f"{_role_or_prompt(det, ROLE_COL_TXT)}  ·  "
                       f"→ {accion}")
         if m["done"]:
             print("  ✅ TERMINADOS:")
@@ -792,7 +826,12 @@ def summarize_agent_transcript(path, full=False):
         if isinstance(m, dict):
             agent_type = m.get("agentType")
     try:
-        with open(path, "r", encoding="utf-8") as fh:
+        # errors='replace' + ValueError en el except: estos ficheros se leen
+        # MIENTRAS otro proceso los escribe, así que el final puede caer en
+        # medio de un carácter multibyte. Sin las dos cosas, un transcript a
+        # medio escribir sube un UnicodeDecodeError (que es ValueError) y se
+        # lleva por delante la vista entera, no sólo a este agente.
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
             for line in fh:
                 line = line.strip()
                 if not line:
@@ -837,7 +876,7 @@ def summarize_agent_transcript(path, full=False):
                                           _tool_arg_summary(b.get("input"))))
                         elif b.get("type") == "text" and b.get("text", "").strip():
                             last_text = b["text"]
-    except OSError as exc:
+    except (OSError, ValueError) as exc:
         return {"__error__": str(exc)}
     return {
         "agent_type": agent_type,

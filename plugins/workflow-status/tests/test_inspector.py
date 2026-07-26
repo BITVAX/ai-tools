@@ -1,10 +1,19 @@
 """Tests del inspector (workflow-status.py): resumen de args de tool,
 detalle de agente vivo (rol/prompt) y localización del script persistido."""
+import io
 import os
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 
 import fixtures
+
+
+def line_with(text, needle):
+    for ln in text.splitlines():
+        if needle in ln:
+            return ln
+    raise AssertionError("ninguna línea con %r en:\n%s" % (needle, text))
 
 # El inspector ya está cargado dentro de workflow-web (que lo importa por
 # importlib porque su nombre lleva guion): reutilizamos ese módulo.
@@ -72,6 +81,105 @@ class TestRoleAndPrompt(unittest.TestCase):
         long = ws._prompt_preview("p" * 500)
         self.assertEqual(len(long), ws.PROMPT_PREVIEW_CHARS)
         self.assertTrue(long.endswith("…"))
+
+
+class TestRoleOrPrompt(unittest.TestCase):
+    """El rol manda; el prompt es el suplente. El guion es el último recurso."""
+
+    def test_role_wins_when_the_prompt_declares_one(self):
+        self.assertEqual(
+            ws._role_or_prompt({"role": "revisor", "prompt": "otra cosa"}, 40),
+            "revisor")
+
+    def test_falls_back_to_the_prompt(self):
+        self.assertEqual(
+            ws._role_or_prompt({"role": None, "prompt": "PROJECT: x Haz Y"}, 40),
+            "PROJECT: x Haz Y")
+
+    def test_dash_only_when_there_is_neither(self):
+        for det in ({}, {"role": None, "prompt": None}, {"prompt": ""},
+                    None, "no soy un det"):
+            self.assertEqual(ws._role_or_prompt(det, 40), "—", repr(det))
+
+    def test_it_fits_the_column_and_cannot_break_the_table(self):
+        got = ws._role_or_prompt({"prompt": "p" * 200}, 40)
+        self.assertEqual(len(got), 40)
+        self.assertTrue(got.endswith("…"))
+        # un prompt trae saltos y puede traer pipes: ni uno ni otro sobreviven
+        got = ws._role_or_prompt({"prompt": "a|b\nc"}, 40)
+        self.assertNotIn("|", got)
+        self.assertNotIn("\n", got)
+
+
+class TestLiveViewsShowWhatWasAsked(unittest.TestCase):
+    """PARIDAD de las tres salidas: la web pinta promptPreview mientras las dos
+    vistas vivas del CLI enseñaban sólo el rol — o sea, un guion SIEMPRE con
+    datos reales, porque ningún workflow del usuario escribe una línea 'ROLE:'
+    y el prompt ya estaba leído en det['prompt']."""
+
+    LARGO = ("CONTEXTO DEL REPO (estás YA dentro del worktree correcto): "
+             "no toques master, no hagas push, ") * 5
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = fixtures.build_tree(self.tmp.name)
+        self.live = os.path.join(self.root, "-home-user-proj", "sess-bbb",
+                                 "subagents", "workflows", "wf_live01")
+        # alive1 ya terminó en el journal de fixtures: los tres agentes EN
+        # CURSO los ponemos aquí, uno por caso.
+        self.prompt("alive2", "PROJECT: ai-tools\n  Arregla el gate")
+        self.prompt("aconrol", "ROLE: verificador adversarial\nRefuta esto")
+        for aid in ("aconrol", "asintranscript"):
+            with open(os.path.join(self.live, "journal.jsonl"), "a",
+                      encoding="utf-8") as fh:
+                fh.write(fixtures.jl({"type": "started", "key": aid,
+                                      "agentId": aid}))
+        # asintranscript se queda sin fichero a propósito
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def prompt(self, aid, text):
+        with open(os.path.join(self.live, "agent-%s.jsonl" % aid), "w",
+                  encoding="utf-8") as fh:
+            fh.write(fixtures.jl(
+                {"type": "user", "agentId": aid,
+                 "message": {"role": "user", "content": text},
+                 "timestamp": fixtures.TS.format(0)},
+                {"type": "assistant", "agentId": aid,
+                 "message": {"usage": {"output_tokens": 10},
+                             "content": [{"type": "text", "text": "ok"}]},
+                 "timestamp": fixtures.TS.format(2)}))
+
+    def render(self, printer):
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            printer(ws.discover_active(self.root))
+        return buf.getvalue()
+
+    def test_markdown_falls_back_to_the_prompt(self):
+        out = self.render(ws.print_active_md)
+        self.assertIn("| rol / prompt |", out)     # la columna no miente
+        self.assertIn("PROJECT: ai-tools Arregla el gate",
+                      line_with(out, "alive2"))
+        self.assertIn("verificador adversarial", line_with(out, "aconrol"))
+        # sin transcript no hay ni rol ni prompt: ahí el guion SÍ es la verdad
+        self.assertIn(" — ", line_with(out, "asintranscript"))
+
+    def test_terminal_view_falls_back_to_the_prompt(self):
+        out = self.render(ws.print_active_text)
+        self.assertIn("PROJECT: ai-tools Arregla el gate",
+                      line_with(out, "alive2"))
+        self.assertIn("verificador adversarial", line_with(out, "aconrol"))
+        self.assertIn("  —  ", line_with(out, "asintranscript"))
+
+    def test_a_long_prompt_does_not_blow_the_column(self):
+        self.prompt("alive2", self.LARGO)
+        celda = line_with(self.render(ws.print_active_md),
+                          "alive2").split("|")[4].strip()
+        self.assertTrue(celda.startswith("CONTEXTO DEL REPO"), celda)
+        self.assertLessEqual(len(celda), ws.ROLE_COL_MD)
+        self.assertTrue(celda.endswith("…"), celda)
 
 
 class TestLiveDetail(unittest.TestCase):
@@ -187,6 +295,33 @@ class TestNeverCrashesOnOddRecords(unittest.TestCase):
         m = next(x for x in models if x["runId"] == "wf_live01")
         self.assertIn("alive1", m["order"])
         self.assertEqual(m["details"]["alive1"]["role"], "buscador de campos")
+
+    def test_undecodable_bytes_never_kill_the_live_view(self):
+        """Los tres ficheros (journal vivo, transcript y .js persistido) se
+        leen MIENTRAS otro proceso los escribe: el final puede caer en medio de
+        un carácter multibyte. UnicodeDecodeError ES un ValueError, así que sin
+        errors='replace' Y sin ese except un solo byte se llevaba por delante
+        discover_active() entero — o sea el índice y el dashboard, no un
+        agente."""
+        js = os.path.join(self.root, "-home-user-proj", "sess-bbb",
+                          "workflows", "scripts", "wf-x-wf_live01.js")
+        casos = {
+            "journal.jsonl": b'{"type":"started","key":"k9","agentId":"caf\xe9',
+            "agent-alive1.jsonl": b'{"type":"assistant","message":{"content":'
+                                  b'[{"type":"text","text":"caf\xe9',
+        }
+        for fname, data in casos.items():
+            with open(os.path.join(self.live, fname), "ab") as fh:
+                fh.write(data)
+        with open(js, "wb") as fh:                      # latin-1 crudo
+            fh.write(b"export const meta = { name: 'caf\xe9-audit',"
+                     b" phases: [ { title: 'Scan' } ] }\n")
+        m = next(x for x in ws.discover_active(self.root)
+                 if x["runId"] == "wf_live01")
+        self.assertIn("alive1", m["order"])             # lo legible se lee
+        self.assertEqual(m["details"]["alive1"]["role"], "buscador de campos")
+        self.assertTrue(m["name"].startswith("caf"), m["name"])
+        self.assertEqual(m["phases"], ["Scan"])
 
     def test_odd_entries_in_a_final_journal_are_skipped(self):
         journal = {"runId": "wf_x", "workflowProgress": [

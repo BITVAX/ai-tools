@@ -126,9 +126,14 @@ This split is central and easy to get wrong:
   active, output is a single line; the historical dump is intentionally withheld.
   `_live_model()` then enriches each agent via `_live_agent_detail()` (one
   transcript read per agent) with **type, duration, load (tool-calls + tokens),
-  and last tool/action** — the columns shown by `print_active_md/text`. Phases are
-  listed as a plan; not-yet-started agents can't appear (the live journal only
-  knows agents once they emit a `started` event).
+  last tool/action, and what it was asked** — the columns shown by
+  `print_active_md/text`. That last column is `rol / prompt`, rendered by
+  `_role_or_prompt()`: real workflows never write a `ROLE:` line, so showing
+  only the role meant a dash *always* while `det['prompt']` — already read, and
+  already served to the web as `promptPreview` — went in the bin. Role first,
+  prompt as the fallback, dash only when there is neither. Phases are listed as
+  a plan; not-yet-started agents can't appear (the live journal only knows
+  agents once they emit a `started` event).
 - **`--all` / `--list` / `--run` / `--json`** → `discover()` reads *final*
   `wf_*.json` journals. It **dedups by `runId`, keeping the most recently written
   file by mtime** (not by `startTime`), so a resumed run replaces the stale prior
@@ -151,6 +156,16 @@ Contract points the tests pin down — don't change them casually:
 - **Data errors are a field, not a status.** Missing/corrupt transcript → HTTP 200
   with `error` set and the UI paints a warning; 404 is only for an unknown
   route/run/agent.
+- **`hasName` is not `hasScript`.** Two independent facts that the UI once
+  merged into one label: `_name_fields()` says whether we know the run's *name*
+  (`workflowName`, or `name:` inside the `.js`), `_has_script()` whether the
+  `.js` is *on disk*. They diverge in both directions on the real tree — a
+  finished run with no `workflowName` whose session did keep the script, and a
+  live `.js` that declares no `name`. So the tag is «sin nombre» (never «sin
+  script»), and only `hasScript===false` replaces the "ver script" link. It
+  ships in `/api/run/<id>` and `/api/run/<id>/script`, deliberately **not** in
+  `/api/index`: one glob per run on a 2 s poll to paint something the dashboard
+  doesn't show.
 - Blobs clip to `MAX_BLOB` (8 KB) with `truncated: true`; `?full=1` returns whole.
 - **Security posture:** localhost-only bind *and* a per-request `Host` header check
   (403 otherwise) against DNS rebinding. Keep both.
@@ -187,7 +202,13 @@ breaks both loaders silently.
 - **Never crash on partial/odd data.** `read_json_retry()` tolerates a
   half-written live journal; `bucket_of()` maps any unknown agent state to
   `queued` rather than raising. Keep new code equally defensive — these files are
-  read while another process is writing them.
+  read while another process is writing them. Concretely: every reader opens
+  with `errors="replace"` **and** catches `(OSError, ValueError)`. A file caught
+  mid-write can end inside a multi-byte character, and `UnicodeDecodeError` is a
+  `ValueError`, not an `OSError` — `except OSError` alone leaves the whole live
+  view (`_live_model` → `discover_active` → `/api/index`) hanging off a keyword
+  argument someone can drop in a cleanup. A docstring that promises "never
+  raises" must be backed by the `except`, not by the encoding kwarg.
 - **State vocabulary** is normalized via the `*_STATES` sets and `BUCKETS` near
   the top of the script. Add new CLI states there, not with scattered string
   checks.

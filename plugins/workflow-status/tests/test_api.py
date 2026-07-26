@@ -501,7 +501,10 @@ class TestNameFlagParity(ApiTestCase):
             self.assertEqual(d["name"], "live-audit")
             self.assertTrue(d["hasName"])
 
-    def test_a_run_without_script_is_flagged_in_every_view(self):
+    def test_a_run_that_loses_its_only_name_source_is_flagged_everywhere(self):
+        # el .js era la ÚNICA fuente de nombre de este run vivo; sin él no hay
+        # nombre. Ojo: eso es una coincidencia de este caso, no una regla —
+        # ver TestScriptFlagIsNotTheNameFlag.
         os.remove(os.path.join(self.root, PROJ, "sess-bbb", "workflows",
                                "scripts", "wf-x-wf_live01.js"))
         for d in self.views("wf_live01"):
@@ -519,6 +522,70 @@ class TestNameFlagParity(ApiTestCase):
         self.assertEqual(row["name"], "wf_eq01")
         self.assertFalse(row["hasName"])
         self.assertFalse(self.get("/api/run/wf_eq01")["hasName"])
+
+
+class TestScriptFlagIsNotTheNameFlag(ApiTestCase):
+    """hasName ('¿sabemos cómo se llama?') y hasScript ('¿está el .js?') son
+    hechos DISTINTOS. La UI pintaba «sin script» leyendo hasName, y en el árbol
+    real los dos divergen en los dos sentidos: éstos son esos dos casos."""
+
+    def scripts_dir(self, session):
+        return os.path.join(self.root, PROJ, session, "workflows", "scripts")
+
+    def test_a_named_run_can_have_no_script(self):
+        d = self.get("/api/run/wf_final01")     # workflowName sí, scripts/ no
+        self.assertTrue(d["hasName"])
+        self.assertFalse(d["hasScript"])
+
+    def test_a_finished_run_without_name_can_keep_its_script(self):
+        # (A) journal final SIN workflowName + .js guardado en su sesión
+        write(os.path.join(self.root, PROJ, "sess-aaa", "workflows",
+                           "wf_anon.json"),
+              json.dumps({"runId": "wf_anon", "status": "completed",
+                          "startTime": 1753250002000, "workflowProgress": []}))
+        write(os.path.join(self.scripts_dir("sess-aaa"), "algo-wf_anon.js"),
+              "// el script sí se conservó\n")
+        d = self.get("/api/run/wf_anon")
+        self.assertFalse(d["hasName"])          # de esto no sabemos el nombre
+        self.assertTrue(d["hasScript"])         # ...pero sí hay fuente
+        s = self.get("/api/run/wf_anon/script")
+        self.assertTrue(s["hasScript"])
+        self.assertIsNone(s["error"])
+        self.assertIn("sí se conservó", s["source"])
+
+    def test_a_live_script_that_declares_no_name(self):
+        # (B) el .js existe pero no trae name: sin nombre y CON script
+        write(os.path.join(self.scripts_dir("sess-bbb"), "wf-x-wf_live01.js"),
+              "export const meta = { description: 'sin name',"
+              " phases: [ { title: 'Scan' } ] }\n")
+        d = self.get("/api/run/wf_live01")
+        self.assertEqual(d["name"], "wf_live01")
+        self.assertFalse(d["hasName"])
+        self.assertTrue(d["hasScript"])
+        self.assertEqual([p["title"] for p in d["phases"]], ["Scan"])
+
+    def test_the_two_endpoints_never_disagree(self):
+        # el run lo deduce con un glob y /script lo sabe por la ruta: si se
+        # separan, la cabecera y la vista de script se contradicen
+        for rid in ("wf_live01", "wf_final01"):
+            self.assertEqual(self.get("/api/run/" + rid)["hasScript"],
+                             self.get("/api/run/%s/script" % rid)["hasScript"],
+                             rid)
+
+    def test_a_live_run_that_loses_its_js_loses_both(self):
+        os.remove(os.path.join(self.scripts_dir("sess-bbb"),
+                               "wf-x-wf_live01.js"))
+        d = self.get("/api/run/wf_live01")
+        self.assertFalse(d["hasName"])          # el nombre venía del .js
+        self.assertFalse(d["hasScript"])
+        self.assertFalse(self.get("/api/run/wf_live01/script")["hasScript"])
+
+    def test_the_index_stays_out_of_it(self):
+        # el dashboard no publica hasScript a propósito: serían tantos globs
+        # como runs cada 2 s para un dato que no pinta
+        idx = self.get("/api/index")
+        for row in idx["active"] + idx["history"]:
+            self.assertNotIn("hasScript", row)
 
 
 class TestShutdown(ApiTestCase):

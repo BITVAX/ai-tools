@@ -154,7 +154,11 @@ def parse_transcript_full(path, full=False):
                                    truncated=tr)
                 except (AttributeError, TypeError, KeyError):
                     continue
-    except OSError as exc:
+    # ValueError además de OSError: un transcript pillado a medio escribir
+    # puede cortar un carácter multibyte y UnicodeDecodeError es ValueError.
+    # 'errors=replace' ya lo evita hoy, pero la promesa del docstring ("nunca
+    # lanza") tiene que estar en el except, no en un kwarg del open.
+    except (OSError, ValueError) as exc:
         out["error"] = str(exc)
         return out
     if valid == 0:
@@ -198,9 +202,28 @@ def _name_fields(name, run_id):
     puede pintar, y 'hasName' dice si eso es un título real o el uid de
     relleno, para que la UI degrade con honestidad («sin nombre») en vez de
     disfrazar un uid de nombre de workflow.
+
+    **hasName NO es hasScript**, y confundirlos fue una mentira real de la UI
+    (pintaba «sin script» leyendo esta bandera). Los dos hechos divergen en los
+    dos sentidos, con casos en el árbol real: un run terminado sin
+    `workflowName` cuya sesión SÍ conservó el .js, y un run vivo cuyo .js
+    existe pero no declara `name`. Si lo que quieres saber es si hay fuente que
+    enseñar, pregunta por _has_script().
     """
     real = bool(name) and name != run_id
     return (name if real else run_id), real
+
+
+def _has_script(session, run_id):
+    """¿Conserva este run su .js persistido? Hecho INDEPENDIENTE de hasName.
+
+    Cuesta un glob por llamada, así que va en los payloads de UN run
+    (/api/run/<id>, que la vista abierta refresca cada 2 s: un glob) y no en
+    /api/index, donde serían tantos globs como runs en disco cada 2 s para
+    pintar algo que el dashboard no enseña. El dashboard sólo afirma lo que
+    sabe sin tocar disco: si hay nombre o no.
+    """
+    return ws.script_path_of(session, run_id) is not None
 
 
 def _agent_label(label, agent_id):
@@ -317,6 +340,9 @@ def _live_run_payload(m):
     name, has_name = _name_fields(m["name"], m["runId"])
     return {"live": True, "runId": m["runId"], "name": name,
             "hasName": has_name,
+            # el .js de un run vivo se busca en su sesión VIVA, no en la del
+            # journal final obsoleto que pueda arrastrar de un resume
+            "hasScript": _has_script(_live_session_dir(m), m["runId"]),
             "status": "running", "startTime": None, "durationMs": None,
             "elapsedS": _live_elapsed_s(m, now),
             "agentCount": len(agents),
@@ -351,6 +377,7 @@ def _final_run_payload(j, path):
     name, has_name = _name_fields(d["workflowName"], d["runId"])
     return {"live": False, "runId": d["runId"], "name": name,
             "hasName": has_name,
+            "hasScript": _has_script(ws.session_dir_of(path), d["runId"]),
             "status": d["status"], "startTime": d["startTime"],
             "durationMs": d["durationMs"], "elapsedS": None,
             "agentCount": d["agentCount"],
@@ -409,15 +436,23 @@ def _read_script(path):
 
     'bytes' es el tamaño real en disco aunque el texto venga recortado a
     MAX_SCRIPT, para que el cliente sepa cuánto se dejó fuera.
+
+    Se capturan OSError **y ValueError**, no sólo OSError: un
+    UnicodeDecodeError ES un ValueError, y también lo son las rutas con un NUL
+    (`stat: embedded null character`). Hoy el decode no salta porque el open
+    lleva errors='replace', pero una promesa que depende de un kwarg que
+    cualquiera puede quitar en una limpieza no es una promesa: sin este except
+    la excepción sube por el handler y el cliente se queda sin respuesta (la
+    conexión se corta) en vez de ver el error en su campo.
     """
     try:
         size = os.path.getsize(path)
-    except OSError as exc:
+    except (OSError, ValueError) as exc:
         return None, None, False, str(exc)
     try:
         with open(path, "r", encoding="utf-8", errors="replace") as fh:
             src = fh.read(MAX_SCRIPT + 1)
-    except OSError as exc:
+    except (OSError, ValueError) as exc:
         return None, size, False, str(exc)
     if len(src) > MAX_SCRIPT:
         return src[:MAX_SCRIPT], size, True, None
@@ -445,13 +480,16 @@ def api_script(root, window, run_id):
         session = ws.session_dir_of(p)
         name, has_name = _name_fields(j.get("workflowName"), run_id)
     out = {"runId": run_id, "name": name, "hasName": has_name,
-           "path": None, "source": None, "bytes": None,
+           "hasScript": False, "path": None, "source": None, "bytes": None,
            "truncated": False, "error": None}
     path = ws.script_path_of(session, run_id)
     if not path:
         out["error"] = ("este run no conservó su script: no hay "
                         "workflows/scripts/*%s.js en su sesión" % run_id)
         return out
+    # aquí hasScript se sabe de primera mano (ya tenemos la ruta); en
+    # /api/run/<id> lo calcula _has_script() y las dos vistas deben coincidir
+    out["hasScript"] = True
     out["path"] = path
     (out["source"], out["bytes"],
      out["truncated"], out["error"]) = _read_script(path)
@@ -687,8 +725,15 @@ function render(r,data){
  cr.title=cr.textContent;
  if(r.v==="agent"&&data.live&&ascChecked&&nearBottom)
   scrollTo(0,document.body.scrollHeight)}
-const NO_NAME="este run no conservó su script, así que no hay nombre de "+
- "workflow: sólo queda el identificador";
+// DOS hechos distintos, no uno: que no sepamos el nombre (hasName) no dice
+// nada de si el .js está en disco (hasScript). Divergen en los dos sentidos:
+// hay runs terminados sin workflowName cuya sesión sí guardó el script, y .js
+// guardados que no declaran name. Cada etiqueta afirma sólo lo suyo.
+const NO_NAME="no sabemos cómo se llama este workflow: su journal no trae "+
+ "workflowName y su script, si lo conservó, no declara name; sólo queda el "+
+ "identificador";
+const NO_SCRIPT="este run no conservó su script: no hay ningún .js suyo en "+
+ "workflows/scripts de su sesión, así que no hay fuente que enseñar";
 function vDash(d){
  // manda el título; el uid baja a dato menor. En vivo puede no haber título
  // (sin .js persistido): entonces el uid ES el título, en mono y marcado.
@@ -697,7 +742,7 @@ function vDash(d){
   (a.hasName?'<strong class="ctitle" title="'+esc(a.name)+'">'+esc(a.name)+
     '</strong>':'<strong class="ctitle mono" title="'+esc(a.runId)+'">'+
     esc(a.runId)+'</strong><span class="tag" title="'+esc(NO_NAME)+
-    '">sin script</span>')+'</div>'+
+    '">sin nombre</span>')+'</div>'+
   (a.hasName?'<div class="uid">'+esc(a.runId)+'</div>':"")+
   '<div class="cardmeta">'+a.agents+' agentes · ✅ '+a.done+' · ▶ '+
   a.running+' en curso</div>'+
@@ -791,11 +836,15 @@ function vRun(d){
  return '<div class="runhead"><a href="#/">← workflows</a>'+
   '<h2><span class="dot '+dotOf(d.status)+(d.live?" pulse":"")+
   '"></span> '+(d.hasName?esc(d.name):'<span class="mono">'+esc(d.runId)+
-   '</span> <span class="tag" title="'+esc(NO_NAME)+'">sin script</span>')+
+   '</span> <span class="tag" title="'+esc(NO_NAME)+'">sin nombre</span>')+
   ' <span class="dim">'+esc(d.status)+
   '</span></h2><div class="subhead">'+
   (d.hasName?'<span class="uid">'+esc(d.runId)+'</span>':"")+
-  '<a href="#/run/'+esc(d.runId)+'/script">📜 ver script</a></div>'+
+  // sin .js en disco no se ofrece un enlace a una vista vacía: se dice que no
+  // lo hay (===false: un payload viejo sin el campo mantiene el enlace)
+  (d.hasScript===false?'<span class="tag" title="'+esc(NO_SCRIPT)+
+   '">sin script</span>':
+   '<a href="#/run/'+esc(d.runId)+'/script">📜 ver script</a>')+'</div>'+
   '<div class="stats"><span>'+(d.agentCount??"?")+
   ' agentes</span><span>'+fmtTok(d.totalTokens)+' tok</span><span>'+
   (d.totalToolCalls??"?")+' tool-calls</span><span>'+elapsed+'</span>'+

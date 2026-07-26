@@ -120,7 +120,18 @@ class TestPageContract(unittest.TestCase):
     def test_degrades_when_the_run_has_no_name(self):
         self.assertIn("a.hasName?", PAGE)
         self.assertIn("d.hasName?", PAGE)
-        self.assertIn("sin script</span>", PAGE)
+        self.assertIn("sin nombre</span>", PAGE)
+
+    def test_the_missing_name_tag_does_not_talk_about_the_script(self):
+        # hasName sólo sabe del NOMBRE: la etiqueta y su tooltip no pueden
+        # afirmar nada del .js (eso es hasScript, un hecho aparte)
+        self.assertIn("const NO_NAME=", PAGE)
+        self.assertIn("const NO_SCRIPT=", PAGE)
+        no_name = PAGE[PAGE.index("const NO_NAME="):PAGE.index("const NO_SCRIPT=")]
+        self.assertNotIn("no conservó su script", no_name)
+        self.assertIn("si lo conservó", no_name)   # hedge: no afirma que falte
+        # ...y el enlace al script depende de hasScript, no de hasName
+        self.assertIn("d.hasScript===false?", PAGE)
 
     def test_history_filter_widgets(self):
         for frag in ('id="hq"', 'id="hs"', 'id="hcount"', 'id="hempty"',
@@ -247,10 +258,17 @@ class TestPageRender(unittest.TestCase):
                  "timestamp": fixtures.TS.format(2)}))
         pay["run-nolabel"] = ["vRun", cls.web.api_run(cls.root, w,
                                                       "wf_live01")]
+        # .js persistido que NO declara name: sin nombre pero CON script — los
+        # dos hechos que la cabecera confundía en una sola etiqueta
+        js = os.path.join(cls.root, "-home-user-proj", "sess-bbb",
+                          "workflows", "scripts", "wf-x-wf_live01.js")
+        with open(js, "w", encoding="utf-8") as fh:
+            fh.write("export const meta = { description: 'sin name',"
+                     " phases: [ { title: 'Scan' } ] }\n")
+        pay["run-noname"] = ["vRun", cls.web.api_run(cls.root, w, "wf_live01")]
         # sin el .js persistido el run vivo se queda sin nombre Y sin fases:
         # es el caso real que dejaba la cabecera muda
-        os.remove(os.path.join(cls.root, "-home-user-proj", "sess-bbb",
-                               "workflows", "scripts", "wf-x-wf_live01.js"))
+        os.remove(js)
         pay["run-bare"] = ["vRun", cls.web.api_run(cls.root, w, "wf_live01")]
         pay["dash-bare"] = ["vDash", cls.web.api_index(cls.root, w)]
         cls.pay = pay
@@ -294,7 +312,30 @@ class TestPageRender(unittest.TestCase):
     def test_uid_is_the_title_only_when_there_is_no_name(self):
         h = self.html("dash-bare")
         self.assertIn('ctitle mono" title="wf_live01"', h)
-        self.assertIn(">sin script</span>", h)
+        # el dashboard sólo sabe del nombre: no puede hablar del .js
+        self.assertIn(">sin nombre</span>", h)
+        self.assertNotIn("sin script", h)
+
+    def test_no_name_and_no_script_are_two_different_labels(self):
+        con_js = self.html("run-noname")       # sin nombre, CON script
+        self.assertFalse(self.pay["run-noname"][1]["hasName"])
+        self.assertTrue(self.pay["run-noname"][1]["hasScript"])
+        self.assertIn(">sin nombre</span>", con_js)
+        self.assertNotIn(">sin script</span>", con_js)
+        self.assertIn('/script">📜 ver script', con_js)
+
+        sin_js = self.html("run-bare")         # sin nombre y SIN script
+        self.assertFalse(self.pay["run-bare"][1]["hasScript"])
+        self.assertIn(">sin nombre</span>", sin_js)
+        self.assertIn(">sin script</span>", sin_js)
+        self.assertNotIn("📜 ver script", sin_js)   # no se enlaza a una vista vacía
+
+    def test_a_named_run_keeps_the_script_link(self):
+        h = self.html("run-live")
+        self.assertTrue(self.pay["run-live"][1]["hasScript"])
+        self.assertIn('/script">📜 ver script', h)
+        self.assertNotIn("sin nombre", h)
+        self.assertNotIn("sin script", h)
 
     def test_agent_id_is_painted_once_when_label_is_null(self):
         h = self.html("run-nolabel")
