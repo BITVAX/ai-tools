@@ -26,6 +26,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 VERSION = "0.4.0"
 DEFAULT_PORT = 8377
 MAX_BLOB = 8192  # caracteres máx. de un input/output de tool en la API (spec: 8 KB)
+# Tope del script .js que sirve /api/run/<id>/script. El mayor del árbol real
+# ronda los 61 KB, así que 512 KB es holgado y a la vez impide que un fichero
+# absurdo se cargue entero en memoria y se meta en una respuesta JSON.
+MAX_SCRIPT = 512 * 1024
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 
@@ -185,6 +189,41 @@ class TranscriptCache(object):
 CACHE = TranscriptCache()
 
 
+def _name_fields(name, run_id):
+    """(name, hasName) — nombre pintable + si es un título de verdad.
+
+    El nombre de un run sale del script .js persistido (runs vivos) o de
+    `workflowName` (journal final); cuando no hay ninguno de los dos, el
+    inspector rellena con el propio runId. 'name' siempre trae algo que se
+    puede pintar, y 'hasName' dice si eso es un título real o el uid de
+    relleno, para que la UI degrade con honestidad («sin nombre») en vez de
+    disfrazar un uid de nombre de workflow.
+    """
+    real = bool(name) and name != run_id
+    return (name if real else run_id), real
+
+
+def _live_session_dir(m):
+    """<sesión> de un run vivo: m['dir'] es <sesión>/subagents/workflows/<runId>."""
+    return os.path.dirname(os.path.dirname(os.path.dirname(m["dir"])))
+
+
+def _live_elapsed_s(m, now=None):
+    """Segundos transcurridos de un run vivo, o None si no hay ni un timestamp.
+
+    El journal vivo NO lleva timestamps (los eventos started/result van sin
+    fecha), así que el único reloj del run son los transcripts de sus agentes:
+    tomamos el arranque más temprano de todos ellos. Si ningún agente tiene
+    fecha (transcript ausente o corrupto) devolvemos None — el run lleva
+    corriendo un rato, pero no sabemos cuánto y no lo inventamos.
+    """
+    starts = [d.get("start_ts") for d in (m.get("details") or {}).values()
+              if isinstance(d, dict) and d.get("start_ts")]
+    if not starts:
+        return None
+    return max(0, int((now if now is not None else time.time()) - min(starts)))
+
+
 def api_index(root, window):
     """Runs activos (journal vivo) + histórico (journal final), sin duplicar:
     si un runId está vivo, gana el vivo y no aparece en history."""
@@ -194,17 +233,20 @@ def api_index(root, window):
     now = time.time()
     for m in active:
         active_ids.add(m["runId"])
-        act.append({"runId": m["runId"], "name": m["name"],
+        name, has_name = _name_fields(m["name"], m["runId"])
+        act.append({"runId": m["runId"], "name": name, "hasName": has_name,
                     "agents": len(m["order"]), "done": len(m["done"]),
                     "running": len(m["running"]),
                     "lastActivityS": max(0, int(now - m["mtime"])),
+                    "elapsedS": _live_elapsed_s(m, now),
                     "phases": m["phases"]})
     hist = []
     for j, _p in ws.discover(root):
         rid = j.get("runId")
         if rid in active_ids:
             continue
-        hist.append({"runId": rid, "name": j.get("workflowName"),
+        name, has_name = _name_fields(j.get("workflowName"), rid)
+        hist.append({"runId": rid, "name": name, "hasName": has_name,
                      "status": j.get("status"),
                      "agentCount": j.get("agentCount"),
                      "durationMs": j.get("durationMs"),
@@ -228,16 +270,22 @@ def _find_final(root, run_id):
 
 
 def _live_run_payload(m):
+    """Payload de un run EN MARCHA, reconstruido del journal vivo.
+
+    Dos honestidades que la vista necesita: 'label' se queda en None cuando el
+    prompt del agente no declara rol (repetir el agentId como si fuera nombre
+    sólo pinta el uid dos veces), y 'durationMs' sigue siendo None porque un
+    run vivo no tiene duración final — el tiempo que lleva va en 'elapsedS'.
+    """
     now = time.time()
     agents = []
     for i, aid in enumerate(m["order"], 1):
         det = m["details"].get(aid, {})
         running = aid in m["running"]
         lt = det.get("last_tool")
-        role = det.get("role")
         agents.append({
             "agentId": aid, "index": i,
-            "label": role if role and role != "—" else aid,
+            "label": det.get("role") or None,
             "phase": "", "state": "running" if running else "done",
             "bucket": "running" if running else "done",
             "type": det.get("type"), "tokens": det.get("tokens") or 0,
@@ -245,11 +293,14 @@ def _live_run_payload(m):
             "lastTool": lt[0] if lt else None,
             "lastToolSummary": lt[1] if lt else None,
             "result": None if running else det.get("result"),
-            "promptPreview": None,
+            "promptPreview": det.get("prompt"),
             "activeForS": (int(now - det["start_ts"])
                            if running and det.get("start_ts") else None)})
-    return {"live": True, "runId": m["runId"], "name": m["name"],
+    name, has_name = _name_fields(m["name"], m["runId"])
+    return {"live": True, "runId": m["runId"], "name": name,
+            "hasName": has_name,
             "status": "running", "startTime": None, "durationMs": None,
+            "elapsedS": _live_elapsed_s(m, now),
             "agentCount": len(agents),
             "totalTokens": sum(a["tokens"] for a in agents),
             "totalToolCalls": sum(a["calls"] for a in agents),
@@ -276,9 +327,12 @@ def _final_run_payload(j, path):
     phases = [{"index": ph["index"], "title": ph["title"],
                "detail": ph["detail"], "total": ph["total"],
                "counts": ph["counts"]} for ph in d["phaseProgress"]]
-    return {"live": False, "runId": d["runId"], "name": d["workflowName"],
+    name, has_name = _name_fields(d["workflowName"], d["runId"])
+    return {"live": False, "runId": d["runId"], "name": name,
+            "hasName": has_name,
             "status": d["status"], "startTime": d["startTime"],
-            "durationMs": d["durationMs"], "agentCount": d["agentCount"],
+            "durationMs": d["durationMs"], "elapsedS": None,
+            "agentCount": d["agentCount"],
             "totalTokens": d["totalTokens"],
             "totalToolCalls": d["totalToolCalls"],
             "model": j.get("defaultModel"), "taskId": j.get("taskId"),
@@ -298,16 +352,17 @@ def api_run(root, window, run_id):
 
 
 def api_agent(root, window, run_id, agent_id, full=False):
+    """Transcript de un agente. 'label' es None cuando no hay más nombre que el
+    propio agentId (que el cliente ya tiene): no lo repetimos disfrazado."""
     if "\\" in agent_id:
         return None  # separador de path en Windows -> 404, no filename
     m = _find_live(root, window, run_id)
     if m:
         tpath = os.path.join(m["dir"], "agent-%s.jsonl" % agent_id)
         det = m["details"].get(agent_id, {})
-        role = det.get("role")
         parsed = CACHE.get(tpath, full)
         base = {"runId": run_id, "agentId": agent_id,
-                "label": role if role and role != "—" else agent_id,
+                "label": det.get("role") or None,
                 "live": agent_id in m["running"]}
         base.update(parsed)
         return base
@@ -320,11 +375,65 @@ def api_agent(root, window, run_id, agent_id, full=False):
     parsed = CACHE.get(tpath, full) if tpath else \
         parse_transcript_full(None)  # -> error "sin transcript en disco"
     base = {"runId": run_id, "agentId": agent_id,
-            "label": (entry or {}).get("label") or agent_id, "live": False}
+            "label": (entry or {}).get("label") or None, "live": False}
     base.update(parsed)
     if base["prompt"] is None and entry:
         base["prompt"] = entry.get("promptPreview")
     return base
+
+
+def _read_script(path):
+    """(source, bytes, truncated, error) del .js de un workflow. Nunca lanza.
+
+    'bytes' es el tamaño real en disco aunque el texto venga recortado a
+    MAX_SCRIPT, para que el cliente sepa cuánto se dejó fuera.
+    """
+    try:
+        size = os.path.getsize(path)
+    except OSError as exc:
+        return None, None, False, str(exc)
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            src = fh.read(MAX_SCRIPT + 1)
+    except OSError as exc:
+        return None, size, False, str(exc)
+    if len(src) > MAX_SCRIPT:
+        return src[:MAX_SCRIPT], size, True, None
+    return src, size, False, None
+
+
+def api_script(root, window, run_id):
+    """Script .js persistido del run — vivo o terminado —, o None si el run no
+    existe en disco (el handler lo traduce a 404).
+
+    Que el run NO conservara su script es un caso NORMAL (en el árbol real sólo
+    la mitad lo tienen), así que eso no es un 404: se responde 200 con
+    source=None y el motivo en 'error', como el resto de errores de datos de
+    esta API. Va en su propio endpoint a propósito: /api/run/<id> se refresca
+    cada 2 s y no puede cargar con decenas de KB de fuente.
+    """
+    m = _find_live(root, window, run_id)
+    if m:
+        session = _live_session_dir(m)
+        name, has_name = _name_fields(m["name"], run_id)
+    else:
+        j, p = _find_final(root, run_id)
+        if j is None:
+            return None
+        session = ws.session_dir_of(p)
+        name, has_name = _name_fields(j.get("workflowName"), run_id)
+    out = {"runId": run_id, "name": name, "hasName": has_name,
+           "path": None, "source": None, "bytes": None,
+           "truncated": False, "error": None}
+    path = ws.script_path_of(session, run_id)
+    if not path:
+        out["error"] = ("este run no conservó su script: no hay "
+                        "workflows/scripts/*%s.js en su sesión" % run_id)
+        return out
+    out["path"] = path
+    (out["source"], out["bytes"],
+     out["truncated"], out["error"]) = _read_script(path)
+    return out
 
 
 PAGE = r"""<!doctype html>
@@ -624,6 +733,12 @@ class ApiHandler(BaseHTTPRequestHandler):
         if m:
             payload = api_agent(self.root, self.window,
                                 m.group(1), m.group(2), full)
+            if payload is None:
+                return self._json({"error": "run desconocido"}, 404)
+            return self._json(payload)
+        m = re.match(r"^/api/run/([^/]+)/script$", path)
+        if m:
+            payload = api_script(self.root, self.window, m.group(1))
             if payload is None:
                 return self._json({"error": "run desconocido"}, 404)
             return self._json(payload)
