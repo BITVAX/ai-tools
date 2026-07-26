@@ -141,3 +141,59 @@ class TestScriptPathOf(unittest.TestCase):
                                        "wf_final01")
         self.assertEqual(name, "wf_final01")
         self.assertEqual(phases, [])
+
+
+class TestNeverCrashesOnOddRecords(unittest.TestCase):
+    """Estos ficheros se leen MIENTRAS otro proceso los escribe: una línea
+    puede parsear como JSON y aun así no ser un registro (un escalar, una
+    lista, un 'message' que no es objeto). El parser tiene que saltársela, no
+    reventar: si revienta se lleva por delante /api/index entero — o sea, el
+    dashboard completo — por una línea rara de un solo agente."""
+
+    RAREZAS = ("123", '"hola"', "[1,2,3]",
+               '{"type":"assistant","message":"soy un string"}',
+               '{"type":"assistant","message":{"usage":[1],"content":[]}}',
+               '{"type":"user","message":{"content":{"no":"lista"}}}')
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = fixtures.build_tree(self.tmp.name)
+        self.live = os.path.join(self.root, "-home-user-proj", "sess-bbb",
+                                 "subagents", "workflows", "wf_live01")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _append(self, fname, line):
+        with open(os.path.join(self.live, fname), "a", encoding="utf-8") as fh:
+            fh.write(line + "\n")
+
+    def test_odd_lines_in_a_transcript_are_skipped(self):
+        for raro in self.RAREZAS:
+            with self.subTest(raro):
+                self._append("agent-alive1.jsonl", raro)
+                summ = ws.summarize_agent_transcript(
+                    os.path.join(self.live, "agent-alive1.jsonl"))
+                self.assertNotIn("__error__", summ)
+                # y lo bueno del fichero sigue leyéndose
+                self.assertEqual(summ["prompt"], "ROLE: buscador de campos\nBusca X")
+
+    def test_odd_lines_do_not_break_the_live_view(self):
+        for raro in self.RAREZAS:
+            self._append("agent-alive1.jsonl", raro)
+        for raro in ("5", "[]", '"x"'):
+            self._append("journal.jsonl", raro)
+        models = ws.discover_active(self.root)
+        m = next(x for x in models if x["runId"] == "wf_live01")
+        self.assertIn("alive1", m["order"])
+        self.assertEqual(m["details"]["alive1"]["role"], "buscador de campos")
+
+    def test_odd_entries_in_a_final_journal_are_skipped(self):
+        journal = {"runId": "wf_x", "workflowProgress": [
+            "no soy un dict", 42, None,
+            {"type": "workflow_phase", "index": 1, "title": "Fase"},
+            {"type": "workflow_agent", "agentId": "a1", "state": "completed",
+             "phaseIndex": 1}]}
+        self.assertEqual([a["agentId"] for a in ws.agents_of(journal)], ["a1"])
+        phases = ws.phase_progress(journal)
+        self.assertEqual([p["title"] for p in phases], ["Fase"])

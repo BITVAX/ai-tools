@@ -246,6 +246,8 @@ def _live_model(d, jpath, run_id, session):
                     ev = json.loads(line)
                 except ValueError:
                     continue
+                if not isinstance(ev, dict):
+                    continue  # línea válida pero no un evento (escalar/lista)
                 aid = ev.get("agentId")
                 if not aid:
                     continue
@@ -494,8 +496,10 @@ def print_active_text(models):
 
 # --- modelo derivado de un run ---------------------------------------------
 def agents_of(journal):
+    # isinstance: un journal final medio escrito puede traer una entrada que
+    # no es un objeto; se ignora en vez de reventar el informe entero.
     return [e for e in journal.get("workflowProgress", [])
-            if e.get("type") == "workflow_agent"]
+            if isinstance(e, dict) and e.get("type") == "workflow_agent"]
 
 
 def bucketize(agents):
@@ -543,7 +547,7 @@ def phase_progress(journal):
     phases_meta = journal.get("phases") or []
     wp_titles = {e.get("index"): e.get("title")
                  for e in journal.get("workflowProgress", [])
-                 if e.get("type") == "workflow_phase"}
+                 if isinstance(e, dict) and e.get("type") == "workflow_phase"}
 
     declared = set(wp_titles) | set(range(1, len(phases_meta) + 1))
     present = {a.get("phaseIndex") for a in agents
@@ -649,6 +653,11 @@ def summarize_agent_transcript(path, full=False):
                     rec = json.loads(line)
                 except (json.JSONDecodeError, ValueError):
                     continue
+                # Un .jsonl a medio escribir puede traer una línea que parsea
+                # pero no es un registro (escalar, lista) — o un 'message' que
+                # no es objeto. Nunca reventamos leyendo: se ignora y sigue.
+                if not isinstance(rec, dict):
+                    continue
                 ts = parse_ts(rec.get("timestamp"))
                 if ts is not None:
                     if first_ts is None:
@@ -656,6 +665,8 @@ def summarize_agent_transcript(path, full=False):
                     last_ts = ts
                 rtype = rec.get("type")
                 msg = rec.get("message") or {}
+                if not isinstance(msg, dict):
+                    msg = {}
                 if rtype == "user" and prompt is None:
                     content = msg.get("content")
                     if isinstance(content, str):
@@ -667,6 +678,8 @@ def summarize_agent_transcript(path, full=False):
                                 break
                 elif rtype == "assistant":
                     usage = msg.get("usage") or {}
+                    if not isinstance(usage, dict):
+                        usage = {}
                     out_tokens += usage.get("output_tokens", 0) or 0
                     for b in msg.get("content", []) or []:
                         if not isinstance(b, dict):
