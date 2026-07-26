@@ -374,6 +374,10 @@ def _live_run_payload(m):
             "phases": [{"index": i + 1, "title": t, "detail": "",
                         "total": None, "counts": None}
                        for i, t in enumerate(m["phases"])],
+            # misma FORMA que el payload final: un run vivo no tiene
+            # workflowProgress que leer, así que aquí nunca hay nada que
+            # explicar, pero la vista no debe preguntarse de qué payload viene
+            "error": None,
             "logs": [], "agents": agents, "result": None}
 
 
@@ -408,6 +412,11 @@ def _final_run_payload(j, path):
             "totalToolCalls": d["totalToolCalls"],
             "model": j.get("defaultModel"), "taskId": j.get("taskId"),
             "lastActivityS": None, "phases": phases,
+            # error de DATOS = campo, no status (misma regla que /api/.../agent
+            # y /script): el journal está ahí y se sirve entero, pero si su
+            # workflowProgress no se puede recorrer la vista tiene que decirlo
+            # en vez de pintar un run de cero agentes como si fuera un hecho.
+            "error": d.get("progressError"),
             "logs": d["logs"] or [], "agents": agents,
             "result": d["result"]}
 
@@ -893,7 +902,11 @@ function vRun(d){
   (d.totalToolCalls??"?")+' tool-calls</span><span>'+elapsed+'</span>'+
   (d.model?'<span class="mono">'+esc(d.model)+'</span>':"")+
   (d.lastActivityS!=null?'<span>últ. act. hace '+
-   ago(d.lastActivityS)+'</span>':"")+'</div></div>'+stepper+agentRows+
+   ago(d.lastActivityS)+'</span>':"")+'</div></div>'+
+  // un error de DATOS se pinta, no se traduce a "cero agentes": si el
+  // workflowProgress del journal no se puede recorrer, la lista de abajo sale
+  // vacía y sin esta línea eso se leería como "este run no tuvo agentes"
+  (d.error?'<p class="err">⚠ '+esc(d.error)+'</p>':"")+stepper+agentRows+
   (d.logs&&d.logs.length?'<h3>Narrador</h3><ul class="logs">'+
    d.logs.map(l=>'<li>'+esc(l)+'</li>').join("")+'</ul>':"")+
   (d.result!=null?'<details data-id="result"><summary>🎯 Resultado '+
@@ -970,8 +983,14 @@ class ApiHandler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):  # sin ruido en stdout
         pass
 
+    # ¿se ha empezado ya a escribir una respuesta en esta conexión? Lo mira
+    # _fail: meter un segundo status line detrás de uno ya enviado no arregla
+    # nada, sólo convierte una respuesta rota en un flujo HTTP corrupto.
+    _responded = False
+
     def _json(self, obj, code=200):
         body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        self._responded = True
         self.send_response(code)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Cache-Control", "no-store")
@@ -984,6 +1003,48 @@ class ApiHandler(BaseHTTPRequestHandler):
         return host in ("127.0.0.1", "localhost")
 
     def do_GET(self):
+        """Red de seguridad: NINGUNA petición puede matar el hilo del handler.
+
+        Los datos los escribe otro proceso y su forma no es un contrato, así
+        que cada parser se blinda por su cuenta; esto es lo que hay debajo
+        cuando aun así se cuela algo. Sin ello, una excepción sube hasta
+        socketserver, que la imprime y CIERRA la conexión: el navegador no
+        recibe ni un 500, sólo una petición que muere, y el dashboard —que
+        repregunta cada 2 s— se queda en blanco sin decir por qué. Un 500 con
+        el error dentro es peor que un 200, pero infinitamente mejor que el
+        silencio, y además es lo que hace que el fallo se VEA.
+
+        El flag se REARMA en cada petición y no sólo al crear el handler: hoy
+        el servidor habla HTTP/1.0 (una petición por conexión, instancia
+        nueva cada vez), pero en cuanto alguien ponga
+        `protocol_version = "HTTP/1.1"` la misma instancia atenderá varias
+        seguidas y un flag pegado dejaría sin 500 a todas menos la primera.
+        """
+        self._responded = False
+        try:
+            self._dispatch_get()
+        except Exception as exc:              # noqa: BLE001 — es la red, ver ^
+            self._fail(exc)
+
+    def _fail(self, exc):
+        """500 con el error dentro — o cierre limpio si ya no cabe uno.
+
+        El caso "ya se había empezado a responder" es real y tiene nombre: el
+        cliente que corta la conexión a media escritura (ConnectionResetError
+        / BrokenPipeError en wfile.write). Eso NO es un fallo del servidor y
+        no merece ni un traceback ni un segundo intento de responder: se cierra
+        la conexión y se acabó.
+        """
+        if self._responded:
+            self.close_connection = True
+            return
+        try:
+            self._json({"error": "fallo interno: %s: %s"
+                                 % (type(exc).__name__, exc)}, 500)
+        except Exception:
+            self.close_connection = True
+
+    def _dispatch_get(self):
         if not self._host_ok():
             return self._json({"error": "host no permitido"}, 403)
         path, _, query = self.path.partition("?")
@@ -991,6 +1052,7 @@ class ApiHandler(BaseHTTPRequestHandler):
         full = qs.get("full", ["0"])[0] in ("1", "true")
         if path == "/" or path == "/index.html":
             body = PAGE.encode("utf-8")
+            self._responded = True
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Cache-Control", "no-store")
@@ -1025,6 +1087,13 @@ class ApiHandler(BaseHTTPRequestHandler):
         return self._json({"error": "ruta desconocida: %s" % path}, 404)
 
     def do_POST(self):
+        self._responded = False
+        try:
+            self._dispatch_post()
+        except Exception as exc:              # noqa: BLE001 — ver do_GET
+            self._fail(exc)
+
+    def _dispatch_post(self):
         if not self._host_ok():
             return self._json({"error": "host no permitido"}, 403)
         if self.path == "/api/shutdown":

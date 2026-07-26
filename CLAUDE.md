@@ -29,7 +29,7 @@ keeps commands short and utility-scoped (`/workflow-status:active`) instead of
 # Validate the marketplace + all plugins (run before committing/publishing)
 claude plugin validate . --strict
 
-# Tests (stdlib unittest, no runner config, 236 tests, ~49s)
+# Tests (stdlib unittest, no runner config, 281 tests, ~53s)
 python3 -m unittest discover -s plugins/workflow-status/tests
 
 # Exercise the inspector directly (the fastest dev loop — no plugin reinstall)
@@ -286,12 +286,17 @@ Contract points the tests pin down — don't change them casually:
 - `GET /api/index` merges live + historical and **drops the final record when that
   `runId` is live**, so a resumed run never shows twice.
 - **Data errors are a field, not a status.** Anything about the *data* — missing
-  or corrupt transcript, a run that kept no `.js`, undecodable bytes — is HTTP
+  or corrupt transcript, a run that kept no `.js`, undecodable bytes, a
+  `workflowProgress` that isn't a list — is HTTP
   200 with `error` set and the UI paints a warning. 404 is only for an unknown
   *route* or an unknown *run*: an `agentId` that doesn't exist inside a known run
   answers 200 with the transcript error, because the API can't tell "never
   existed" from "not written yet" (pinned by
-  `test_api.TestAgent.test_agent_errors_as_field`).
+  `test_api.TestAgent.test_agent_errors_as_field`). `/api/run/<id>` carries
+  `error` too (`null` on every run of the real tree); `vRun` paints it above
+  the agent list, because an empty list with no explanation reads as "this run
+  had no agents". A 500 means the *code* broke, not the data — see the
+  handler's catch-all in the conventions below.
 - **`hasName` is not `hasScript`.** Two independent facts that the UI once
   merged into one label: `_name_fields()` says whether we know the run's *name*
   (`workflowName`, or `name:` inside the `.js`), `_has_script()` whether the
@@ -330,18 +335,24 @@ than mocking. Coverage by file:
 | `test_censo.py` | the live census: frozen journal (2 `started`, 0 `result`) vs 5 transcripts, the `running`/`silent`/`done` split, stable order, `started` with no transcript, and the **no-regression half** — a healthy run's census is byte-for-byte the journal's. Builds its own runs (`build_run()`), not `build_tree()` |
 | `test_agent.py` | the `--agent` mode: live *and* historical hits, id prefix, label substring, ambiguity, no match, `--run` as a narrowing filter, `--json` parity. Most of it drives **`main()`** (in-process, `run_cli()`) plus one real subprocess — the bug was in the dispatcher, so a test that called `find_agent_hits()` would pass with it intact |
 | `test_cache.py` | `FileCache`: growth re-reads, same bytes don't, same-size rewrite caught by mtime, written-while-read isn't stored, LRU bound + eviction order, unstampable path, threads; and end-to-end that a second `/api/index` parses **zero** transcripts (counted by wrapping `_summarize_agent_transcript`) while a grown one is re-parsed |
+| `test_encoding.py` | journals are UTF-8 even when the process isn't: `discover()` keeps a run whose journal has emoji when run under `PYTHONUTF8=0`/`LC_ALL=C`, the AST guard that no text `open()` lacks `encoding`, and that `--ensure` spawns the server with `-X utf8` |
+| `test_blindaje.py` | seven type/encoding holes, each with the view it used to kill: bad byte in a *final* journal, `index: null`, non-string `agentId`, `output_tokens` as text, non-list `workflowProgress`, `durationMs`/`totalTokens` with the wrong type, and the activity accessor's mtime fallback — plus the handler's catch-all. Tests marked **GUARDA** don't go red on revert on purpose (they pin the good path) |
 
-The historical run renderers (`--all`/`--run`, text and markdown) still have no
-tests.
+The historical run renderers (`--all`/`--run`, text and markdown) have no tests
+of their *output*: `test_blindaje` drives `render_run`/`render_run_md` but only
+asserts they survive odd data and print every agent. What guards their actual
+text is a manual byte-for-byte diff against `~/.claude/projects` before each
+commit that touches them (see the last two commits' notes).
 
 **Optional dependency — `node`.** `test_page.py` shells out to whatever
 `shutil.which("node")` finds, and its three JS classes (`TestPageJs`,
 `TestPageRender`, `TestHistoryFilter`, 17 tests) carry `@skipUnless(NODE)`, as
-does `test_censo.TestSilentAgentInTheUI` (2 more, which import
-`test_page`'s `render`/`WellFormed` rather than duplicating the node harness).
+do `test_censo.TestSilentAgentInTheUI` (2 more) and one case in
+`test_blindaje` — all of which import `test_page`'s `render`/`WellFormed`
+rather than duplicating the node harness.
 This does **not** break the "pure stdlib, no dependencies" rule: nothing the
 plugin *ships* needs node, only these tests. The trap is that a host without it
-still **ends green** — `Ran 236 tests … OK (skipped=19)`, same test count,
+still **ends green** — `Ran 281 tests … OK (skipped=20)`, same test count,
 `OK` — while the *only* checks that the hand-rolled highlighter doesn't break
 HTML escaping and that `vDash`/`vRun`/`vScript`/`vAgent` emit well-formed HTML
 have quietly not run. So `(skipped=…)` on the last line is not cosmetic: on a UI
@@ -379,14 +390,40 @@ breaks both loaders silently.
   `ValueError`, not an `OSError` — `except OSError` alone leaves the whole live
   view (`_live_model` → `discover_active` → `/api/index`) hanging off a keyword
   argument someone can drop in a cleanup. A docstring that promises "never
-  raises" must be backed by the `except`, not by the encoding kwarg.
+  raises" must be backed by the `except`, not by the encoding kwarg. Both halves
+  of that sentence are now enforced by an AST walk over *both* scripts
+  (`test_encoding` for `encoding=`, `test_blindaje` for `errors=`) because the
+  rule was written down and then broken in `read_json_retry` itself — the one
+  reader that opens **every final journal**, where a single bad byte silently
+  dropped a whole run from the history.
+- **The data has no schema — guard the TYPE, not just the value.** These
+  journals are written by another program and every field can arrive as
+  `null`, as a string, or as a list. The failures that actually happened were
+  *not* `OSError`/`ValueError` but `TypeError` / `AttributeError` /
+  "unhashable type", which sail straight through the readers' `except` and
+  kill the HTTP handler thread — the client gets a dead socket, not even a
+  500. So: `as_number()` for anything arithmetic or formatted (`fmt_dur`,
+  `fmt_tokens`, `output_tokens`), `agent_order_key()`/`agent_index_label()`
+  for `index` (sorting *and* printing it), `progress_entries()` for
+  `workflowProgress`, `isinstance(aid, str)` before an `agentId` becomes a
+  filename or a dict key, and a per-record `try` inside every `.jsonl` loop so
+  one odd record costs one record. Prefer "I don't know" (`None`, `"—"`, `[]`)
+  to a made-up value — and when the honest answer is an empty list, **say why**
+  (`progress_error()` → the `progressError` field, the `⚠` line in both
+  renderers, `error` in `/api/run/<id>`): an unexplained zero reads as a fact.
+  `ApiHandler.do_GET`/`do_POST` wrap the dispatch and answer 500 as a last
+  resort; that net is a backstop, never an excuse to skip the guard.
 - **One clock for "last activity", read through the accessors.** Whatever
   answers "when did this run last do something" is computed once in
   `_live_activity()`, stored as `m["activity"]`, and read *only* via
   `live_activity_of(m)` / `live_activity_age_s(m, now)` — inspector printers and
   both web payloads alike, no second `os.stat()` downstream. `m["mtime"]` stays
   in the model as the last hand-off and is **never painted**; re-deriving
-  activity from it is the exact bug this replaced. The accessors return `None`
+  activity from it is the exact bug this replaced. That now holds literally:
+  `live_activity_of()` has **no `or m["mtime"]` fallback** — it used to, which
+  meant any model without a readable `activity` quietly went back to painting
+  the hand-off, and with an mtime in the future the age came out as 0 ("just
+  wrote") for a run we know nothing about. The accessors return `None`
   when no clock is readable, and `None` must be rendered as "unknown", never as
   age zero.
 - **State vocabulary** is normalized via the `*_STATES` sets and `BUCKETS` near

@@ -39,6 +39,7 @@ import collections
 import datetime
 import glob
 import json
+import math
 import os
 import re
 import sys
@@ -91,6 +92,40 @@ def bucket_of(state):
 
 
 # --- helpers de formato -----------------------------------------------------
+def as_number(v, default=0):
+    """`v` como número finito, o `default` cuando no hay ninguno legible.
+
+    Los journals los escribe OTRO proceso y el tipo de sus campos no es un
+    contrato: 'durationMs', 'totalTokens' u 'output_tokens' pueden llegar como
+    str ('50'), None, lista o dict. Criterio:
+
+    - un número escrito como texto SÍ es un dato -> se convierte (no perder un
+      dato legible por un tipo flojo es lo contrario de inventarlo);
+    - lo que no se puede leer -> `default`, nunca una excepción que se lleve
+      por delante la vista entera por un campo suelto;
+    - NaN e infinito quedan fuera: no son cantidades pintables, y un inf
+      además revienta el int() de fmt_dur con OverflowError;
+    - bool queda fuera a propósito: True no es "1 token", es un campo con el
+      tipo equivocado.
+    """
+    if v is None or isinstance(v, bool):
+        return default
+    if isinstance(v, (int, float)):
+        return v if math.isfinite(v) else default
+    if isinstance(v, str):
+        s = v.strip()
+        try:
+            return int(s)
+        except ValueError:
+            pass
+        try:
+            f = float(s)
+        except ValueError:
+            return default
+        return f if math.isfinite(f) else default
+    return default
+
+
 def ms_to_local(ms):
     if not ms:
         return "—"
@@ -101,7 +136,17 @@ def ms_to_local(ms):
 
 
 def fmt_dur(ms):
+    """Milisegundos -> '3m20s'. '—' cuando no hay una duración legible.
+
+    El guion cubre los dos casos: el campo ausente/0 (como siempre) y el campo
+    ilegible (un str no numérico, una lista). Un durationMs con el tipo
+    equivocado tumbaba print_index y las dos tablas de runs con TypeError al
+    dividir; y decir "0s" habría sido peor que decir "no sé".
+    """
     if not ms:
+        return "—"
+    ms = as_number(ms, None)
+    if ms is None:
         return "—"
     s = int(ms / 1000)
     h, rem = divmod(s, 3600)
@@ -114,8 +159,18 @@ def fmt_dur(ms):
 
 
 def fmt_tokens(n):
+    """Recuento de tokens -> '3.0k' / '50'. '—' cuando no es legible.
+
+    Ausente o 0 sigue siendo "0" (es lo que consta: no hubo tokens); lo que
+    cambia es que un valor con el tipo equivocado ya no revienta la
+    comparación `n >= 1000` con TypeError — se pinta '—' porque de ése no
+    sabemos el recuento.
+    """
     if not n:
         return "0"
+    n = as_number(n, None)
+    if n is None:
+        return "—"
     if n >= 1000:
         return f"{n/1000:.1f}k"
     return str(n)
@@ -275,6 +330,19 @@ def read_json_retry(path, tries=3):
     inspector con `py -X utf8` mientras que el servidor de --ensure no lo hacía:
     5 de 16 runs reales eran invisibles en la web y visibles en el CLI.
 
+    errors="replace" tampoco es opcional, y por el MISMO fallo entrando por la
+    otra puerta: fijar la codificación arregla el journal bien escrito, pero un
+    byte inválido —un journal pillado a medio escribir, un fichero copiado a
+    medias— sigue lanzando UnicodeDecodeError, agota los tres reintentos y
+    devuelve __error__, con lo que is_journal() vuelve a descartar el run sin
+    decir nada. Y esto lee TODOS los journals finales: un byte suelto borraba
+    un run entero del histórico. Con 'replace' ese byte se convierte en U+FFFD
+    dentro de la cadena donde esté y el resto del journal —estado, agentes,
+    fases— llega intacto: perder un carácter es infinitamente mejor que perder
+    el run. Es además la convención que CLAUDE.md ya declaraba para TODOS los
+    lectores del repo («errors="replace" y captura de (OSError, ValueError)»);
+    éste era el único que la incumplía.
+
     CACHEADO por (mtime_ns, size) del fichero: el dashboard llama aquí una vez
     por journal final (2 MB en el árbol real) y una vez por .meta.json de cada
     agente en CADA tick de 2 s. El dict devuelto es COMPARTIDO: sólo lectura.
@@ -289,7 +357,7 @@ def _read_json_uncached(path, tries=3):
     last = None
     for _ in range(tries):
         try:
-            with open(path, "r", encoding="utf-8") as fh:
+            with open(path, "r", encoding="utf-8", errors="replace") as fh:
                 return json.load(fh)
         except (json.JSONDecodeError, ValueError) as exc:
             last = exc
@@ -480,16 +548,28 @@ def live_activity_of(m):
     PUNTO ÚNICO DE ACCESO: las tres salidas del CLI y la web leen la actividad
     por aquí y NUNCA por m['mtime'] — eso es el último hand-off entre agentes,
     no actividad, y publicarlo como tal fue el bug que este accesor cierra.
-    Un modelo viejo sin 'activity' cae al mtime, que es lo que había antes.
+
+    Y por eso AQUÍ TAMPOCO se cae al mtime. El fallback `or m['mtime']` que
+    vivía en esta línea contradecía la propia convención que el accesor
+    impone: bastaba un modelo con activity=0 —o sea, "ningún reloj legible"—
+    para que la edad volviera a medirse contra el hand-off, exactamente el
+    número que este código existe para no pintar. Con un mtime en el futuro el
+    resultado era todavía peor: live_activity_age_s hace max(0, …) y salía
+    «hace 0s», o sea "acaba de escribir" sobre un run del que no sabemos nada.
+    Sin 'activity' la respuesta honesta es "no sé" (0.0 -> el accesor de edad
+    devuelve None -> las vistas pintan un guion). m['mtime'] sigue en el modelo
+    como el último hand-off, sólo que ya no hay ningún camino que lo pinte.
     """
     if not isinstance(m, dict):
         return 0.0
-    v = m.get("activity") or m.get("mtime") or 0.0
+    v = m.get("activity")
     try:
         v = float(v)
     except (TypeError, ValueError):
         return 0.0
-    return v if v > 0 else 0.0
+    if not v > 0 or not math.isfinite(v):
+        return 0.0
+    return v
 
 
 def live_activity_age_s(m, now=None):
@@ -678,7 +758,17 @@ def _live_model(d, jpath, run_id, session, fs_activity=None, now=None):
                 if not isinstance(ev, dict):
                     continue  # línea válida pero no un evento (escalar/lista)
                 aid = ev.get("agentId")
-                if not aid:
+                # el TIPO importa tanto como el valor: un agentId es el nombre
+                # de un fichero (agent-<id>.jsonl), o sea una cadena. Con un
+                # número salta TypeError al construir la ruta, y con una lista
+                # o un dict salta 'unhashable type' al meterlo en el set del
+                # censo o en el dict de 'done'. Cualquiera de los tres se lleva
+                # por delante discover_active() ENTERO —no este run, todos— y
+                # con él /api/index cada 2 s: el dashboard en blanco. Un evento
+                # cuyo agentId no es una cadena no apunta a ningún agente que
+                # podamos leer, así que se ignora como cualquier otra línea
+                # ilegible del journal.
+                if not isinstance(aid, str) or not aid:
                     continue
                 if aid not in j_order:
                     j_order.append(aid)
@@ -1055,11 +1145,87 @@ def print_active_text(models):
 
 
 # --- modelo derivado de un run ---------------------------------------------
+def progress_entries(journal):
+    """`workflowProgress` como LISTA, siempre.
+
+    is_journal() sólo exige que la CLAVE exista, y con razón: apretar ese
+    filtro haría desaparecer el run del histórico sin decir nada, que es
+    justo el modo de fallo que este repo persigue. Pero entonces el valor
+    puede ser cualquier cosa, y `for e in 7` es TypeError — en /api/run/<id>
+    eso mataba el hilo del handler y el cliente se quedaba sin respuesta, ni
+    siquiera un 500. Aquí un progreso que no es una lista se convierte en
+    "no hay entradas legibles" (lista vacía), y quien lo pinta lo dice con
+    progress_error(): 0 agentes a secas SERÍA la mentira, porque el run los
+    tuvo.
+    """
+    if not isinstance(journal, dict):
+        return []
+    wp = journal.get("workflowProgress")
+    return wp if isinstance(wp, list) else []
+
+
+def progress_error(journal):
+    """Por qué no hay agentes que listar, o None si no hay nada que explicar.
+
+    Sólo habla cuando el campo EXISTE y no es una lista: una lista vacía es
+    un run sin agentes registrados (normal), no un error.
+    """
+    if not isinstance(journal, dict):
+        return None
+    wp = journal.get("workflowProgress")
+    if wp is None or isinstance(wp, list):
+        return None
+    return (f"workflowProgress ilegible (tipo {type(wp).__name__}): "
+            f"este run no puede listar sus agentes")
+
+
 def agents_of(journal):
     # isinstance: un journal final medio escrito puede traer una entrada que
     # no es un objeto; se ignora en vez de reventar el informe entero.
-    return [e for e in journal.get("workflowProgress", [])
+    return [e for e in progress_entries(journal)
             if isinstance(e, dict) and e.get("type") == "workflow_agent"]
+
+
+def agent_order_key(a):
+    """Clave para ordenar agentes por su 'index' sin fiarse de su tipo.
+
+    Una lambda `x.get("index", 0)` como clave vivía copiada en cuatro sitios
+    (render_run, _md_agent_table, run_to_dict y, a través de éste, el
+    payload de la web) y bastaba UN agente con `"index": null` —que el CLI
+    escribe— para tumbar los cuatro con «'<' not supported between instances
+    of 'int' and 'NoneType'». En el servidor eso no era ni un 500: la
+    excepción mataba el hilo del handler y el cliente se quedaba con la
+    conexión cortada.
+
+    - índice numérico (o numérico escrito como texto) -> ese número;
+    - cualquier otra cosa -> al FINAL, conservando el orden de llegada
+      (sorted es estable), que es lo más parecido a "no sé dónde va" sin
+      inventarle un puesto entre los numerados. Un `index` ausente cae aquí
+      igual que uno nulo: la tabla ya pinta '?' en su columna '#'.
+    """
+    if not isinstance(a, dict):
+        return (1, 0.0)
+    n = as_number(a.get("index"), None)
+    return (0, float(n)) if n is not None else (1, 0.0)
+
+
+def agent_index_label(a):
+    """El '#' PINTABLE de un agente: su índice, o '?' si no hay uno legible.
+
+    Compañero de agent_order_key para el otro extremo del mismo campo: no basta
+    con poder ORDENAR por un index nulo, hay que poder imprimirlo. La vista de
+    terminal lo alinea con `f"[{idx:>2}]"`, y una especificación de formato
+    sobre None es TypeError («unsupported format string passed to
+    NoneType.__format__») — el informe entero se caía en el primer agente sin
+    índice. Devolver siempre una cadena mantiene la alineación y dice lo que
+    hay: '?'.
+    """
+    if not isinstance(a, dict):
+        return "?"
+    n = as_number(a.get("index"), None)
+    if n is None:
+        return "?"
+    return str(int(n)) if float(n).is_integer() else str(n)
 
 
 def bucketize(agents):
@@ -1104,14 +1270,26 @@ def phase_progress(journal):
     agentes aún en cola), agrupando por phaseIndex.
     """
     agents = agents_of(journal)
-    phases_meta = journal.get("phases") or []
-    wp_titles = {e.get("index"): e.get("title")
-                 for e in journal.get("workflowProgress", [])
-                 if isinstance(e, dict) and e.get("type") == "workflow_phase"}
+    phases_meta = journal.get("phases")
+    if not isinstance(phases_meta, list):
+        phases_meta = []            # mismo criterio que progress_entries
+    # sólo índices que son un entero de verdad: el índice de una fase se usa
+    # como clave de dict y dentro de un set, así que un 'index' que llegue como
+    # lista o dict sube 'unhashable type' AQUÍ y mata /api/run/<id> igual que
+    # lo hacía el sorted() por 'index'. Lo que no sea entero no puede casar
+    # nunca con el phaseIndex de un agente, así que no se pierde nada.
+    wp_titles = {}
+    for e in progress_entries(journal):
+        if not (isinstance(e, dict) and e.get("type") == "workflow_phase"):
+            continue
+        idx = e.get("index")
+        if isinstance(idx, int) and not isinstance(idx, bool):
+            wp_titles[idx] = e.get("title")
 
     declared = set(wp_titles) | set(range(1, len(phases_meta) + 1))
     present = {a.get("phaseIndex") for a in agents
-               if a.get("phaseIndex") is not None}
+               if isinstance(a.get("phaseIndex"), int)
+               and not isinstance(a.get("phaseIndex"), bool)}
     all_idx = sorted(i for i in (declared | present) if isinstance(i, int))
 
     out = []
@@ -1126,12 +1304,13 @@ def phase_progress(journal):
         return out
 
     for i in all_idx:
-        title = (wp_titles.get(i)
-                 or (phases_meta[i - 1].get("title")
-                     if 0 < i <= len(phases_meta) else None)
-                 or f"Fase {i}")
-        detail = (phases_meta[i - 1].get("detail")
-                  if 0 < i <= len(phases_meta) else "")
+        # la entrada de 'phases' puede no ser un objeto (journal a medias):
+        # tratarla como {} da "Fase N" sin título, que es lo que consta
+        meta = phases_meta[i - 1] if 0 < i <= len(phases_meta) else None
+        if not isinstance(meta, dict):
+            meta = {}
+        title = wp_titles.get(i) or meta.get("title") or f"Fase {i}"
+        detail = meta.get("detail")
         counts = empty_counts()
         n = 0
         for a in agents:
@@ -1237,37 +1416,57 @@ def _summarize_agent_transcript(path, full=False):
                 # no es objeto. Nunca reventamos leyendo: se ignora y sigue.
                 if not isinstance(rec, dict):
                     continue
-                ts = parse_ts(rec.get("timestamp"))
-                if ts is not None:
-                    if first_ts is None:
-                        first_ts = ts
-                    last_ts = ts
-                rtype = rec.get("type")
-                msg = rec.get("message") or {}
-                if not isinstance(msg, dict):
-                    msg = {}
-                if rtype == "user" and prompt is None:
-                    content = msg.get("content")
-                    if isinstance(content, str):
-                        prompt = content
-                    elif isinstance(content, list):
-                        for b in content:
-                            if isinstance(b, dict) and b.get("type") == "text":
-                                prompt = b.get("text")
-                                break
-                elif rtype == "assistant":
-                    usage = msg.get("usage") or {}
-                    if not isinstance(usage, dict):
-                        usage = {}
-                    out_tokens += usage.get("output_tokens", 0) or 0
-                    for b in msg.get("content", []) or []:
-                        if not isinstance(b, dict):
-                            continue
-                        if b.get("type") == "tool_use":
-                            tools.append((b.get("name", "?"),
-                                          _tool_arg_summary(b.get("input"))))
-                        elif b.get("type") == "text" and b.get("text", "").strip():
-                            last_text = b["text"]
+                # UN registro raro cuesta UN registro, no el fichero ni la
+                # vista. El parser gemelo de la web (parse_transcript_full)
+                # lleva este mismo try DENTRO del bucle desde el principio y
+                # por eso sobrevivía a registros que aquí tumbaban
+                # discover_active() entero (y con él /api/index): los dos
+                # parsers leen exactamente los mismos ficheros, escritos por
+                # otro proceso, así que tienen que ser igual de duros. Se
+                # capturan los errores de TIPO —el .jsonl no tiene esquema
+                # garantizado—, nunca los de I/O, que sí significan que el
+                # fichero entero no se puede seguir leyendo y los coge el
+                # except de fuera.
+                try:
+                    ts = parse_ts(rec.get("timestamp"))
+                    if ts is not None:
+                        if first_ts is None:
+                            first_ts = ts
+                        last_ts = ts
+                    rtype = rec.get("type")
+                    msg = rec.get("message") or {}
+                    if not isinstance(msg, dict):
+                        msg = {}
+                    if rtype == "user" and prompt is None:
+                        content = msg.get("content")
+                        if isinstance(content, str):
+                            prompt = content
+                        elif isinstance(content, list):
+                            for b in content:
+                                if (isinstance(b, dict)
+                                        and b.get("type") == "text"):
+                                    prompt = b.get("text")
+                                    break
+                    elif rtype == "assistant":
+                        usage = msg.get("usage") or {}
+                        if not isinstance(usage, dict):
+                            usage = {}
+                        # as_number: 'output_tokens' llega a veces como str y
+                        # `0 + '50'` es TypeError. Un recuento escrito como
+                        # texto se suma; lo ilegible cuenta 0 y no se lleva
+                        # por delante ni el registro ni el run.
+                        out_tokens += as_number(usage.get("output_tokens"), 0)
+                        for b in msg.get("content", []) or []:
+                            if not isinstance(b, dict):
+                                continue
+                            if b.get("type") == "tool_use":
+                                tools.append((b.get("name", "?"),
+                                              _tool_arg_summary(b.get("input"))))
+                            elif (b.get("type") == "text"
+                                    and str(b.get("text") or "").strip()):
+                                last_text = b["text"]
+                except (AttributeError, TypeError, KeyError):
+                    continue
     except (OSError, ValueError) as exc:
         return {"__error__": str(exc)}
     return {
@@ -1361,11 +1560,17 @@ def render_run(journal, journal_path, full=False):
         f"{emoji} {len(buckets[key])} {lbl.lower()}"
         for key, lbl, emoji, _ in BUCKETS if buckets[key])
     print(H("\n  AGENTES  ") + counts)
+    perr = progress_error(journal)
+    if perr:
+        # sin esto, un workflowProgress con el tipo equivocado se pintaba como
+        # un run de cero agentes: la ausencia se lee como un hecho ("no tuvo
+        # agentes") cuando lo cierto es que no se pueden leer
+        print(f"  ⚠ {perr}")
 
     # --- ✅ TERMINADAS + acción tomada ---
     if buckets["done"]:
         print(H(f"\n  ✅ TAREAS TERMINADAS ({len(buckets['done'])})"))
-        for a in sorted(buckets["done"], key=lambda x: x.get("index", 0)):
+        for a in sorted(buckets["done"], key=agent_order_key):
             _print_agent_line(a, full, with_result=True)
 
     # --- ✖ errores ---
@@ -1373,21 +1578,21 @@ def render_run(journal, journal_path, full=False):
                             ("skipped", "OMITIDOS", "⊘")):
         if buckets[key]:
             print(H(f"\n  {emoji} {lbl} ({len(buckets[key])})"))
-            for a in sorted(buckets[key], key=lambda x: x.get("index", 0)):
+            for a in sorted(buckets[key], key=agent_order_key):
                 _print_agent_line(a, full, with_result=True)
 
     # --- ⏳ qué queda ---
     pending = buckets["queued"] + buckets["blocked"]
     if pending:
         print(H(f"\n  ⏳ QUÉ QUEDA — pendientes/en cola ({len(pending)})"))
-        for a in sorted(pending, key=lambda x: x.get("index", 0)):
+        for a in sorted(pending, key=agent_order_key):
             _print_agent_line(a, full, with_result=False)
 
     # --- ▶ qué se está haciendo ---
     running = buckets["running"]
     if running:
         print(H(f"\n  ▶ EN CURSO AHORA ({len(running)})"))
-        for a in sorted(running, key=lambda x: x.get("index", 0)):
+        for a in sorted(running, key=agent_order_key):
             _print_agent_line(a, full, with_result=False, live=True)
 
     # --- 📓 resumen del journal del agente en curso ---
@@ -1407,7 +1612,7 @@ def render_run(journal, journal_path, full=False):
 
 
 def _print_agent_line(a, full, with_result, live=False):
-    idx = a.get("index", "?")
+    idx = agent_index_label(a)
     label = a.get("label") or a.get("title") or f"agente {idx}"
     phase = a.get("phaseTitle", "")
     meta = (f"{fmt_tokens(a.get('tokens'))}tok · "
@@ -1511,6 +1716,11 @@ def run_to_dict(journal, journal_path):
         "phaseProgress": phase_progress(journal),
         "logs": journal.get("logs"),
         "journalPath": journal_path,
+        # None mientras el progreso se pueda leer; si no, POR QUÉ no hay
+        # agentes que listar. Es el mismo criterio que la web: un error de
+        # DATOS es un campo, no un status (y desde luego no una lista vacía
+        # sin explicación).
+        "progressError": progress_error(journal),
         "counts": {k: len(v) for k, v in buckets.items()},
         "agents": [
             {
@@ -1524,7 +1734,7 @@ def run_to_dict(journal, journal_path):
                 "resultPreview": a.get("resultPreview"),
                 "promptPreview": a.get("promptPreview"),
             }
-            for a in sorted(agents, key=lambda x: x.get("index", 0))
+            for a in sorted(agents, key=agent_order_key)
         ],
         "result": journal.get("result"),
     }
@@ -1607,8 +1817,8 @@ def _md_agent_table(agents, full, with_result):
         head = ("| # | Agente | Fase | Estado | tok | calls | "
                 "Ahora / última tool |\n|--:|---|---|---|--:|--:|---|")
     rows = []
-    for a in sorted(agents, key=lambda x: x.get("index", 0)):
-        idx = a.get("index", "?")
+    for a in sorted(agents, key=agent_order_key):
+        idx = agent_index_label(a)
         label = cell(a.get("label") or a.get("title") or f"agente {idx}", 40, full)
         phase = cell(a.get("phaseTitle", ""), 18, full)
         tok = fmt_tokens(a.get("tokens"))
@@ -1729,6 +1939,9 @@ def render_run_md(journal, journal_path, full=False):
     counts = "  ·  ".join(f"{emoji} {len(buckets[k])} {lbl.lower()}"
                           for k, lbl, emoji, _ in BUCKETS if buckets[k])
     print(f"\n**Agentes:** {counts}")
+    perr = progress_error(journal)
+    if perr:
+        print(f"\n> ⚠ {perr}")
 
     if buckets["done"]:
         print(f"\n### ✅ Tareas terminadas ({len(buckets['done'])})\n")

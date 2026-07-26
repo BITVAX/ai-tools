@@ -275,8 +275,14 @@ class TestModelAndAccessors(TreeTestCase):
     def test_the_accessor_measures_from_the_activity(self):
         self.assertEqual(ws.live_activity_age_s({"activity": 940.0,
                                                  "mtime": 100.0}, 1000.0), 60)
-        # modelo viejo sin 'activity': cae al mtime, como antes
-        self.assertEqual(ws.live_activity_age_s({"mtime": 900.0}, 1000.0), 100)
+        # Sin 'activity' NO se cae al mtime. Aquí se afirmaba lo contrario
+        # («modelo viejo: cae al mtime, como antes») y era el fallback el que
+        # estaba mal, no este cambio: el mtime es el último hand-off entre
+        # agentes, que este mismo módulo existe para no volver a pintar. Con
+        # un mtime en el futuro además salía «hace 0s», o sea "acaba de
+        # escribir" sobre un run sin ningún reloj legible. Lo detalla
+        # test_blindaje.TestActividadNuncaCaeAlHandOff.
+        self.assertIsNone(ws.live_activity_age_s({"mtime": 900.0}, 1000.0))
 
 
 class TestLivePrinters(TreeTestCase):
