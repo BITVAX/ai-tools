@@ -443,7 +443,8 @@ PAGE = r"""<!doctype html>
 <style>
 :root{--bg:#0b0e14;--panel:#141a26;--panel2:#1b2333;--line:#232d42;
 --text:#d8dee9;--dim:#8b94a7;--green:#4ade80;--blue:#60a5fa;--red:#f87171;
---amber:#fbbf24;--mono:ui-monospace,'Cascadia Code',Consolas,monospace}
+--amber:#fbbf24;--purple:#c084fc;
+--mono:ui-monospace,'Cascadia Code',Consolas,monospace}
 *{box-sizing:border-box}
 body{margin:0;background:var(--bg);color:var(--text);
 font:14px/1.5 system-ui,'Segoe UI',sans-serif}
@@ -470,8 +471,21 @@ gap:12px}
 border-radius:10px;padding:14px;color:var(--text)}
 .card:hover{border-color:var(--blue);text-decoration:none}
 .card.live{border-left:3px solid var(--green)}
-.cardhead{display:flex;align-items:center;gap:8px;margin-bottom:6px}
+.cardhead{display:flex;align-items:center;gap:8px;margin-bottom:2px}
+.cardhead .ctitle{font-size:15px;overflow:hidden;text-overflow:ellipsis;
+white-space:nowrap}
 .cardmeta{font-size:13px}
+/* el uid es dato menor: mono, dim y pequeño — el título manda */
+.uid{color:var(--dim);font-family:var(--mono);font-size:11px}
+td.uid{font-size:11px}
+.tag{background:var(--panel2);color:var(--amber);border-radius:5px;
+padding:0 6px;font-size:10px;flex:none;white-space:nowrap}
+.filters{display:flex;gap:8px;align-items:center;margin:0 0 8px;flex-wrap:wrap}
+.filters input,.filters select{background:var(--panel2);color:var(--text);
+border:1px solid var(--line);border-radius:6px;padding:5px 9px;font:inherit;
+font-size:13px}
+.filters input{flex:1;min-width:180px;max-width:340px}
+.filters input:focus,.filters select:focus{outline:1px solid var(--blue)}
 .phasechips{margin-top:8px;display:flex;flex-wrap:wrap;gap:6px}
 .phasechips span{background:var(--panel2);border-radius:99px;padding:1px 10px;
 font-size:11px;color:var(--dim)}
@@ -485,20 +499,28 @@ tbody tr{cursor:pointer}tbody tr:hover{background:var(--panel2)}
 td.num{text-align:right;font-family:var(--mono);font-size:12px}
 .runhead h2{display:flex;align-items:center;gap:10px;margin:6px 0}
 .stats{display:flex;gap:14px;color:var(--dim);font-size:13px;flex-wrap:wrap}
+.subhead{display:flex;gap:12px;align-items:center;flex-wrap:wrap;font-size:12px;
+margin:2px 0 6px}
 .stepper{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:14px 0;
 padding:10px;background:var(--panel);border:1px solid var(--line);
 border-radius:10px}
+.bar{flex:1;min-width:140px;height:8px;background:var(--panel2);
+border-radius:99px;overflow:hidden}
+.bar i{display:block;height:100%;background:var(--green);transition:width .3s}
 .phase{display:flex;align-items:center;gap:7px;padding:4px 12px;
 border-radius:99px;background:var(--panel2);font-size:13px}
 .phase .phnum{color:var(--dim);font-family:var(--mono);font-size:11px}
 .ph-run{outline:1px solid var(--green)}.ph-done{outline:1px solid var(--blue)}
 .ph-part{outline:1px dashed var(--blue)}
 .arrow{color:var(--dim)}
-.arow{display:flex;align-items:center;gap:10px;padding:8px 12px;margin:4px 0;
+.arow{display:flex;flex-direction:column;gap:3px;padding:8px 12px;margin:4px 0;
 background:var(--panel);border:1px solid var(--line);border-radius:8px;
 color:var(--text);font-size:13px}
 .arow:hover{border-color:var(--blue);text-decoration:none}
-.arow .aid{color:var(--dim)}.arow .grow{flex:1;overflow:hidden;
+.aline{display:flex;align-items:center;gap:10px;min-width:0}
+.arow .aid{color:var(--dim)}.arow .grow{flex:1;min-width:0;overflow:hidden;
+text-overflow:ellipsis;white-space:nowrap}
+.aprompt{color:var(--dim);font-size:12px;padding-left:19px;overflow:hidden;
 text-overflow:ellipsis;white-space:nowrap}
 .badge{background:var(--panel2);border-radius:5px;padding:0 7px;font-size:11px;
 color:var(--dim);font-family:var(--mono)}
@@ -523,34 +545,73 @@ border-left:3px solid var(--blue);border-radius:8px;padding:8px 12px;
 margin:4px 0;white-space:pre-wrap;word-break:break-word}
 label.chk{display:flex;gap:5px;align-items:center;font-size:12px;
 color:var(--dim);margin-left:auto}
+.code{display:flex;background:var(--panel);border:1px solid var(--line);
+border-radius:8px;overflow:hidden;margin:10px 0}
+.code pre{margin:0;padding:10px 0;font-family:var(--mono);font-size:12px;
+line-height:1.55}
+.code .gutter{flex:none;padding:10px 10px 10px 12px;text-align:right;
+color:var(--dim);background:var(--panel2);user-select:none}
+.code .src{flex:1;min-width:0;padding:10px 14px;overflow-x:auto;
+white-space:pre;color:var(--text)}
+.c-com{color:var(--dim);font-style:italic}
+.c-str{color:var(--green)}
+.c-num{color:var(--amber)}
+.c-kw{color:var(--blue)}
+.c-dsl{color:var(--purple);font-weight:600}
+.empty{background:var(--panel);border:1px solid var(--line);border-radius:10px;
+padding:18px;color:var(--dim)}
 </style></head><body>
 <header><a class="logo" href="#/">⚙ workflow-web</a>
 <span class="crumb" id="crumb"></span></header>
 <main id="app"><p class="dim">cargando…</p></main>
 <script>
 const POLL=2000;
-let lastBody=null,timer=null,ascChecked=true;
+let lastBody=null,timer=null,ascChecked=true,histQuery="",histStatus="";
 const $=s=>document.querySelector(s);
 const esc=s=>(s==null?"":String(s)).replace(/[&<>"']/g,
  c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
-const fmtTok=n=>!n?"0":(n>=1000?(n/1000).toFixed(1)+"k":String(n));
-const fmtDur=ms=>{if(!ms)return"—";let s=Math.floor(ms/1000),
+// tokens: un run real llega a millones — 3539.6k no se lee
+const fmtTok=n=>{if(!n)return"0";
+ for(const[d,s]of[[1e9,"G"],[1e6,"M"],[1e3,"k"]])
+  if(n>=d)return(n/d).toFixed(1)+s;
+ return String(n)};
+const fmtDur=ms=>{if(ms==null)return"—";let s=Math.floor(ms/1000),
  h=Math.floor(s/3600),m=Math.floor(s%3600/60),x=s%60;
  return h?h+"h"+String(m).padStart(2,"0")+"m":m?m+"m"+
  String(x).padStart(2,"0")+"s":x+"s"};
+const fmtSec=s=>s==null?"—":fmtDur(s*1000);
+const fmtB=n=>n==null?"—":(n>=1024?(n/1024).toFixed(1)+" KB":n+" B");
 const fmtTs=iso=>iso?new Date(iso).toLocaleTimeString():"—";
 const ago=s=>s==null?"—":(s<90?s+"s":Math.floor(s/60)+"m"+
  String(s%60).padStart(2,"0")+"s");
 const dotOf=st=>st==="running"?"dot-run":(st==="completed"?"dot-ok":
  (["aborted","failed","cancelled","error","killed"].includes(st)?
   "dot-err":"dot-dim"));
+// --- resaltado de sintaxis a mano (sin librerías) -------------------------
+// Se escapa PRIMERO y se resalta sobre el texto ya escapado: por eso aquí NO
+// se tocan las comillas (si " fuese &quot; el lexer de strings no las vería).
+// Las únicas entidades que quedan son &amp; &lt; &gt;, sin dígitos ni palabras
+// clave dentro, así que ningún patrón puede partirlas por la mitad.
+const escCode=s=>(s==null?"":String(s)).replace(/[&<>]/g,
+ c=>({"&":"&amp;","<":"&lt;",">":"&gt;"}[c]));
+const JS_KW=/^(?:const|let|var|function|return|async|await|if|else|for|while|do|of|in|new|class|extends|export|import|from|default|try|catch|finally|throw|typeof|instanceof|this|null|true|false|undefined|break|continue|switch|case|yield|delete|void)$/;
+const DSL=/^(?:agent|parallel|pipeline|phase|log|workflow)$/;
+const RX=/(\/\*[\s\S]*?\*\/|\/\/[^\n]*)|('(?:[^'\\\n]|\\.)*'|"(?:[^"\\\n]|\\.)*"|`(?:[^`\\]|\\.)*`)|(\b\d+(?:\.\d+)?\b)|([A-Za-z_$][\w$]*)/g;
+const hi=src=>escCode(src).replace(RX,(m,com,str,num,id)=>
+ com!=null?'<span class="c-com">'+m+'</span>':
+ str!=null?'<span class="c-str">'+m+'</span>':
+ num!=null?'<span class="c-num">'+m+'</span>':
+ DSL.test(id)?'<span class="c-dsl">'+m+'</span>':
+ JS_KW.test(id)?'<span class="c-kw">'+m+'</span>':m);
 function route(){const h=location.hash||"#/";let m;
  if(m=h.match(/^#\/run\/([^/]+)\/agent\/(.+)$/))
   return{v:"agent",run:m[1],agent:m[2]};
+ if(m=h.match(/^#\/run\/([^/]+)\/script$/))return{v:"script",run:m[1]};
  if(m=h.match(/^#\/run\/(.+)$/))return{v:"run",run:m[1]};
  return{v:"dash"}}
 function apiFor(r){return r.v==="agent"?
  "/api/run/"+r.run+"/agent/"+r.agent:
+ r.v==="script"?"/api/run/"+r.run+"/script":
  r.v==="run"?"/api/run/"+r.run:"/api/index"}
 async function tick(){clearTimeout(timer);const r=route();let data,body;
  try{const resp=await fetch(apiFor(r),{cache:"no-store"});
@@ -560,51 +621,112 @@ async function tick(){clearTimeout(timer);const r=route();let data,body;
  catch(e){$("#app").innerHTML='<p class="err">⚠ '+esc(e.message)+
   ' — ¿servidor parado?</p>';timer=setTimeout(tick,POLL);return}
  if(body!==lastBody){lastBody=body;render(r,data)}
- if(r.v==="dash"||data.live)timer=setTimeout(tick,POLL)}
+ // el script NO entra en el poll: se carga una vez al entrar en la vista
+ if(r.v==="dash"||(r.v!=="script"&&data.live))timer=setTimeout(tick,POLL)}
 addEventListener("hashchange",()=>{lastBody=null;scrollTo(0,0);tick()});
 document.addEventListener("click",e=>{
  const tr=e.target.closest("tr[data-run]");
  if(tr)location.hash="#/run/"+tr.dataset.run});
+// filtro del histórico: delegado en document para sobrevivir al innerHTML
+document.addEventListener("input",e=>{
+ if(e.target.id==="hq"){histQuery=e.target.value;applyHistFilter()}});
+document.addEventListener("change",e=>{
+ if(e.target.id==="hs"){histStatus=e.target.value;applyHistFilter()}});
+function applyHistFilter(){
+ const q=histQuery.trim().toLowerCase();let vis=0,tot=0;
+ document.querySelectorAll("tr[data-run]").forEach(tr=>{tot++;
+  const ok=(!q||(tr.dataset.hay||"").includes(q))&&
+   (!histStatus||tr.dataset.status===histStatus);
+  tr.style.display=ok?"":"none";if(ok)vis++});
+ const c=$("#hcount");
+ if(c)c.textContent=(vis===tot?tot+" runs":vis+" de "+tot);
+ const e=$("#hempty");if(e)e.style.display=(tot&&!vis)?"":"none"}
 function render(r,data){
  const open=new Set(Array.from(
   document.querySelectorAll("details[open][data-id]"),d=>d.dataset.id));
  const cb=$("#autoscroll");if(cb)ascChecked=cb.checked;
  const nearBottom=innerHeight+scrollY>=document.body.scrollHeight-80;
+ // si el poll repinta mientras se teclea el filtro, devolvemos foco y caret
+ const af=document.activeElement,afId=af&&af.id;let selS=null,selE=null;
+ if(afId){try{selS=af.selectionStart;selE=af.selectionEnd}catch(e){}}
  $("#app").innerHTML=r.v==="dash"?vDash(data):
-  r.v==="run"?vRun(data):vAgent(data);
+  r.v==="run"?vRun(data):r.v==="script"?vScript(data):vAgent(data);
  document.querySelectorAll("details[data-id]").forEach(d=>{
   if(open.has(d.dataset.id))d.open=true});
- $("#crumb").textContent=r.v==="dash"?"":
+ if(r.v==="dash")applyHistFilter();
+ if(afId){const n=document.getElementById(afId);
+  if(n){n.focus();
+   if(selS!=null){try{n.setSelectionRange(selS,selE)}catch(e){}}}}
+ const cr=$("#crumb");
+ cr.textContent=r.v==="dash"?"":
   r.v==="run"?(data.name||r.run):
+  r.v==="script"?(data.name||r.run)+" · script":
   r.run+" · "+(data.label||r.agent);
+ cr.title=cr.textContent;
  if(r.v==="agent"&&data.live&&ascChecked&&nearBottom)
   scrollTo(0,document.body.scrollHeight)}
+const NO_NAME="este run no conservó su script, así que no hay nombre de "+
+ "workflow: sólo queda el identificador";
 function vDash(d){
- const act=d.active.map(a=>'<a class="card live" href="#/run/'+esc(a.runId)+'">'+
-  '<div class="cardhead"><span class="dot dot-run pulse"></span><strong>'+
-  esc(a.name)+'</strong></div>'+
+ // manda el título; el uid baja a dato menor. En vivo puede no haber título
+ // (sin .js persistido): entonces el uid ES el título, en mono y marcado.
+ const act=d.active.map(a=>'<a class="card live" href="#/run/'+esc(a.runId)+
+  '"><div class="cardhead"><span class="dot dot-run pulse"></span>'+
+  (a.hasName?'<strong class="ctitle" title="'+esc(a.name)+'">'+esc(a.name)+
+    '</strong>':'<strong class="ctitle mono" title="'+esc(a.runId)+'">'+
+    esc(a.runId)+'</strong><span class="tag" title="'+esc(NO_NAME)+
+    '">sin script</span>')+'</div>'+
+  (a.hasName?'<div class="uid">'+esc(a.runId)+'</div>':"")+
   '<div class="cardmeta">'+a.agents+' agentes · ✅ '+a.done+' · ▶ '+
   a.running+' en curso</div>'+
-  '<div class="cardmeta dim">última actividad hace '+ago(a.lastActivityS)+
+  '<div class="cardmeta dim">'+
+  (a.elapsedS!=null?'⏱ '+fmtSec(a.elapsedS)+' · ':"")+
+  'última actividad hace '+ago(a.lastActivityS)+
   '</div>'+(a.phases.length?'<div class="phasechips">'+
-  a.phases.map(t=>'<span>'+esc(t)+'</span>').join("")+'</div>':"")+
+  a.phases.map(t=>'<span>'+esc(t)+'</span>').join("")+'</div>':
+  '<div class="phasechips"><span>sin fases declaradas</span></div>')+
   '</a>').join("");
  const rows=d.history.map(h=>'<tr data-run="'+esc(h.runId)+
+  '" data-status="'+esc(h.status||"?")+'" data-hay="'+
+  esc(((h.hasName?h.name:"")+" "+h.runId).toLowerCase())+
   '"><td><span class="dot '+dotOf(h.status)+'"></span> '+
-  esc(h.status)+'</td><td class="mono">'+esc(h.runId)+'</td><td>'+
-  esc(h.name)+'</td><td class="num">'+(h.agentCount??"?")+
-  '</td><td class="num">'+fmtTok(h.totalTokens)+'</td><td class="num">'+
-  fmtDur(h.durationMs)+'</td><td class="dim">'+
+  esc(h.status)+'</td><td title="'+esc(h.hasName?h.name:h.runId)+'">'+
+  (h.hasName?esc(h.name):'<span class="mono">'+esc(h.runId)+
+   '</span> <span class="tag" title="'+esc(NO_NAME)+'">sin nombre</span>')+
+  '</td><td class="uid">'+esc(h.runId)+'</td><td class="num">'+
+  (h.agentCount??"?")+'</td><td class="num">'+fmtTok(h.totalTokens)+
+  '</td><td class="num">'+fmtDur(h.durationMs)+'</td><td class="dim">'+
   (h.startTime?new Date(h.startTime).toLocaleString():"—")+
   '</td></tr>').join("");
+ const sts=Array.from(new Set(d.history.map(h=>h.status||"?"))).sort();
+ if(histStatus&&sts.indexOf(histStatus)<0)histStatus="";
+ const opts='<option value="">todos los estados</option>'+
+  sts.map(s=>'<option value="'+esc(s)+'"'+(s===histStatus?" selected":"")+
+   '>'+esc(s)+'</option>').join("");
  return '<h2>▶ Activos ('+d.active.length+')</h2>'+
   (d.active.length?'<div class="cards">'+act+'</div>':
    '<p class="dim">ninguno ahora mismo</p>')+
   '<h2>Histórico ('+d.history.length+')</h2>'+
-  (d.history.length?'<table><thead><tr><th>estado</th><th>run</th>'+
-   '<th>nombre</th><th>ag.</th><th>tok</th><th>duración</th>'+
-   '<th>inicio</th></tr></thead><tbody>'+rows+'</tbody></table>':
+  (d.history.length?'<div class="filters"><input id="hq" type="search" '+
+   'placeholder="filtrar por nombre o uid…" value="'+esc(histQuery)+
+   '"><select id="hs">'+opts+'</select>'+
+   '<span class="dim" id="hcount"></span></div>'+
+   '<table><thead><tr><th>estado</th><th>nombre</th><th>run</th>'+
+   '<th>ag.</th><th>tok</th><th>duración</th>'+
+   '<th>inicio</th></tr></thead><tbody>'+rows+'</tbody></table>'+
+   '<p class="dim" id="hempty" style="display:none">ningún run casa con '+
+   'el filtro</p>':
    '<p class="dim">sin runs en disco</p>')}
+// sin fases declaradas el run se quedaba mudo: progreso por AGENTES
+function agentProgress(d){
+ const tot=d.agents.length;if(!tot)return"";
+ const n=b=>d.agents.filter(a=>a.bucket===b).length;
+ const done=n("done"),err=n("error"),run=n("running");
+ const pct=Math.round((done+err)*100/tot);
+ return '<div class="stepper"><span>'+(done+err)+'/'+tot+' agentes</span>'+
+  '<div class="bar"><i style="width:'+pct+'%"></i></div>'+
+  '<span class="dim">'+pct+'%'+(run?' · ▶ '+run+' en curso':"")+
+  (err?' · ✖ '+err:"")+' · sin fases declaradas</span></div>'}
 function vRun(d){
  const stepper=d.phases.length?'<div class="stepper">'+d.phases.map(p=>{
   const c=p.counts;let cls="",txt="";
@@ -615,31 +737,44 @@ function vRun(d){
    txt=c.done+"/"+tot+(c.error?" ✖"+c.error:"")}
   return '<div class="phase '+cls+'"><span class="phnum">'+p.index+
    '</span>'+esc(p.title)+' <span class="dim">'+txt+'</span></div>'})
-  .join('<span class="arrow">→</span>')+'</div>':"";
+  .join('<span class="arrow">→</span>')+'</div>':agentProgress(d);
  const groups={};
  d.agents.forEach(a=>{const k=a.phase||"—";
   (groups[k]=groups[k]||[]).push(a)});
  const agentRows=Object.entries(groups).map(([ph,list])=>
   (ph!=="—"||Object.keys(groups).length>1?'<h3>'+esc(ph)+'</h3>':"")+
-  list.map(a=>'<a class="arow" href="#/run/'+esc(d.runId)+'/agent/'+
-   esc(a.agentId)+'"><span class="dot '+
+  list.map(a=>{
+   const tail=a.bucket==="running"?
+    "→ "+(a.lastTool||"—")+" · "+(a.lastToolSummary||""):
+    (a.result||a.lastToolSummary||"");
+   return '<a class="arow" href="#/run/'+esc(d.runId)+'/agent/'+
+   esc(a.agentId)+'"><span class="aline"><span class="dot '+
    (a.bucket==="running"?"dot-run pulse":a.bucket==="done"?"dot-ok":
     a.bucket==="error"?"dot-err":"dot-dim")+'"></span>'+
-   '<span class="mono aid">'+esc(a.agentId)+'</span><strong>'+
-   esc(a.label||"")+'</strong><span class="badge">'+esc(a.type||"?")+
+   // sin label no repetimos el id: se pinta una vez y con más peso
+   (a.label?'<span class="mono aid">'+esc(a.agentId)+'</span><strong>'+
+    esc(a.label)+'</strong>':'<strong class="mono">'+esc(a.agentId)+
+    '</strong>')+'<span class="badge">'+esc(a.type||"?")+
    '</span><span class="dim">'+(a.calls??"?")+' calls · '+
-   fmtTok(a.tokens)+' tok</span><span class="dim grow">'+
-   (a.bucket==="running"?"→ "+esc(a.lastTool||"—")+" · "+
-    esc(a.lastToolSummary||""):esc(a.result||a.lastToolSummary||""))+
-   '</span>'+(a.activeForS!=null?'<span class="dim">'+
-   ago(a.activeForS)+'</span>':"")+'</a>').join("")).join("");
+   fmtTok(a.tokens)+' tok</span><span class="dim grow" title="'+
+   esc(tail)+'">'+esc(tail)+'</span>'+
+   (a.activeForS!=null?'<span class="dim">'+
+   ago(a.activeForS)+'</span>':"")+'</span>'+
+   (a.promptPreview?'<span class="aprompt" title="'+esc(a.promptPreview)+
+    '">📋 '+esc(a.promptPreview)+'</span>':"")+'</a>'}).join("")).join("");
+ const elapsed=d.live?(d.elapsedS!=null?'⏱ '+fmtSec(d.elapsedS)+' en curso':
+  'en curso'):fmtDur(d.durationMs);
  return '<div class="runhead"><a href="#/">← workflows</a>'+
   '<h2><span class="dot '+dotOf(d.status)+(d.live?" pulse":"")+
-  '"></span> '+esc(d.name)+' <span class="dim">'+esc(d.status)+
-  '</span></h2><div class="stats"><span>'+(d.agentCount??"?")+
+  '"></span> '+(d.hasName?esc(d.name):'<span class="mono">'+esc(d.runId)+
+   '</span> <span class="tag" title="'+esc(NO_NAME)+'">sin script</span>')+
+  ' <span class="dim">'+esc(d.status)+
+  '</span></h2><div class="subhead">'+
+  (d.hasName?'<span class="uid">'+esc(d.runId)+'</span>':"")+
+  '<a href="#/run/'+esc(d.runId)+'/script">📜 ver script</a></div>'+
+  '<div class="stats"><span>'+(d.agentCount??"?")+
   ' agentes</span><span>'+fmtTok(d.totalTokens)+' tok</span><span>'+
-  (d.totalToolCalls??"?")+' tool-calls</span><span>'+
-  fmtDur(d.durationMs)+'</span>'+
+  (d.totalToolCalls??"?")+' tool-calls</span><span>'+elapsed+'</span>'+
   (d.model?'<span class="mono">'+esc(d.model)+'</span>':"")+
   (d.lastActivityS!=null?'<span>últ. act. hace '+
    ago(d.lastActivityS)+'</span>':"")+'</div></div>'+stepper+agentRows+
@@ -648,10 +783,33 @@ function vRun(d){
   (d.result!=null?'<details data-id="result"><summary>🎯 Resultado '+
    'final</summary><pre>'+esc(JSON.stringify(d.result,null,2))+
    '</pre></details>':"")}
+function vScript(d){
+ const head='<div class="agenthead"><a href="#/run/'+esc(d.runId)+
+  '">← run</a>'+(d.hasName?'<strong>'+esc(d.name)+'</strong>'+
+   '<span class="uid">'+esc(d.runId)+'</span>':
+   '<strong class="mono">'+esc(d.runId)+'</strong>')+
+  '<span class="badge">script</span>'+
+  (d.source?'<span class="dim">'+fmtB(d.bytes)+
+   (d.truncated?' · recortado':"")+'</span>':"")+
+  '</div>';
+ if(!d.source)return head+'<div class="empty"><p>📄 '+
+  esc(d.error||(d.path?"el .js está en disco pero vacío":
+   "este run no conservó su script"))+'</p>'+
+  '<p>No todos los runs guardan su <span class="mono">.js</span>: cuando la '+
+  'sesión no lo persistió no hay nada que enseñar — y no se inventa.</p>'+
+  '</div>';
+ const gut=d.source.split("\n").map((_,i)=>i+1).join("\n");
+ return head+(d.path?'<p class="uid">'+esc(d.path)+'</p>':"")+
+  '<div class="code"><pre class="gutter">'+gut+'</pre>'+
+  '<pre class="src">'+hi(d.source)+'</pre></div>'+
+  (d.truncated?'<p class="dim">… fichero recortado: sólo se sirven los '+
+   'primeros '+d.source.length+' caracteres de '+fmtB(d.bytes)+'</p>':"")}
 function vAgent(d){
  const head='<div class="agenthead"><a href="#/run/'+esc(d.runId)+
-  '">← run</a><strong class="mono">'+esc(d.agentId)+
-  '</strong><span class="badge">'+esc(d.agentType||"?")+'</span>'+
+  '">← run</a>'+(d.label?'<strong>'+esc(d.label)+'</strong>'+
+   '<span class="uid">'+esc(d.agentId)+'</span>':
+   '<strong class="mono">'+esc(d.agentId)+'</strong>')+
+  '<span class="badge">'+esc(d.agentType||"?")+'</span>'+
   (d.live?'<span class="dot dot-run pulse"></span> en curso':"")+
   '<span class="dim">'+fmtTok(d.outTokens)+' tok out · '+
   d.events.filter(e=>e.kind==="tool_use").length+' tool calls</span>'+
