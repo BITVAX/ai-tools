@@ -267,23 +267,41 @@ def _live_model(d, jpath, run_id, session):
             "details": details}
 
 
+def script_path_of(session, run_id):
+    """Ruta del script .js persistido de un run, o None si no se conservó.
+
+    El CLI guarda el script del workflow en <session>/workflows/scripts/ con un
+    nombre que TERMINA en '<runId>.js', pero no siempre: en el árbol real del
+    usuario sólo 11 de 20 runs lo conservan, y un run recién arrancado puede no
+    tenerlo todavía. **Que no exista es un caso NORMAL, no un error** — los
+    consumidores deben tratar el None como "no disponible", no como fallo.
+    Si hubiera varias coincidencias se devuelve la primera en orden alfabético
+    (determinista); es una situación teórica: el patrón ya lleva el runId.
+    """
+    if not session or not run_id:
+        return None
+    matches = sorted(glob.glob(os.path.join(session, "workflows", "scripts",
+                                            "*" + run_id + ".js")))
+    return matches[0] if matches else None
+
+
 def _script_meta(session, run_id):
     """name + títulos de fase desde el script persistido del run (best-effort)."""
     name, phases = run_id, []
-    for sp in glob.glob(os.path.join(session, "workflows", "scripts",
-                                     "*" + run_id + ".js")):
-        try:
-            with open(sp, "r", encoding="utf-8") as fh:
-                src = fh.read()
-        except OSError:
-            continue
-        m = re.search(r"name:\s*['\"]([^'\"]+)['\"]", src)
-        if m:
-            name = m.group(1)
-        pm = re.search(r"phases:\s*\[(.*?)\]", src, re.S)
-        if pm:
-            phases = re.findall(r"title:\s*['\"]([^'\"]+)['\"]", pm.group(1))
-        break
+    sp = script_path_of(session, run_id)
+    if not sp:
+        return name, phases
+    try:
+        with open(sp, "r", encoding="utf-8") as fh:
+            src = fh.read()
+    except OSError:
+        return name, phases
+    m = re.search(r"name:\s*['\"]([^'\"]+)['\"]", src)
+    if m:
+        name = m.group(1)
+    pm = re.search(r"phases:\s*\[(.*?)\]", src, re.S)
+    if pm:
+        phases = re.findall(r"title:\s*['\"]([^'\"]+)['\"]", pm.group(1))
     return name, phases
 
 
@@ -317,28 +335,58 @@ def _result_head(result):
 
 
 def _role_from_text(s):
-    """'ROLE: …' (o 'Context:') extraído del prompt ya leído del agente."""
+    """'ROLE: …' (o 'Context:') extraído del prompt ya leído del agente.
+
+    Devuelve **None cuando el prompt no declara rol**, que es el caso HABITUAL:
+    los workflows reales del usuario empiezan sus prompts por 'PROJECT: …' y no
+    escriben nunca una línea 'ROLE:'. Decisión deliberada: NO se inventa un rol
+    a partir de otra línea del prompt (sería adivinar y mentir en la columna).
+    Devolvemos None —y no el '—' de adorno de antes— para que el consumidor
+    distinga "no hay rol" sin comparar contra un guion: la vista de terminal
+    pinta '—' y la web cae al agentId como etiqueta.
+    """
     if not s:
-        return "—"
+        return None
     for pat in (r"ROLE:\s*([^\n\\\"]{3,90})", r"Context:\s*([^\n\\\"]{3,90})"):
         m = re.search(pat, s)
         if m:
             return _td_clean(m.group(1).strip(), 90)
-    return "—"
+    return None
+
+
+PROMPT_PREVIEW_CHARS = 300
+
+
+def _prompt_preview(text, n=PROMPT_PREVIEW_CHARS):
+    """Primeras ~n chars del prompt de un agente, en una línea legible, o None.
+
+    Colapsa los blancos (los prompts van con saltos y sangrías) para que valga
+    tanto en una celda como en un tooltip del monitor web."""
+    if not isinstance(text, str) or not text.strip():
+        return None
+    s = re.sub(r"\s+", " ", text).strip()
+    return s if len(s) <= n else s[: n - 1] + "…"
 
 
 def _live_agent_detail(d, aid, result):
     """Lee el transcript de un agente vivo y extrae lo que pide el listado
     activo: tipo (agentType), duración (start/end ts), carga (tool-calls +
-    out-tokens), última tool y —si terminó— el resumen de su resultado."""
+    out-tokens), última tool, el prompt que recibió y —si terminó— el resumen
+    de su resultado.
+
+    'prompt' es el primer mensaje de usuario del transcript recortado a
+    PROMPT_PREVIEW_CHARS: en un run vivo no existe todavía el journal final,
+    así que el transcript es la ÚNICA fuente del promptPreview de un agente en
+    marcha. 'role' es None si el prompt no declara rol (ver _role_from_text)."""
     tpath = os.path.join(d, "agent-" + aid + ".jsonl")
-    det = {"type": "—", "role": "—", "calls": 0, "tokens": 0,
+    det = {"type": "—", "role": None, "prompt": None, "calls": 0, "tokens": 0,
            "last_tool": None, "start_ts": None, "end_ts": None,
            "result": _result_head(result) if result is not None else "—"}
     summ = summarize_agent_transcript(tpath)
     if summ and "__error__" not in summ:
         det["type"] = summ.get("agent_type") or "—"
         det["role"] = _role_from_text(summ.get("prompt"))
+        det["prompt"] = _prompt_preview(summ.get("prompt"))
         tools = summ.get("tools") or []
         det["calls"] = len(tools)
         det["tokens"] = summ.get("out_tokens") or 0
@@ -383,7 +431,7 @@ def print_active_md(models):
                 lt = det.get("last_tool")
                 accion = f"{lt[0]} · {lt[1]}" if lt else "—"
                 print(f"| {i} | `{aid[:15]}` | {det.get('type', '—')} | "
-                      f"{det.get('role', '—')} | "
+                      f"{det.get('role') or '—'} | "
                       f"{fmt_span(det.get('start_ts'), now)} | "
                       f"{_carga(det)} | {_td_clean(accion, 80)} |")
 
@@ -430,7 +478,8 @@ def print_active_text(models):
                 accion = f"{lt[0]} · {trunc(lt[1], 50)}" if lt else "—"
                 print(f"    ▶ {aid[:15]}  [{det.get('type', '—')}]  "
                       f"activo {fmt_span(det.get('start_ts'), now)}  ·  "
-                      f"{_carga(det)}  ·  {det.get('role', '—')}  ·  → {accion}")
+                      f"{_carga(det)}  ·  {det.get('role') or '—'}  ·  "
+                      f"→ {accion}")
         if m["done"]:
             print("  ✅ TERMINADOS:")
             for aid in (a for a in m["order"] if a in m["done"]):
@@ -550,10 +599,22 @@ def agent_transcript_path(journal_path, run_id, agent_id):
 
 # --- resumen del journal (transcript) de un agente -------------------------
 def _tool_arg_summary(inp):
-    """Una línea con el dato más informativo del input de una tool."""
+    """Una línea con el dato más informativo del input de una tool.
+
+    'description' se mira ANTES que nada y se devuelve como PROSA, sin el
+    prefijo 'clave=': cuando la tool la trae (Bash, Task/Agent la definen;
+    Grep/Read no) es una frase escrita por el agente para humanos
+    («Confirm worktree and git state»), y explica la intención mucho mejor
+    que el argumento en crudo (`command=cd "C:/Users/…"`). Las demás claves
+    sí conservan el prefijo, porque ahí el nombre del argumento es el que da
+    sentido al valor. Sin description se cae al orden de siempre.
+    """
     if not isinstance(inp, dict):
         return trunc(json.dumps(inp, ensure_ascii=False), 80)
-    for key in ("query", "command", "description", "prompt", "pattern"):
+    desc = inp.get("description")
+    if isinstance(desc, str) and desc.strip():
+        return trunc(desc, 90)
+    for key in ("query", "command", "prompt", "pattern"):
         if inp.get(key):
             return f"{key}={trunc(inp[key], 90)}"
     for key in ("file_path", "path", "notebook_path"):
