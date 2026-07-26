@@ -164,6 +164,30 @@ class TestAgent(ApiTestCase):
             self.get("/api/run/wf_nope/agent/x")
         self.assertEqual(cm.exception.code, 404)
 
+    def test_a_null_byte_in_the_agent_id_is_an_answer_not_a_dead_socket(self):
+        """El NUL no llega por urllib (http.client rechaza la URL): hay que
+        mandarlo en crudo. `os.stat` de una ruta con NUL sube ValueError —no
+        OSError—, así que TranscriptCache.get lo dejaba subir hasta do_GET: el
+        hilo del handler moría y el cliente se quedaba SIN respuesta, ni
+        siquiera un 500. Es el mismo defecto que _read_script ya blindaba."""
+        import socket
+        s = socket.create_connection(("127.0.0.1", self.srv.server_address[1]),
+                                     timeout=5)
+        try:
+            s.sendall(b"GET /api/run/wf_live01/agent/a\x00b HTTP/1.1\r\n"
+                      b"Host: 127.0.0.1\r\nConnection: close\r\n\r\n")
+            head = s.recv(64)
+        finally:
+            s.close()
+        self.assertTrue(head.startswith(b"HTTP/"),
+                        "sin respuesta: el handler murió (%r)" % head)
+
+    def test_a_null_byte_never_raises_out_of_the_api(self):
+        d = self.web.api_agent(self.root, self.web.ws.ACTIVE_WINDOW_SEC,
+                               "wf_live01", "a\x00b")
+        self.assertIsInstance(d, dict)
+        self.assertIn("transcript", d["error"])
+
 
 class TestLiveHonesty(ApiTestCase):
     """Un run vivo no puede fingir: sin duración final pero con el tiempo real

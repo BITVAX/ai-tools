@@ -210,6 +210,52 @@ class TestActiveGate(TreeTestCase):
         self.assertEqual(self.active_ids(), ["wf_live02", "wf_live01"])
 
 
+class TestOneBrokenClockDoesNotHideTheOthers(TreeTestCase):
+    """El descarte del reloj adelantado se hace fichero a fichero.
+
+    _fs_activity devuelve un MAX. Si el descarte se hiciera sólo sobre ese
+    agregado (en _live_activity), un único fichero con la fecha adelantada
+    —reloj del sistema movido atrás por NTP, un .jsonl copiado de otra
+    máquina— taparía a todos los demás: al descartarse el max se perdía
+    también el transcript escrito hace 2 s y el run vivo DESAPARECÍA de la
+    lista. Es el mismo fallo que _live_activity existe para evitar, entrando
+    por la puerta de al lado.
+    """
+
+    def test_a_future_file_does_not_hide_a_transcript_written_now(self):
+        fixtures.age_files(STALE, self.journal)
+        otros = [p for p in self.transcripts() if "abroken" not in p]
+        fixtures.age_files(-86400, os.path.join(self.live,
+                                                "agent-abroken.jsonl"))
+        fixtures.age_files(2, *otros)
+        self.assertIn("wf_live01", self.active_ids())
+        self.assertLess(ws.live_activity_age_s(self.model()), 60)
+
+    def test_fs_activity_ignores_the_broken_clock_and_keeps_the_good_one(self):
+        now = time.time()
+        fixtures.age_files(300, self.journal, *self.transcripts())
+        fixtures.age_files(-86400, os.path.join(self.live,
+                                                "agent-abroken.jsonl"))
+        fs = ws._fs_activity(self.live, now)
+        self.assertLess(fs, now + ws.FUTURE_GRACE_SEC)   # no es el del futuro
+        self.assertAlmostEqual(fs, now - 300, delta=5)   # es el de los buenos
+
+    def test_a_skew_inside_the_grace_still_counts(self):
+        # el desfase normal (el run escribe entre now y el stat) NO se descarta
+        now = time.time()
+        fixtures.age_files(STALE, self.journal, *self.transcripts())
+        fixtures.age_files(-(ws.FUTURE_GRACE_SEC - 10),
+                           os.path.join(self.live, "agent-alive1.jsonl"))
+        self.assertGreater(ws._fs_activity(self.live, now), now)
+        self.assertIn("wf_live01", self.active_ids())
+
+    def test_everything_in_the_future_is_still_not_activity(self):
+        # GUARDA del test hermano de arriba: descartar por fichero no puede
+        # resucitar el caso que TestActiveGate ya fija (todos los relojes rotos)
+        fixtures.age_files(-86400, self.journal, *self.transcripts())
+        self.assertNotIn("wf_live01", self.active_ids())
+
+
 class TestModelAndAccessors(TreeTestCase):
     def test_model_publishes_activity_and_keeps_the_hand_off_apart(self):
         fixtures.age_files(600, self.journal)

@@ -118,9 +118,14 @@ This split is central and easy to get wrong:
   looks idle for hours (measured on the real tree: journal 3634s stale while the
   run was writing 2s ago). `_fs_activity()` takes the newest mtime of
   `journal.jsonl` **and** every `agent-*.jsonl`; `_live_activity()` maxes that
-  with the journal mtime and the already-parsed `det['end_ts']`, dropping clocks
-  more than `FUTURE_GRACE_SEC` ahead of now (a future timestamp would otherwise
-  make a run immortal). Everything downstream — both live printers and both web
+  with the journal mtime and the already-parsed `det['end_ts']`. Clocks more than
+  `FUTURE_GRACE_SEC` ahead of now are dropped at **both** levels, and that is not
+  redundant: a future timestamp left in would make a run immortal (age pinned at
+  0s forever), but dropping it only on `_fs_activity()`'s aggregate would let one
+  stale-clock file (NTP stepped the system clock back, a `.jsonl` copied in) mask
+  every good mtime under it and make a run that wrote 2s ago vanish instead — the
+  same disappearing act, through the other door. So `_fs_activity()` discards
+  per **file** and `_live_activity()` per candidate. Everything downstream — both live printers and both web
   payloads — reads it through `live_activity_of()` /`live_activity_age_s()`
   (`None` = no readable clock, paint a dash) and **never** `m["mtime"]`, which
   stays in the model only as the last hand-off. Known limit: an agent stuck

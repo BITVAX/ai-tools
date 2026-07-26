@@ -241,7 +241,7 @@ ACTIVE_WINDOW_SEC = 1800  # 30 min
 FUTURE_GRACE_SEC = 120
 
 
-def _fs_activity(d):
+def _fs_activity(d, now=None):
     """Epoch de la última escritura observable en el dir de un run vivo.
 
     Es el max de los mtimes de journal.jsonl y de todos los agent-*.jsonl: un
@@ -253,6 +253,16 @@ def _fs_activity(d):
     otro proceso tiene abiertos y está escribiendo — o sea, exactamente los que
     aquí importan.
 
+    Los mtimes por delante de 'now' más de FUTURE_GRACE_SEC se descartan **aquí,
+    fichero a fichero**, y no arriba en _live_activity: como esto devuelve un
+    max, un solo fichero con la fecha adelantada (el reloj del sistema movido
+    hacia atrás por NTP, un .jsonl copiado de otra máquina) TAPA a todos los
+    demás, y al descartarse el agregado se perdía también el transcript que
+    acababa de escribirse hace 2 s. O sea: el run vivo desaparecía de la lista
+    — exactamente el fallo que _live_activity existe para eliminar, entrando
+    por la otra puerta. Descartando el reloj roto de ESE fichero, los buenos
+    siguen contando.
+
     Devuelve 0.0 cuando no hay nada legible, incluido el OSError de scandir
     (permisos, o el sharing violation transitorio de Windows sobre un dir que
     otro proceso está escribiendo). Ese 0.0 significa "no sé", NO "hace mucho":
@@ -261,6 +271,7 @@ def _fs_activity(d):
     fallido borraría un run vivo de la lista sin dejar rastro — justo la clase
     de fallo que este código existe para eliminar.
     """
+    limit = (time.time() if now is None else now) + FUTURE_GRACE_SEC
     best = 0.0
     try:
         with os.scandir(d) as it:
@@ -273,6 +284,8 @@ def _fs_activity(d):
                     m = os.stat(e.path).st_mtime
                 except OSError:
                     continue
+                if m > limit:
+                    continue      # reloj roto de ESTE fichero: no tapa a los otros
                 if m > best:
                     best = m
     except OSError:
@@ -369,7 +382,7 @@ def discover_active(root, window_sec=ACTIVE_WINDOW_SEC):
             jmtime = os.path.getmtime(jpath)
         except OSError:
             jmtime = 0.0
-        fs = _fs_activity(d)
+        fs = _fs_activity(d, now)
         act = _live_activity(jmtime, fs, None, now)
         if not act or now - act > window_sec:
             continue  # no ha escrito nada en la ventana: no está corriendo

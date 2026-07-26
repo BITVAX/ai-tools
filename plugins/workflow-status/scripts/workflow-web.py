@@ -178,7 +178,13 @@ class TranscriptCache(object):
         try:
             st = os.stat(path)
             key = (st.st_mtime, st.st_size, bool(full))
-        except OSError:
+        # ValueError además de OSError, por lo mismo que en _read_script: una
+        # ruta con un NUL sube `stat: embedded null character`, que NO es
+        # OSError. Aquí eso no era un campo 'error' en la respuesta: la
+        # excepción subía por do_GET, el hilo del handler moría y el cliente se
+        # quedaba sin respuesta (conexión cortada, ni siquiera un 500).
+        # parse_transcript_full sí lo aguanta: os.path.exists() devuelve False.
+        except (OSError, ValueError):
             return parse_transcript_full(path, full)
         with self._lock:
             hit = self._d.get((path, bool(full)))
