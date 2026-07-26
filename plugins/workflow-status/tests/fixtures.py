@@ -69,7 +69,12 @@ def transcript_lines(agent_id, n_tools=2, big_output=False):
 
 def build_tree(root):
     """Crea bajo root: run TERMINADO (wf_final01), run VIVO (wf_live01),
-    transcript corrupto (agent-abroken) y agente sin transcript (afinal2)."""
+    transcript corrupto (agent-abroken) y agente sin transcript (afinal2).
+
+    Ojo con 'abroken': su transcript está en disco y NO tiene evento 'started'
+    en el journal vivo, así que es el TERCER agente del censo de wf_live01 (el
+    censo de un run vivo son sus agent-*.jsonl, ver _live_model). Antes era
+    invisible; ahora cuenta, y varios tests afirman 3 donde antes decían 2."""
     proj = os.path.join(root, "-home-user-proj")
 
     # --- run terminado: journal final + 1 transcript ---

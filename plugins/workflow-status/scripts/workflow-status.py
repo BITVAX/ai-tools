@@ -25,7 +25,7 @@ Uso:
   workflow-status.py --list           # índice de todos los runs encontrados
   workflow-status.py --all            # informe completo de todos los runs
   workflow-status.py --run <id|substr># un run concreto (por runId o nombre)
-  workflow-status.py --active         # sólo runs en estado 'running'
+  workflow-status.py --active         # sólo lo que corre AHORA (vista viva)
   workflow-status.py --agent <id|lbl> # traza completa del journal de un agente del run
   workflow-status.py --full           # no truncar previews largos
   workflow-status.py --json           # salida estructurada (machine-readable)
@@ -240,6 +240,26 @@ ACTIVE_WINDOW_SEC = 1800  # 30 min
 # INMORTAL en la lista de activos y su edad clavada en 0 s para siempre.
 FUTURE_GRACE_SEC = 120
 
+# Un agente vivo que lleva MÁS de esto sin tocar su transcript deja de contarse
+# como "en curso" y pasa a "sin noticias". No es lo mismo y no se puede fingir
+# que lo es: lo único que sabemos de un agente es cuándo escribió por última vez.
+#
+# Por qué 600 s: a un agente sólo se le "ve" cuando una tool VUELVE, así que el
+# hueco normal entre escrituras es el de una tool-call. El máximo OBSERVADO en
+# el árbol real del usuario es 279 s (ver ACTIVE_WINDOW_SEC), o sea que esto es
+# más del doble del peor hueco medido; por debajo empezaríamos a llamar "sin
+# noticias" a agentes que sólo están dentro de un `npm test` largo. Y por
+# encima nos acercaríamos a la ventana del RUN (1800 s), con lo que un run
+# entero podría estar a punto de caerse de la lista de activos mientras sus
+# agentes se siguen pintando como si trabajasen.
+#
+# Lo que "sin noticias" afirma es EXACTAMENTE lo que consta: este agente no ha
+# escrito nada desde hace X y su run no ha registrado su 'result'. No dice que
+# haya muerto (puede llevar 12 min dentro de una sola tool) ni que siga vivo.
+# El caso que lo motiva es el opuesto y era una mentira redonda: cuatro agentes
+# que habían terminado a las 10:04 se pintaban «activo 1h41m» a las 11:45.
+AGENT_SILENT_SEC = 600  # 10 min
+
 
 def _fs_activity(d, now=None):
     """Epoch de la última escritura observable en el dir de un run vivo.
@@ -386,15 +406,139 @@ def discover_active(root, window_sec=ACTIVE_WINDOW_SEC):
         act = _live_activity(jmtime, fs, None, now)
         if not act or now - act > window_sec:
             continue  # no ha escrito nada en la ventana: no está corriendo
-        model = _live_model(d, jpath, run_id, session, fs)
+        # el mismo 'now' que ha decidido si el run entra: así el silencio de
+        # sus agentes se mide contra el mismo instante que su actividad, y la
+        # foto que sale es coherente entre todos los runs de una llamada
+        model = _live_model(d, jpath, run_id, session, fs, now)
         if model:
             out.append(model)
     out.sort(key=live_activity_of, reverse=True)
     return out
 
 
-def _live_model(d, jpath, run_id, session, fs_activity=None):
-    order, done = [], {}
+def _agent_ids_on_disk(d):
+    """agentIds cuyo transcript existe en el dir de un run vivo.
+
+    ESTE es el censo de agentes de un run en marcha, no el journal. Un
+    scandir sin abrir ni parsear nada: el nombre del fichero ya lleva el id.
+
+    Se filtra por sufijo '.jsonl', que deja fuera los sidecar
+    'agent-<id>.meta.json' sin necesidad de una segunda regla. Un
+    'agent-.jsonl' (id vacío) se descarta: no hay agente al que apuntar.
+
+    Devuelve [] si el dir no se puede leer — mismo criterio que _fs_activity:
+    un scandir fallido significa "no sé", y quien llama completa el censo con
+    lo que sí sabe (los agentes del journal).
+    """
+    out = []
+    try:
+        with os.scandir(d) as it:
+            for e in it:
+                n = e.name
+                if not (n.startswith("agent-") and n.endswith(".jsonl")):
+                    continue
+                aid = n[len("agent-"):-len(".jsonl")]
+                if aid:
+                    out.append(aid)
+    except OSError:
+        return []
+    return out
+
+
+def _newest_clock(cands, now=None):
+    """El más reciente de varios epochs, descartando los del futuro.
+
+    Mismo criterio que _fs_activity/_live_activity, aquí a escala de un
+    fichero: un reloj más de FUTURE_GRACE_SEC por delante no es actividad
+    reciente, es desajuste, y dejarlo pasar congelaría la edad en 0 para
+    siempre. Devuelve None cuando no hay ningún candidato legible.
+    """
+    now = time.time() if now is None else now
+    best = None
+    for c in cands:
+        try:
+            c = float(c)
+        except (TypeError, ValueError):
+            continue
+        if not c > 0:
+            continue
+        if c > now + FUTURE_GRACE_SEC:
+            continue
+        if c > now:
+            c = now
+        if best is None or c > best:
+            best = c
+    return best
+
+
+def agent_silence_s(det, now=None):
+    """Segundos desde la última escritura del transcript de un agente, o None.
+
+    None = no hay reloj (transcript ausente o sin timestamps legibles); NO es
+    0, que se leería como "acaba de escribir". Mismo criterio que
+    live_activity_age_s a nivel de run.
+
+    Lee 'last_write' (max del último timestamp del transcript y del mtime del
+    fichero, ver _live_agent_detail) y cae a 'end_ts' para modelos construidos
+    antes de que ese campo existiera.
+    """
+    if not isinstance(det, dict):
+        return None
+    end = _newest_clock((det.get("last_write"), det.get("end_ts")), now)
+    if end is None:
+        return None
+    return max(0, int((time.time() if now is None else now) - end))
+
+
+def live_agent_state(aid, done, det, now=None, silent_sec=AGENT_SILENT_SEC):
+    """Estado de un agente de un run vivo: 'done' | 'running' | 'silent'.
+
+    - 'done' lo dice el JOURNAL y sólo el journal: es quien registra el evento
+      'result'. Es lo ÚNICO que el journal decide ya (el censo sale del disco).
+    - 'silent' es un agente sin 'result' que lleva >= silent_sec sin tocar su
+      transcript: se dice "sin noticias desde hace X", que es lo que consta.
+    - 'running' es el resto, incluido el agente cuyo transcript aún no existe
+      (arrancó según el journal y todavía no ha escrito nada): sin reloj no se
+      puede medir silencio, y el estado menos inventado para algo que acaba de
+      arrancar es "en curso". Cuando escriba, su reloj decidirá.
+    """
+    if aid in (done or {}):
+        return "done"
+    s = agent_silence_s(det, now)
+    if s is not None and s >= silent_sec:
+        return "silent"
+    return "running"
+
+
+def _live_model(d, jpath, run_id, session, fs_activity=None, now=None):
+    """Modelo de un run VIVO.
+
+    El censo de agentes son los transcripts agent-*.jsonl del dir del run, NO
+    las líneas del journal vivo. El journal se sigue leyendo, pero ya sólo para
+    dos cosas: quién ha emitido 'result' (quién terminó) y el orden de arranque
+    de los agentes que aún no han escrito nada.
+
+    Por qué: journal.jsonl lo escribe la sesión que lanzó el run, y si esa
+    sesión cambia de cwd (salir de un git worktree) el escritor se queda
+    congelado PARA SIEMPRE mientras los agentes siguen corriendo y escribiendo
+    sus transcripts con normalidad. Medido en el árbol real: wf_583949fc-7c3
+    nació a las 09:43:41Z, su sesión salió del worktree 5 s después y el
+    journal se quedó en 500 bytes con 4 'started' y 0 'result'; los 5 agentes
+    posteriores no dejaron ni un evento. Enumerando por el journal, el monitor
+    pintaba 4 agentes FANTASMA «activos desde hace 1h41m» (habían terminado a
+    las 10:04) y no enseñaba ni uno de los 5 reales. Y el transcript ya era la
+    fuente de todo lo demás —tipo, duración, carga, última tool—: el journal
+    era la única pieza que decidía QUIÉN existe, y es la que se congela.
+
+    ORDEN: por el primer timestamp del transcript, o sea el orden real de
+    arranque. Es el mismo que daba el journal en un run sano, y es ESTABLE
+    entre llamadas (el listado se repinta cada 2 s en la web): el desempate
+    final es el agentId, así que dos llamadas seguidas sobre los mismos
+    ficheros devuelven exactamente la misma lista. Un orden de directorio
+    —lo que devuelve scandir— barajaría la tabla en cada tick.
+    """
+    now = time.time() if now is None else now
+    j_order, done = [], {}
     try:
         # el journal vivo se lee mientras se le añaden líneas: ni un decode a
         # medias puede tumbar la vista (ver summarize_agent_transcript)
@@ -412,8 +556,8 @@ def _live_model(d, jpath, run_id, session, fs_activity=None):
                 aid = ev.get("agentId")
                 if not aid:
                     continue
-                if aid not in order:
-                    order.append(aid)
+                if aid not in j_order:
+                    j_order.append(aid)
                 if ev.get("type") == "result":
                     done[aid] = ev.get("result")
     except (OSError, ValueError):
@@ -423,7 +567,43 @@ def _live_model(d, jpath, run_id, session, fs_activity=None):
     except OSError:
         mtime = 0
     name, phases = _script_meta(session, run_id)
-    details = {aid: _live_agent_detail(d, aid, done.get(aid)) for aid in order}
+
+    # censo = transcripts en disco ∪ agentes que el journal vio arrancar. La
+    # unión, no el disco a secas: un agente con 'started' y sin transcript
+    # EXISTE (el CLI lo lanzó) y sólo significa "aún no ha escrito" o "su
+    # transcript se perdió". Borrarlo sería cambiar un agujero por otro.
+    on_disk = _agent_ids_on_disk(d)
+    disk = set(on_disk)
+    census = list(on_disk)
+    j_index = {}
+    for i, aid in enumerate(j_order):
+        j_index[aid] = i
+        if aid not in disk:
+            census.append(aid)
+    details = {aid: _live_agent_detail(d, aid, done.get(aid)) for aid in census}
+
+    def _order_key(aid):
+        try:
+            ts = float((details.get(aid) or {}).get("start_ts"))
+        except (TypeError, ValueError):
+            ts = None
+        if ts and ts > 0:
+            return (0, ts, aid)          # con reloj: orden real de arranque
+        if aid in disk:
+            return (1, 0.0, aid)         # transcript sin fecha legible
+        return (2, float(j_index.get(aid, 0)), aid)  # sólo journal: su orden
+
+    order = sorted(census, key=_order_key)
+    running, silent = [], []
+    for aid in order:
+        det = details[aid]
+        det["silence_s"] = agent_silence_s(det, now)
+        state = live_agent_state(aid, done, det, now)
+        if state == "running":
+            running.append(aid)
+        elif state == "silent":
+            silent.append(aid)
+
     if fs_activity is None:            # llamada suelta (tests, reutilización)
         fs_activity = _fs_activity(d)
     return {"runId": run_id, "name": name, "phases": phases, "dir": d,
@@ -433,7 +613,7 @@ def _live_model(d, jpath, run_id, session, fs_activity=None):
             "mtime": mtime,
             "activity": _live_activity(mtime, fs_activity, details),
             "order": order, "done": done,
-            "running": [a for a in order if a not in done],
+            "running": running, "silent": silent,
             "details": details}
 
 
@@ -600,16 +780,36 @@ def _live_agent_detail(d, aid, result):
             det["last_tool"] = tools[-1]          # (name, arg_summary)
         det["start_ts"] = summ.get("first_ts")
         det["end_ts"] = summ.get("last_ts")
+    try:
+        mtime = os.path.getmtime(tpath)
+    except OSError:
+        mtime = None
     if det["end_ts"] is None:                      # fallback: mtime del fichero
-        try:
-            det["end_ts"] = os.path.getmtime(tpath)
-        except OSError:
-            pass
+        det["end_ts"] = mtime
+    # 'last_write' = la última vez que se VIO escribir a este agente, que es lo
+    # que mide el silencio. Es el max de sus dos relojes y no sólo el de dentro
+    # del fichero: el mtime es prueba DIRECTA de una escritura, mientras que el
+    # timestamp del último registro es lo que el CLI apuntó — si van
+    # desacompasados (reloj del proceso movido, transcript copiado, registro
+    # final sin fecha) quedarse con el de dentro se inventaría un silencio que
+    # el disco desmiente. Los relojes del futuro se descartan igual que en
+    # _fs_activity: si no, un mtime adelantado deja al agente eternamente
+    # "acaba de escribir".
+    det["last_write"] = _newest_clock((det["end_ts"], mtime))
     return det
 
 
 def _carga(det):
     return f"{det.get('calls', 0)} calls · {fmt_tokens(det.get('tokens', 0))} tok"
+
+
+# Nota al pie de la tabla de agentes callados. Se imprime entera porque la
+# alternativa —dejar "sin noticias hace 1h41m" a secas— invita justo a la
+# lectura que este cambio elimina: que el monitor sabe si el agente vive.
+SILENT_NOTE = ("_Tienen transcript en disco pero no han escrito nada desde "
+               "entonces y su run no ha registrado su `result`. Puede que "
+               "sigan dentro de una tool larga o que su journal se quedara "
+               "sin escribano: el monitor no lo sabe y no lo afirma._")
 
 
 def print_active_md(models):
@@ -620,11 +820,13 @@ def print_active_md(models):
     now = time.time()
     for m in models:
         details = m.get("details", {})
+        quiet = m.get("silent") or []
         n_all, n_done, n_run = len(m["order"]), len(m["done"]), len(m["running"])
         print(f"## ▶ Workflow activo — `{m['name']}`\n")
         print(f"- **runId**: `{m['runId']}`")
-        print(f"- **agentes**: {n_all} lanzados · ✅ {n_done} hechos · "
-              f"▶ {n_run} en curso")
+        print(f"- **agentes**: {n_all} en el run · ✅ {n_done} hechos · "
+              f"▶ {n_run} en curso"
+              + (f" · 💤 {len(quiet)} sin noticias" if quiet else ""))
         print(f"- **última actividad**: "
               f"{_fmt_ago(live_activity_age_s(m, now))}")
 
@@ -641,6 +843,21 @@ def print_active_md(models):
                       f"{_role_or_prompt(det, ROLE_COL_MD)} | "
                       f"{fmt_span(det.get('start_ts'), now)} | "
                       f"{_carga(det)} | {_td_clean(accion, 80)} |")
+
+        if quiet:
+            print(f"\n### 💤 Sin noticias ({len(quiet)})\n")
+            print("| # | agentId | tipo | rol / prompt | sin escribir | "
+                  "carga | última acción |")
+            print("|--:|---|---|---|--:|---|---|")
+            for i, aid in enumerate(quiet, 1):
+                det = details.get(aid, {})
+                lt = det.get("last_tool")
+                accion = f"{lt[0]} · {lt[1]}" if lt else "—"
+                print(f"| {i} | `{aid[:15]}` | {det.get('type', '—')} | "
+                      f"{_role_or_prompt(det, ROLE_COL_MD)} | "
+                      f"{_fmt_ago(det.get('silence_s'))} | "
+                      f"{_carga(det)} | {_td_clean(accion, 80)} |")
+            print("\n" + SILENT_NOTE)
 
         if m["done"]:
             print(f"\n### ✅ Ya terminados en este run ({n_done})\n")
@@ -673,10 +890,12 @@ def print_active_text(models):
     now = time.time()
     for m in models:
         details = m.get("details", {})
+        quiet = m.get("silent") or []
         print(f"▶ ACTIVO  {m['name']}  ({m['runId']})")
-        print(f"  agentes: {len(m['order'])} lanzados, {len(m['done'])} hechos, "
-              f"{len(m['running'])} en curso  ·  últ. act. "
-              f"{_fmt_ago(live_activity_age_s(m, now))}")
+        print(f"  agentes: {len(m['order'])} en el run, {len(m['done'])} hechos, "
+              f"{len(m['running'])} en curso"
+              + (f", {len(quiet)} sin noticias" if quiet else "")
+              + f"  ·  últ. act. {_fmt_ago(live_activity_age_s(m, now))}")
         if m["running"]:
             print("  ▶ EN CURSO:")
             for aid in m["running"]:
@@ -685,6 +904,17 @@ def print_active_text(models):
                 accion = f"{lt[0]} · {trunc(lt[1], 50)}" if lt else "—"
                 print(f"    ▶ {aid[:15]}  [{det.get('type', '—')}]  "
                       f"activo {fmt_span(det.get('start_ts'), now)}  ·  "
+                      f"{_carga(det)}  ·  "
+                      f"{_role_or_prompt(det, ROLE_COL_TXT)}  ·  "
+                      f"→ {accion}")
+        if quiet:
+            print("  💤 SIN NOTICIAS (no escriben y no han dado 'result'):")
+            for aid in quiet:
+                det = details.get(aid, {})
+                lt = det.get("last_tool")
+                accion = f"{lt[0]} · {trunc(lt[1], 50)}" if lt else "—"
+                print(f"    💤 {aid[:15]}  [{det.get('type', '—')}]  "
+                      f"sin escribir {_fmt_ago(det.get('silence_s'))}  ·  "
                       f"{_carga(det)}  ·  "
                       f"{_role_or_prompt(det, ROLE_COL_TXT)}  ·  "
                       f"→ {accion}")
@@ -1170,6 +1400,63 @@ def run_to_dict(journal, journal_path):
     }
 
 
+def live_model_to_dict(m, now=None):
+    """El modelo de un run VIVO en JSON: el censo que ven las otras dos salidas.
+
+    Existe por PARIDAD. `--active` significa "lo que corre ahora" en la vista
+    de terminal y en `--markdown` (ambas van por discover_active/_live_model),
+    pero `--json --active` filtraba los journals FINALES por status=='running'
+    — o sea, exactamente los runs que NO están vivos: los zombies que murieron
+    sin que nadie cerrase su journal. La misma bandera describía dos conjuntos
+    distintos según el formato, y el censo por transcripts sólo se veía en dos
+    de las tres salidas. Aquí se emite el mismo modelo, con los tres estados
+    ('running' / 'silent' / 'done') explícitos por agente.
+    """
+    now = time.time() if now is None else now
+    details = m.get("details") or {}
+    done = m.get("done") or {}
+    quiet = set(m.get("silent") or [])
+    agents = []
+    for i, aid in enumerate(m.get("order") or [], 1):
+        det = details.get(aid) or {}
+        lt = det.get("last_tool")
+        state = ("done" if aid in done
+                 else "silent" if aid in quiet else "running")
+        agents.append({
+            "index": i, "agentId": aid, "state": state, "bucket": state,
+            "label": det.get("role"), "model": det.get("type"),
+            "tokens": det.get("tokens") or 0,
+            "toolCalls": det.get("calls") or 0,
+            "lastToolName": lt[0] if lt else None,
+            "lastToolSummary": lt[1] if lt else None,
+            "resultPreview": det.get("result") if aid in done else None,
+            "promptPreview": det.get("prompt"),
+            # el transcript existe en disco: el agente es real aunque el
+            # journal vivo no lo haya visto nunca arrancar
+            "hasTranscript": det.get("start_ts") is not None
+                             or det.get("end_ts") is not None,
+            "activeForS": (int(now - det["start_ts"])
+                           if state == "running" and det.get("start_ts")
+                           else None),
+            "silentForS": det.get("silence_s") if state == "silent" else None,
+        })
+    return {
+        "runId": m.get("runId"), "workflowName": m.get("name"),
+        "status": "running", "live": True,
+        "startTime": None, "durationMs": None,
+        "agentCount": len(agents),
+        "totalTokens": sum(a["tokens"] for a in agents),
+        "totalToolCalls": sum(a["toolCalls"] for a in agents),
+        "phases": [{"title": t} for t in (m.get("phases") or [])],
+        "phaseProgress": [], "logs": [],
+        "journalPath": os.path.join(m.get("dir") or "", "journal.jsonl"),
+        "lastActivityS": live_activity_age_s(m, now),
+        "counts": {"running": len(m.get("running") or []),
+                   "silent": len(quiet), "done": len(done)},
+        "agents": agents, "result": None,
+    }
+
+
 # --- render Markdown (para mostrar bonito en la UI de Claude Code) ----------
 def cell(text, n, full=False):
     """Celda de tabla: trunca y escapa pipes/saltos."""
@@ -1382,7 +1669,7 @@ def main():
     ap.add_argument("--list", action="store_true", help="sólo el índice de runs")
     ap.add_argument("--all", action="store_true", help="informe de todos los runs")
     ap.add_argument("--active", action="store_true",
-                    help="sólo runs en estado 'running'")
+                    help="sólo lo que corre ahora (vista viva)")
     ap.add_argument("--run", help="runId o substring de nombre")
     ap.add_argument("--agent", help="agentId o substring de label a inspeccionar")
     ap.add_argument("--full", action="store_true", help="no truncar previews")
@@ -1403,7 +1690,18 @@ def main():
 
     runs = discover(args.root)
 
-    if args.json and not (args.run or args.all or args.active):
+    if args.json and args.active:
+        # PARIDAD: --active significa lo mismo en las tres salidas — lo que
+        # corre AHORA, censado por los transcripts de cada run vivo. Antes
+        # aquí se filtraban los journals FINALES por status=='running', que
+        # son justo los runs que ya no están vivos.
+        print(json.dumps(
+            [live_model_to_dict(m)
+             for m in discover_active(args.root, args.active_window)],
+            ensure_ascii=False, indent=2))
+        return
+
+    if args.json and not (args.run or args.all):
         # json sin selección -> índice completo
         print(json.dumps([run_to_dict(j, p) for j, p in runs],
                          ensure_ascii=False, indent=2))

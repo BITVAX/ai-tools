@@ -79,9 +79,13 @@ class TestIndex(ApiTestCase):
         self.assertEqual([a["runId"] for a in d["active"]], ["wf_live01"])
         a = d["active"][0]
         self.assertEqual(a["name"], "live-audit")
-        self.assertEqual(a["agents"], 2)
+        # 3, no 2: el censo de un run vivo son sus transcripts en disco, y
+        # agent-abroken.jsonl es uno aunque el journal no lo vea arrancar
+        # nunca (es justo el agente que el censo por journal hacía invisible).
+        self.assertEqual(a["agents"], 3)
         self.assertEqual(a["done"], 1)
-        self.assertEqual(a["running"], 1)
+        self.assertEqual(a["running"], 2)
+        self.assertEqual(a["silent"], 0)   # recién escritos: nadie está mudo
         self.assertEqual(a["phases"], ["Scan", "Fix"])
         self.assertLess(a["lastActivityS"], 60)
         self.assertEqual([h["runId"] for h in d["history"]], ["wf_final01"])
@@ -406,7 +410,12 @@ class TestLivePrompts(ApiTestCase):
             write(os.path.join(live_dir(self.root), "agent-%s.jsonl" % aid),
                   fixtures.jl(user_rec(aid, "PROJECT: ai-tools\n  Haz X",
                                        fixtures.TS.format(0))))
-        for a in self.get("/api/run/wf_live01")["agents"]:
+        # sólo los dos reescritos: el censo trae además a 'abroken', cuyo
+        # transcript es ilegible y por tanto no tiene prompt que enseñar
+        by_id = {a["agentId"]: a
+                 for a in self.get("/api/run/wf_live01")["agents"]}
+        for aid in ("alive1", "alive2"):
+            a = by_id[aid]
             self.assertIsNone(a["label"], a["agentId"])
             self.assertNotEqual(a["label"], a["agentId"])
             self.assertEqual(a["promptPreview"], "PROJECT: ai-tools Haz X")

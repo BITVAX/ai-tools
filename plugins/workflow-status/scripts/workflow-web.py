@@ -279,8 +279,14 @@ def api_index(root, window):
         active_ids.add(m["runId"])
         name, has_name = _name_fields(m["name"], m["runId"])
         act.append({"runId": m["runId"], "name": name, "hasName": has_name,
+                    # 'agents' = censo por transcripts en disco, no líneas del
+                    # journal vivo: un journal congelado no puede seguir
+                    # decidiendo cuántos agentes tiene el run (ver _live_model)
                     "agents": len(m["order"]), "done": len(m["done"]),
                     "running": len(m["running"]),
+                    # los que ni escriben ni han dado 'result': se cuentan
+                    # aparte porque decir que están "en curso" es mentira
+                    "silent": len(m.get("silent") or []),
                     # actividad REAL (journal + transcripts), por el accesor
                     # del inspector: aquí no se vuelve a mirar el disco, y
                     # m["mtime"] —el último hand-off— no se publica jamás.
@@ -323,26 +329,37 @@ def _live_run_payload(m):
     prompt del agente no declara rol (repetir el agentId como si fuera nombre
     sólo pinta el uid dos veces), y 'durationMs' sigue siendo None porque un
     run vivo no tiene duración final — el tiempo que lleva va en 'elapsedS'.
+
+    Y una tercera: los agentes son TRES estados, no dos. 'done' lo dice el
+    journal vivo; el resto se parte entre 'running' (escribió hace poco) y
+    'silent' (tiene transcript, no ha escrito desde hace >= AGENT_SILENT_SEC y
+    nadie ha registrado su 'result'). Pintar a un agente callado como si
+    estuviera trabajando es lo que hacía que cuatro agentes terminados a las
+    10:04 saliesen «activos desde hace 1h41m».
     """
     now = time.time()
     agents = []
+    quiet = set(m.get("silent") or [])
     for i, aid in enumerate(m["order"], 1):
         det = m["details"].get(aid, {})
         running = aid in m["running"]
+        silent = aid in quiet
+        state = "running" if running else "silent" if silent else "done"
         lt = det.get("last_tool")
         agents.append({
             "agentId": aid, "index": i,
             "label": _agent_label(det.get("role"), aid),
-            "phase": "", "state": "running" if running else "done",
-            "bucket": "running" if running else "done",
+            "phase": "", "state": state, "bucket": state,
             "type": det.get("type"), "tokens": det.get("tokens") or 0,
             "calls": det.get("calls") or 0,
             "lastTool": lt[0] if lt else None,
             "lastToolSummary": lt[1] if lt else None,
-            "result": None if running else det.get("result"),
+            "result": None if running or silent else det.get("result"),
             "promptPreview": det.get("prompt"),
             "activeForS": (int(now - det["start_ts"])
-                           if running and det.get("start_ts") else None)})
+                           if running and det.get("start_ts") else None),
+            # cuánto lleva callado; None si no está callado o no hay reloj
+            "silentForS": det.get("silence_s") if silent else None})
     name, has_name = _name_fields(m["name"], m["runId"])
     return {"live": True, "runId": m["runId"], "name": name,
             "hasName": has_name,
@@ -375,7 +392,11 @@ def _final_run_payload(j, path):
                "lastTool": a.get("lastToolName"),
                "lastToolSummary": a.get("lastToolSummary"),
                "result": a.get("resultPreview"),
-               "promptPreview": a.get("promptPreview"), "activeForS": None}
+               "promptPreview": a.get("promptPreview"), "activeForS": None,
+               # un run terminado no tiene agentes "callados": su journal
+               # final ya dice el estado de cada uno. Campo presente para que
+               # la vista no tenga que saber de qué payload viene.
+               "silentForS": None}
               for a in d["agents"]]
     phases = [{"index": ph["index"], "title": ph["title"],
                "detail": ph["detail"], "total": ph["total"],
@@ -407,7 +428,11 @@ def api_run(root, window, run_id):
 
 def api_agent(root, window, run_id, agent_id, full=False):
     """Transcript de un agente. 'label' es None cuando no hay más nombre que el
-    propio agentId (que el cliente ya tiene): no lo repetimos disfrazado."""
+    propio agentId (que el cliente ya tiene): no lo repetimos disfrazado.
+
+    'live' es m['running'], que ya excluye a los agentes callados: la cabecera
+    de la vista no puede poner «▶ en curso» sobre un transcript cuya última
+    línea es de hace hora y media."""
     if "\\" in agent_id:
         return None  # separador de path en Windows -> 404, no filename
     m = _find_live(root, window, run_id)
@@ -740,6 +765,13 @@ const NO_NAME="no sabemos cómo se llama este workflow: su journal no trae "+
  "identificador";
 const NO_SCRIPT="este run no conservó su script: no hay ningún .js suyo en "+
  "workflows/scripts de su sesión, así que no hay fuente que enseñar";
+// Lo que el monitor SABE de un agente callado, ni una palabra más: cuándo
+// escribió por última vez y que su run no ha registrado su 'result'. Puede
+// llevar 20 min dentro de una sola tool o haber terminado sin que nadie lo
+// apuntase — el journal vivo se congela si su sesión cambia de cwd.
+const SILENT_HINT="tiene transcript en disco pero no escribe desde entonces "+
+ "y su run no ha registrado su 'result': puede seguir dentro de una tool "+
+ "larga o haber terminado sin que nadie lo apuntase";
 function vDash(d){
  // manda el título; el uid baja a dato menor. En vivo puede no haber título
  // (sin .js persistido): entonces el uid ES el título, en mono y marcado.
@@ -751,7 +783,8 @@ function vDash(d){
     '">sin nombre</span>')+'</div>'+
   (a.hasName?'<div class="uid">'+esc(a.runId)+'</div>':"")+
   '<div class="cardmeta">'+a.agents+' agentes · ✅ '+a.done+' · ▶ '+
-  a.running+' en curso</div>'+
+  a.running+' en curso'+(a.silent?' · 💤 '+a.silent+' sin noticias':"")+
+  '</div>'+
   '<div class="cardmeta dim">'+
   (a.elapsedS!=null?'⏱ '+fmtSec(a.elapsedS)+' · ':"")+
   // null = ningún reloj legible; no se pinta "hace —" como si fuese una edad
@@ -796,11 +829,13 @@ function vDash(d){
 function agentProgress(d){
  const tot=d.agents.length;if(!tot)return"";
  const n=b=>d.agents.filter(a=>a.bucket===b).length;
- const done=n("done"),err=n("error"),run=n("running");
+ const done=n("done"),err=n("error"),run=n("running"),sil=n("silent");
  const pct=Math.round((done+err)*100/tot);
  return '<div class="stepper"><span>'+(done+err)+'/'+tot+' agentes</span>'+
   '<div class="bar"><i style="width:'+pct+'%"></i></div>'+
   '<span class="dim">'+pct+'%'+(run?' · ▶ '+run+' en curso':"")+
+  // los callados NO engordan la barra: no consta que hayan terminado
+  (sil?' · 💤 '+sil+' sin noticias':"")+
   (err?' · ✖ '+err:"")+' · sin fases declaradas</span></div>'}
 function vRun(d){
  const stepper=d.phases.length?'<div class="stepper">'+d.phases.map(p=>{
@@ -819,8 +854,12 @@ function vRun(d){
  const agentRows=Object.entries(groups).map(([ph,list])=>
   (ph!=="—"||Object.keys(groups).length>1?'<h3>'+esc(ph)+'</h3>':"")+
   list.map(a=>{
+   // un agente callado NO enseña "→ tool" como si la estuviera ejecutando:
+   // enseña la última que se le vio, que es lo que consta
    const tail=a.bucket==="running"?
     "→ "+(a.lastTool||"—")+" · "+(a.lastToolSummary||""):
+    a.bucket==="silent"?
+    "última: "+(a.lastTool||"—")+" · "+(a.lastToolSummary||""):
     (a.result||a.lastToolSummary||"");
    return '<a class="arow" href="#/run/'+esc(d.runId)+'/agent/'+
    esc(a.agentId)+'"><span class="aline"><span class="dot '+
@@ -833,8 +872,10 @@ function vRun(d){
    '</span><span class="dim">'+(a.calls??"?")+' calls · '+
    fmtTok(a.tokens)+' tok</span><span class="dim grow" title="'+
    esc(tail)+'">'+esc(tail)+'</span>'+
-   (a.activeForS!=null?'<span class="dim">'+
-   ago(a.activeForS)+'</span>':"")+'</span>'+
+   (a.activeForS!=null?'<span class="dim">'+ago(a.activeForS)+'</span>':
+    a.bucket==="silent"?'<span class="dim" title="'+esc(SILENT_HINT)+
+     '">💤 sin noticias'+(a.silentForS!=null?" hace "+ago(a.silentForS):"")+
+     '</span>':"")+'</span>'+
    (a.promptPreview?'<span class="aprompt" title="'+esc(a.promptPreview)+
     '">📋 '+esc(a.promptPreview)+'</span>':"")+'</a>'}).join("")).join("");
  const elapsed=d.live?(d.elapsedS!=null?'⏱ '+fmtSec(d.elapsedS)+' en curso':

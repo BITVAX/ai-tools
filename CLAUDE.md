@@ -29,7 +29,7 @@ keeps commands short and utility-scoped (`/workflow-status:active`) instead of
 # Validate the marketplace + all plugins (run before committing/publishing)
 claude plugin validate . --strict
 
-# Tests (stdlib unittest, no runner config, 159 tests, ~45s)
+# Tests (stdlib unittest, no runner config, 192 tests, ~48s)
 python3 -m unittest discover -s plugins/workflow-status/tests
 
 # Exercise the inspector directly (the fastest dev loop — no plugin reinstall)
@@ -96,8 +96,8 @@ to break when the CLI changes:
 | File | Role |
 |------|------|
 | `workflows/wf_<runId>.json` | **Final** journal: global state + `workflowProgress[]` (one entry per agent). Written when a run *ends* (`completed`/`aborted`/`failed`). |
-| `subagents/workflows/<runId>/journal.jsonl` | **Live** journal: append-only `started`/`result` events. Basis for the live view of *active* runs. **These events carry NO timestamp**, and the file is only written on agent hand-offs (18 agents = 34 lines total) — so its mtime is *not* a measure of activity. |
-| `subagents/workflows/<runId>/agent-<id>.jsonl` | Per-agent tool-by-tool transcript. Each record has an ISO-8601 `timestamp` — the **only** per-agent clock. Grows every few seconds while an agent works, so its **mtime is the run's real activity signal**. `.meta.json` sidecar holds `agentType`. |
+| `subagents/workflows/<runId>/journal.jsonl` | **Live** journal: append-only `started`/`result` events. **These events carry NO timestamp**, and the file is only written on agent hand-offs (18 agents = 34 lines total) — so its mtime is *not* a measure of activity. It is written by the *session* that launched the run, so it **stops forever if that session changes cwd** (leaving a git worktree). It is therefore not the run's census — see below; all it still decides is who emitted `result`. |
+| `subagents/workflows/<runId>/agent-<id>.jsonl` | Per-agent tool-by-tool transcript. **The census of a live run**: one file = one agent, the id is in the filename. Each record has an ISO-8601 `timestamp` — the **only** per-agent clock. Grows every few seconds while an agent works, so its **mtime is the run's real activity signal**. `.meta.json` sidecar holds `agentType`. |
 | `workflows/scripts/*<runId>.js` | The persisted workflow script — parsed best-effort for the run `name` and phase titles. Roughly half the runs on the real tree don't have one (`hasScript`), and served raw by `/api/run/<id>/script`. |
 
 Because `journal.jsonl` has no timestamps, **per-agent duration is reconstructed
@@ -139,12 +139,48 @@ This split is central and easy to get wrong:
   only the role meant a dash *always* while `det['prompt']` — already read, and
   already served to the web as `promptPreview` — went in the bin. Role first,
   prompt as the fallback, dash only when there is neither. Phases are listed as
-  a plan; not-yet-started agents can't appear (the live journal only knows
-  agents once they emit a `started` event).
+  a plan.
+- **The census of a live run is `agent-*.jsonl`, not `journal.jsonl`.**
+  `_agent_ids_on_disk()` lists the transcripts; the live journal is left with
+  exactly two jobs — who emitted `result` (i.e. who *finished*) and the arrival
+  order of agents that haven't written yet. Why: the journal's writer is the
+  session that launched the run, and it **freezes forever if that session
+  changes cwd**. Measured on the real tree — `wf_583949fc-7c3` was born at
+  09:43:41Z, its session left a git worktree 5 s later, and the journal stopped
+  at 500 bytes with 4 `started` and 0 `result` while **nine** agents ran and
+  wrote transcripts normally. Enumerating from the journal painted 4 *ghost*
+  agents «activo 1h41m» (they had finished at 10:04) and none of the 5 real
+  ones. Everything else already came from the transcript — type, duration,
+  load, last tool — so the journal was the single remaining thing deciding
+  *who exists*, and it is the piece that freezes. Consequences to keep:
+  - The census is the **union** of disk and journal: a transcript with no
+    `started` is a real agent (it was invisible before), and a `started` with
+    no transcript is *also* real — it just hasn't written yet, so it is kept,
+    counted as `running` (no clock ⇒ no silence to measure) and sorted last.
+  - **Order is by the transcript's first timestamp**, tie-broken by `agentId`,
+    so it matches the journal's start order on a healthy run and is *stable*
+    across consecutive calls — the web repaints every 2 s and directory order
+    would shuffle the table under the reader.
+  - **Three agent states, not two.** `live_agent_state()` returns `done`
+    (journal said `result`), `silent` (has a transcript, hasn't written for
+    `AGENT_SILENT_SEC` = 600 s, and nobody recorded its result) or `running`.
+    Silence is measured from `det['last_write']` = max(last record timestamp,
+    file mtime, future clocks dropped) — **not** the in-file clock alone: the
+    mtime is direct evidence of a write, and a transcript whose records carry
+    stale dates would otherwise be born "silent for three days". `silent` is
+    the honest answer, not a diagnosis: the agent may be 12 min inside one
+    tool-call or may have finished with nobody to write it down.
+  - `m["silent"]` is a **new list in the model** alongside `running`/`done`;
+    printers read it with `.get()` so an older model dict can't crash them.
 - **`--all` / `--list` / `--run` / `--json`** → `discover()` reads *final*
   `wf_*.json` journals. It **dedups by `runId`, keeping the most recently written
   file by mtime** (not by `startTime`), so a resumed run replaces the stale prior
-  record instead of duplicating it or showing an obsolete state.
+  record instead of duplicating it or showing an obsolete state. The one
+  exception is **`--json --active`**, which goes through `discover_active()` +
+  `live_model_to_dict()`: `--active` has to mean the same thing in all three
+  output modes, and filtering *final* journals by `status=='running'` returned
+  precisely the runs that are **not** alive (zombies killed without a closing
+  journal) while the live census stayed invisible to the machine-readable mode.
 
 ### The web monitor (`workflow-web.py`)
 
@@ -187,6 +223,11 @@ view genuinely know?":
   `rol / prompt` column.
 - `label` — `null` when there is no name beyond the `agentId` the client already
   has. Painting the uid as if it were a label printed it twice.
+- `silent` (index card) / `bucket: "silent"` + `silentForS` (run payload) — the
+  agents that have a transcript but neither wrote recently nor produced a
+  `result`. They are counted apart from `running`, their `activeForS` is
+  `null` (an uptime for an agent that stopped an hour ago is a lie), and they
+  do **not** advance the `agentProgress` bar: nothing says they finished.
 - `hasName` / `hasScript` — see the bullet below.
 
 Contract points the tests pin down — don't change them casually:
@@ -235,16 +276,19 @@ than mocking. Coverage by file:
 | `test_inspector.py` | inspector helpers the API rides on: tool-arg summary, `_role_or_prompt()`, `script_path_of()`, odd/undecodable records |
 | `test_activity.py` | the "last activity" clock: `_fs_activity()`, `_live_activity()`, the active gate, the accessors, and that both live printers and the API agree |
 | `test_page.py` | the embedded SPA (`PAGE`): substrings the UI contract needs (pure Python) **plus** the pure JS helpers and the `vDash`/`vRun`/`vScript`/`vAgent` renders, executed in `node` |
+| `test_censo.py` | the live census: frozen journal (2 `started`, 0 `result`) vs 5 transcripts, the `running`/`silent`/`done` split, stable order, `started` with no transcript, and the **no-regression half** — a healthy run's census is byte-for-byte the journal's. Builds its own runs (`build_run()`), not `build_tree()` |
 
 The historical renderers (`--all`/`--run`/`--agent` text and markdown) still have
 no tests.
 
 **Optional dependency — `node`.** `test_page.py` shells out to whatever
 `shutil.which("node")` finds, and its three JS classes (`TestPageJs`,
-`TestPageRender`, `TestHistoryFilter`, 17 tests) carry `@skipUnless(NODE)`. This
-does **not** break the "pure stdlib, no dependencies" rule: nothing the plugin
-*ships* needs node, only this one test file. The trap is that a host without it
-still **ends green** — `Ran 159 tests … OK (skipped=17)`, same test count,
+`TestPageRender`, `TestHistoryFilter`, 17 tests) carry `@skipUnless(NODE)`, as
+does `test_censo.TestSilentAgentInTheUI` (2 more, which import
+`test_page`'s `render`/`WellFormed` rather than duplicating the node harness).
+This does **not** break the "pure stdlib, no dependencies" rule: nothing the
+plugin *ships* needs node, only these tests. The trap is that a host without it
+still **ends green** — `Ran 192 tests … OK (skipped=19)`, same test count,
 `OK` — while the *only* checks that the hand-rolled highlighter doesn't break
 HTML escaping and that `vDash`/`vRun`/`vScript`/`vAgent` emit well-formed HTML
 have quietly not run. So `(skipped=…)` on the last line is not cosmetic: on a UI
@@ -255,7 +299,13 @@ a green run covers the page. Never make node mandatory either: it must stay a
 `build_tree()` writes every file in one go, so all clocks are equal and any
 mtime-vs-real-activity bug is invisible: anything about *time* must call
 `fixtures.age_files(secs, *paths)` (`os.utime`; negative = future) to pull the
-clocks apart first.
+clocks apart first. Note it now also pulls agents apart: ageing an
+`agent-*.jsonl` past `AGENT_SILENT_SEC` moves that agent to `silent`.
+
+`build_tree()`'s `agent-abroken.jsonl` is a transcript on disk with **no**
+`started` event, so it is the *third* agent of `wf_live01`'s census (it used to
+be invisible). Several assertions say 3 where they once said 2 — that count is
+the contract, not an off-by-one.
 
 Two gotchas: the tests `import fixtures` as a top-level module, so the **tests dir
 must be the discovery start dir** (`-s plugins/workflow-status/tests`); and both

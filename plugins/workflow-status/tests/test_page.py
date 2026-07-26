@@ -292,7 +292,9 @@ class TestPageRender(unittest.TestCase):
         self.assertEqual(self.pay["run-bare"][1]["phases"], [])
         h = self.html("run-bare")
         self.assertIn('<div class="bar">', h)
-        self.assertIn("/2 agentes", h)
+        # 3 agentes: alive1, alive2 y abroken — el censo del run vivo son sus
+        # transcripts en disco, no las líneas de su journal
+        self.assertIn("/3 agentes", h)
         self.assertIn("sin fases declaradas", h)
         # con fases manda el stepper, no la barra
         self.assertNotIn('<div class="bar">', self.html("run-live"))
