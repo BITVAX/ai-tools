@@ -14,7 +14,7 @@
     {
       "name": "workflow-status",
       "source": "./plugins/workflow-status",
-      "description": "Inspector de estado de los workflows del Workflow tool: progreso por fase (hechas/pendientes), tareas terminadas con su acción, agente en curso y resumen de su journal; en la vista en vivo, tipo/duración/carga por agente. Comandos: /workflow-status:active, :list, :all, :run, :agent."
+      "description": "Inspector de estado de los workflows del Workflow tool: progreso por fase (hechas/pendientes), tareas terminadas con su acción, agente en curso y resumen de su journal; en la vista en vivo, tipo/duración/carga por agente. Incluye un monitor web local (/workflow-status:web) con el dashboard de runs, el transcript de cada agente y el script del workflow. Comandos: /workflow-status:active, :list, :all, :run, :agent, :web."
     }
   ]
 }
