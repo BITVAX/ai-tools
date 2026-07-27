@@ -43,6 +43,7 @@ import math
 import os
 import re
 import sys
+import tempfile
 import threading
 import time
 
@@ -1028,6 +1029,40 @@ def flat_agents(root, window_sec=ACTIVE_WINDOW_SEC):
     return out
 
 
+def flat_items(root, tmp_root=None, projects_root=None,
+               window_sec=ACTIVE_WINDOW_SEC):
+    """flat_agents() + las tareas BACKGROUND de discover_bg_tasks(), una
+    lista PLANA única ordenada por actividad DESCENDENTE.
+
+    SIBLING de flat_agents(), no un reemplazo: flat_agents() sigue devolviendo
+    SOLO agentes (workflow/subagent) sin cambiar de forma -- los tests y
+    llamantes existentes (CLI --agents, /api/index) no se tocan en esta
+    tarea. 'projects_root' por defecto es 'root' (el mismo árbol que ya se
+    pasa a flat_agents): un caso de uso normal sólo tiene un projects_root, y
+    exigir pasarlo dos veces sería ruido.
+
+    Cablear esta lista en el dashboard/CLI (que exigiría decidir cómo viaja
+    tmp_root hasta el servidor HTTP) queda para la tarea que exponga
+    --tmp-root, tal y como pide el propio encargo de discover_bg_tasks(); esta
+    función existe para que esa tarea tenga de dónde tirar sin reabrir el
+    diseño del censo de tareas.
+
+    Cada entrada de tarea ya trae 'kind':'task' (de discover_bg_tasks) y
+    'activity' en la MISMA forma que las entradas de agente, así que
+    live_activity_of()/live_activity_age_s() funcionan igual sobre las dos.
+    Desempate determinista: agentId para agentes, taskid para tareas (ambos
+    con el mismo prefijo de campo 'agentId' ausente en tareas, así que se usa
+    'taskid' cuando 'agentId' no está presente).
+    """
+    proot = root if projects_root is None else projects_root
+    out = list(flat_agents(root, window_sec))
+    out.extend(discover_bg_tasks(tmp_root=tmp_root, projects_root=proot,
+                                 window_sec=window_sec))
+    out.sort(key=lambda e: (-live_activity_of(e),
+                            str(e.get("agentId") or e.get("taskid"))))
+    return out
+
+
 def _agent_ids_on_disk(d):
     """agentIds cuyo transcript existe en el dir de un run vivo.
 
@@ -1081,6 +1116,157 @@ def _newest_clock(cands, now=None):
         if best is None or c > best:
             best = c
     return best
+
+
+def _bg_tmp_bases(tmp_root=None):
+    """Directorios base bajo los que viven las tareas background en disco.
+
+    CROSS-PLATFORM a propósito -- ver tests/data/README-task-format.md y el
+    docstring de discover_bg_tasks(): en Linux la base real es
+    '/tmp/claude-<uid>', pero construir ese nombre exigiría el uid del
+    proceso (una llamada que NO EXISTE en Windows). En vez de eso,
+    DESCUBRIMOS la base por glob de 'claude-*' bajo tempfile.gettempdir()
+    (más '/tmp' como candidato extra en POSIX, por si gettempdir() no
+    coincide) -- eso encuentra 'claude-1000' en Linux y 'claude-<lo-que-sea>'
+    en Windows sin construir ningún nombre ni depender de esa llamada en
+    NINGÚN punto de este módulo.
+
+    Con tmp_root explícito (los tests, y más adelante --tmp-root) se usa
+    EXACTAMENTE ese, sin autodescubrir nada.
+    """
+    if tmp_root is not None:
+        return [tmp_root]
+    roots = set()
+    try:
+        roots.add(tempfile.gettempdir())
+    except OSError:
+        pass
+    if os.name == "posix":
+        roots.add(os.sep + "tmp")
+    bases = []
+    seen = set()
+    for r in roots:
+        try:
+            found = glob.glob(os.path.join(r, "claude-*"))
+        except OSError:
+            continue
+        for b in found:
+            key = os.path.normcase(os.path.normpath(b))
+            if key not in seen:
+                seen.add(key)
+                bases.append(b)
+    return bases
+
+
+def _bg_task_state(info):
+    """{command,status,exit} de session_task_info() (o None si la tarea no
+    tiene notificación) -> 'running'/'done'/'failed'.
+
+    Sin notificación (info is None): 'running' -- el .output existe pero
+    nadie ha dicho todavía que terminó (mismo criterio que
+    session_task_info() ya documenta para "ausente").
+    Con notificación: 'failed' si el status ya viene mapeado a 'failed'
+    (completed/failed/killed/stopped -> ver _TASK_STATUS_MAP) o si el exit
+    code es distinto de 0; 'done' si el status es 'done' o el exit es 0;
+    cualquier otra cosa (un status nuevo que el CLI empiece a emitir mañana,
+    sin exit code) se deja en 'running' -- la respuesta honesta a "no sé" es
+    no afirmar que terminó bien ni mal.
+    """
+    if info is None:
+        return "running"
+    status = info.get("status")
+    exit_code = info.get("exit")
+    if status == "failed" or (exit_code is not None and exit_code != 0):
+        return "failed"
+    if status == "done" or exit_code == 0:
+        return "done"
+    return "running"
+
+
+def discover_bg_tasks(tmp_root=None, projects_root=None,
+                      window_sec=ACTIVE_WINDOW_SEC, now=None):
+    """Censo de tareas BACKGROUND (Bash run_in_background=true) EN DISCO.
+
+    Una tarea es un fichero <base>/<cwd-encoded>/<session-id>/tasks/<taskid>.output
+    (ver tests/data/README-task-format.md). El censo son los .output que
+    EXISTEN -- igual que _agent_ids_on_disk()/subagent_agent_files() son el
+    censo de agentes vivos, nunca un journal -- así que una tarea corriendo
+    (sin notificación todavía) aparece igual que una terminada.
+
+    Por cada .output se:
+      1. statea (tamaño + mtime) SIN leer el contenido -- el tail es trabajo
+         de otra tarea, lazy y clipeado.
+      2. cruza <cwd-encoded>/<session-id> con
+         session_task_info(parent_session_path(projects_root, cwd, session))
+         para status/exit/command -- None en cualquier campo si la tarea no
+         tiene notificación o la sesión padre no se puede leer (nunca lanza,
+         ver session_task_info/_scan_task_notifications_and_bash).
+
+    `window_sec` se acepta por SIMETRÍA con discover_active()/
+    discover_subagent_sessions() (paridad de firma para quien orqueste las
+    tres fuentes) pero HOY no filtra nada: una tarea corriendo sin
+    notificación no tiene forma honesta de "expirar" -- su .output puede
+    llevar horas sin crecer y seguir corriendo dentro de una única llamada
+    larga, exactamente el mismo límite conocido que ya vive en
+    ACTIVE_WINDOW_SEC/AGENT_SILENT_SEC.
+
+    Cada dict lleva 'activity': el mtime del .output pasado por la MISMA
+    guardia de reloj futuro que el resto del inspector (_newest_clock,
+    FUTURE_GRACE_SEC) -- en la MISMA forma que un modelo de run/sesión, así
+    que Tasks 13/14 lo leen con los mismos accesores (live_activity_of()/
+    live_activity_age_s()), nunca un mtime pintado a pelo.
+
+    Nunca lanza: base inexistente o sin permiso -> []; un .output que
+    desaparece entre el glob y el stat (carrera) se salta, no aborta el resto.
+    """
+    now = time.time() if now is None else now
+    proot = DEFAULT_ROOT if projects_root is None else projects_root
+    out = []
+    seen_paths = set()
+    for base in _bg_tmp_bases(tmp_root):
+        pattern = os.path.join(base, "*", "*", "tasks", "*.output")
+        try:
+            paths = glob.glob(pattern)
+        except OSError:
+            continue
+        for path in paths:
+            key = os.path.normcase(os.path.normpath(path))
+            if key in seen_paths:
+                continue
+            seen_paths.add(key)
+            base_name = os.path.basename(path)
+            if not base_name.endswith(".output"):
+                continue
+            task_id = base_name[:-len(".output")]
+            if not task_id:
+                continue
+            tasks_dir = os.path.dirname(path)
+            session_dir = os.path.dirname(tasks_dir)
+            cwd_dir = os.path.dirname(session_dir)
+            session = os.path.basename(session_dir)
+            cwd = os.path.basename(cwd_dir)
+            try:
+                st = os.stat(path)
+            except OSError:
+                continue  # desapareció entre el glob y el stat: se salta
+            act = _newest_clock((st.st_mtime,), now)
+            parent_path = parent_session_path(proot, cwd, session)
+            info = session_task_info(parent_path).get(task_id)
+            out.append({
+                "kind": "task",
+                "taskid": task_id,
+                "cwd": cwd,
+                "session": session,
+                "path": path,
+                "sizeBytes": st.st_size,
+                "activity": act if act is not None else 0.0,
+                "command": info.get("command") if info else None,
+                "status": info.get("status") if info else None,
+                "exit": info.get("exit") if info else None,
+                "state": _bg_task_state(info),
+            })
+    out.sort(key=lambda t: (-live_activity_of(t), str(t.get("taskid"))))
+    return out
 
 
 def agent_silence_s(det, now=None):

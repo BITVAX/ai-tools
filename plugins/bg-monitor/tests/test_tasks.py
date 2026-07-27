@@ -13,14 +13,26 @@ Contrato elegido para "running" (sin notificación): la tarea NO aparece en el
 dict devuelto -- igual que session_tool_results() no lista un toolUseId sin
 resolver. "Ausente" == sigue corriendo o no existe; la distinción entre esos
 dos casos (mirar si el .output existe) es trabajo de la tarea 12, no de ésta.
+
+Tarea 12 (discover_bg_tasks, más abajo): censa los .output EN DISCO --
+running == ".output existe, sin notificación"-- y cruza cada uno con
+session_task_info() de su sesión padre para status/exit/command. El riesgo
+central es cross-platform: nada de os.getuid() sin guardia hasattr(), nada de
+'/tmp/claude-1000' a fuego, todo vía os.path y descubrimiento por glob de
+'claude-*' bajo tempfile.gettempdir().
 """
 import os
+import re
 import tempfile
 import unittest
+import unittest.mock
 
 import fixtures
 
 ws = fixtures.load_web().ws
+BG_MONITOR_SRC = fixtures.WEB_PATH  # bg-web.py; el .py real está al lado
+BG_MONITOR_PATH = os.path.join(os.path.dirname(BG_MONITOR_SRC),
+                               "bg-monitor.py")
 
 
 class TaskTreeCase(unittest.TestCase):
@@ -131,6 +143,211 @@ class TestOddNotifications(unittest.TestCase):
         # defensivo: no lanza, y el status crudo sobrevive en vez de un
         # crash o un valor inventado.
         self.assertEqual(got["tweird1"]["status"], "frobnicated")
+
+
+# --- tarea 12: discover_bg_tasks() -- censo cross-platform ------------------
+class TaskDiscoveryCase(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.tmproot = tempfile.TemporaryDirectory()
+        self.root = fixtures.build_tree(self.tmp.name, self.tmproot.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+        self.tmproot.cleanup()
+
+    def by_id(self, tasks, task_id):
+        return next(t for t in tasks if t["taskid"] == task_id)
+
+
+class TestDiscoverBgTasksFixtures(TaskDiscoveryCase):
+    """Las tres tareas de build_tree(), con tmp_root EXPLÍCITO (no depende
+    de auto-discovery -- eso lo cubre TestAutoDiscovery aparte)."""
+
+    def discover(self):
+        return ws.discover_bg_tasks(tmp_root=self.tmproot.name,
+                                    projects_root=self.root)
+
+    def test_done_task(self):
+        t = self.by_id(self.discover(), fixtures.TASK_DONE_ID)
+        self.assertEqual(t["kind"], "task")
+        self.assertEqual(t["cwd"], fixtures.CWD_ENC)
+        self.assertEqual(t["session"], fixtures.TASK_SESSION)
+        self.assertEqual(t["command"], fixtures.TASK_DONE_CMD)
+        self.assertEqual(t["status"], "done")
+        self.assertEqual(t["exit"], 0)
+        self.assertEqual(t["state"], "done")
+        self.assertGreater(t["sizeBytes"], 0)
+        self.assertTrue(os.path.isfile(t["path"]))
+
+    def test_failed_task(self):
+        t = self.by_id(self.discover(), fixtures.TASK_FAILED_ID)
+        self.assertEqual(t["command"], fixtures.TASK_FAILED_CMD)
+        self.assertEqual(t["status"], "failed")
+        self.assertEqual(t["exit"], 1)
+        self.assertEqual(t["state"], "failed")
+
+    def test_running_task_no_notification(self):
+        t = self.by_id(self.discover(), fixtures.TASK_RUNNING_ID)
+        self.assertIsNone(t["command"])
+        self.assertIsNone(t["status"])
+        self.assertIsNone(t["exit"])
+        self.assertEqual(t["state"], "running")
+
+    def test_activity_is_readable_through_the_accessors(self):
+        # activity va en la misma forma que runs/sesiones vivas: se lee por
+        # los accesores del inspector, nunca un mtime a pelo.
+        t = self.by_id(self.discover(), fixtures.TASK_DONE_ID)
+        self.assertIsNotNone(ws.live_activity_of(t))
+        self.assertIsNotNone(ws.live_activity_age_s(t))
+
+    def test_exactly_three_fixture_tasks_discovered(self):
+        ids = {t["taskid"] for t in self.discover()}
+        self.assertEqual(ids, {fixtures.TASK_DONE_ID, fixtures.TASK_FAILED_ID,
+                               fixtures.TASK_RUNNING_ID})
+
+
+class TestDiscoverBgTasksMissingParent(TaskDiscoveryCase):
+    """Un .output cuya sesión padre NO existe en absoluto bajo projects_root:
+    la tarea sigue apareciendo -- id + mtime, status None, running, sin
+    lanzar -- exactamente el mismo criterio defensivo que
+    session_task_info() ya aplica a un parent inexistente."""
+
+    def test_orphan_task_still_appears(self):
+        orphan_id = "torphan1"
+        path = fixtures.task_output_path(self.tmproot.name, orphan_id,
+                                         session="sess-no-parent-at-all")
+        fixtures._w(path, "salida huerfana\n")
+        tasks = ws.discover_bg_tasks(tmp_root=self.tmproot.name,
+                                     projects_root=self.root)
+        t = self.by_id(tasks, orphan_id)
+        self.assertEqual(t["session"], "sess-no-parent-at-all")
+        self.assertIsNone(t["command"])
+        self.assertIsNone(t["status"])
+        self.assertIsNone(t["exit"])
+        self.assertEqual(t["state"], "running")
+        self.assertIsNotNone(t["activity"])
+
+
+class TestDiscoverBgTasksAutoDiscovery(unittest.TestCase):
+    """tmp_root=None: descubre la base 'claude-*' por glob bajo
+    tempfile.gettempdir() -- SIN construir un uid, SIN hardcodear
+    /tmp/claude-1000. Se simula parcheando tempfile.gettempdir()."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.fake_tmpdir = tempfile.TemporaryDirectory()
+        # base real que un usuario tendría: <tempdir>/claude-<algo>
+        self.base = os.path.join(self.fake_tmpdir.name, "claude-9999")
+        os.makedirs(self.base)
+        self.root = fixtures.build_tree(self.tmp.name, self.base)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+        self.fake_tmpdir.cleanup()
+
+    def test_auto_discovery_finds_fixture_tasks(self):
+        # ASSERT superset, no igualdad: '/tmp' es candidato EXTRA fijo en
+        # POSIX (a propósito, ver _bg_tmp_bases) y esta misma máquina de
+        # desarrollo tiene su propio /tmp/claude-<uid> real con tareas del
+        # usuario -- la igualdad exacta haría el test frágil ante el estado
+        # de la máquina que lo corre, no ante el código bajo prueba.
+        with unittest.mock.patch.object(ws.tempfile, "gettempdir",
+                                        return_value=self.fake_tmpdir.name):
+            tasks = ws.discover_bg_tasks(projects_root=self.root)
+        ids = {t["taskid"] for t in tasks}
+        self.assertTrue(
+            {fixtures.TASK_DONE_ID, fixtures.TASK_FAILED_ID,
+             fixtures.TASK_RUNNING_ID}.issubset(ids))
+        fixture_tasks = [t for t in tasks if t["taskid"] in
+                         (fixtures.TASK_DONE_ID, fixtures.TASK_FAILED_ID,
+                          fixtures.TASK_RUNNING_ID)]
+        self.assertTrue(all(t["cwd"] == fixtures.CWD_ENC
+                            for t in fixture_tasks))
+
+
+class TestDiscoverBgTasksNonexistentTmpRoot(unittest.TestCase):
+    def test_nonexistent_tmp_root_is_empty_list(self):
+        self.assertEqual(
+            ws.discover_bg_tasks(tmp_root="/no/such/dir/at/all-98765",
+                                 projects_root="/no/such/root-98765"),
+            [])
+
+    def test_nonexistent_projects_root_alone_does_not_crash(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+                tempfile.TemporaryDirectory() as tmproot:
+            root = fixtures.build_tree(tmp, tmproot)
+            tasks = ws.discover_bg_tasks(
+                tmp_root=tmproot, projects_root="/no/such/root-98765")
+            # las 3 tareas siguen en disco -- sólo su enriquecimiento falta
+            self.assertEqual(len(tasks), 3)
+            self.assertTrue(all(t["command"] is None for t in tasks))
+
+
+class TestDiscoverBgTasksWindowsSimulation(TaskDiscoveryCase):
+    """Simula Windows borrando os.getuid del módulo os: discover_bg_tasks()
+    nunca debería tocarlo (el enfoque es glob 'claude-*', no construir un
+    uid), así que el resultado tiene que ser IDÉNTICO con o sin el atributo."""
+
+    def test_discovery_unaffected_by_missing_getuid(self):
+        had_getuid = hasattr(os, "getuid")
+        saved = getattr(os, "getuid", None)
+        if had_getuid:
+            del os.getuid
+        try:
+            tasks = ws.discover_bg_tasks(tmp_root=self.tmproot.name,
+                                         projects_root=self.root)
+        finally:
+            if had_getuid:
+                os.getuid = saved
+        ids = {t["taskid"] for t in tasks}
+        self.assertEqual(ids, {fixtures.TASK_DONE_ID, fixtures.TASK_FAILED_ID,
+                               fixtures.TASK_RUNNING_ID})
+
+
+class TestFlatItems(TaskDiscoveryCase):
+    """flat_items(): SIBLING de flat_agents() (no un reemplazo -- ver su
+    docstring) que además une las tareas background de discover_bg_tasks().
+    build_tree(root, tmproot) YA deja agentes (workflow/subagent) bajo root
+    Y tareas bajo tmproot, así que un solo árbol sirve para las dos mitades."""
+
+    def test_includes_both_agents_and_tasks(self):
+        items = ws.flat_items(self.root, tmp_root=self.tmproot.name)
+        kinds = {e["kind"] for e in items}
+        self.assertIn("workflow", kinds)
+        self.assertIn("subagent", kinds)
+        self.assertIn("task", kinds)
+
+    def test_task_entries_have_taskid_and_readable_activity(self):
+        items = ws.flat_items(self.root, tmp_root=self.tmproot.name)
+        task_entries = [e for e in items if e["kind"] == "task"]
+        ids = {e["taskid"] for e in task_entries}
+        self.assertEqual(ids, {fixtures.TASK_DONE_ID, fixtures.TASK_FAILED_ID,
+                               fixtures.TASK_RUNNING_ID})
+        for e in task_entries:
+            self.assertIsNotNone(ws.live_activity_of(e))
+
+    def test_flat_agents_itself_is_unchanged(self):
+        # flat_items no es un reemplazo: flat_agents() sigue devolviendo
+        # SOLO agentes, sin 'task' colado.
+        agents_only = ws.flat_agents(self.root)
+        self.assertNotIn("task", {e["kind"] for e in agents_only})
+
+
+class TestNoUnguardedGetuid(unittest.TestCase):
+    """Guarda estática: cualquier 'os.getuid' en bg-monitor.py tiene que
+    aparecer en una línea que también mencione 'hasattr(os'. Hoy no se usa en
+    absoluto (el discovery es por glob), así que esto pasa con 0 apariciones
+    -- pero blinda contra que alguien lo cuele sin guardia mañana."""
+
+    def test_every_os_getuid_is_hasattr_guarded(self):
+        with open(BG_MONITOR_PATH, "r", encoding="utf-8") as fh:
+            for lineno, line in enumerate(fh, 1):
+                if "os.getuid(" in line:
+                    self.assertIn(
+                        "hasattr(os", line,
+                        "os.getuid() sin guardia hasattr(os, 'getuid') en "
+                        "bg-monitor.py:%d: %r" % (lineno, line))
 
 
 if __name__ == "__main__":
