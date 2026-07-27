@@ -160,5 +160,105 @@ class TestSubagentFixtureShape(SubagentTreeCase):
         self.assertTrue(os.path.isfile(p))
 
 
+class TestSubagentAgentFiles(SubagentTreeCase):
+    """subagent_agent_files(): los tres transcripts puros, nunca el de
+    subagents/workflows/<runId>/ (Task tool con Workflow, no Agent/Task)."""
+
+    def test_lists_the_three_pure_transcripts(self):
+        se = os.path.join(self.root, fixtures.CWD_ENC, fixtures.SUB_SESSION)
+        got = {os.path.basename(p) for p in ws.subagent_agent_files(se)}
+        self.assertEqual(got, {
+            "agent-%s.jsonl" % fixtures.SUB_DONE_AGENT,
+            "agent-%s.jsonl" % fixtures.SUB_RUNNING_AGENT,
+            "agent-%s.jsonl" % fixtures.SUB_SILENT_AGENT,
+        })
+
+    def test_excludes_the_workflow_subtree(self):
+        se = os.path.join(self.root, fixtures.CWD_ENC, fixtures.SUB_SESSION)
+        got = ws.subagent_agent_files(se)
+        self.assertTrue(
+            all(fixtures.SUB_WF_AGENT_ID not in p for p in got))
+
+    def test_session_with_no_subagents_dir_is_empty(self):
+        se = os.path.join(self.root, fixtures.CWD_ENC, "no-such-session")
+        self.assertEqual(ws.subagent_agent_files(se), [])
+
+
+class TestDiscoverSubagentSessions(SubagentTreeCase):
+    """discover_subagent_sessions(): censo agrupado por sesión, análogo de
+    discover_active() pero para subagentes PUROS (Agent/Task tool)."""
+
+    def _session(self):
+        sessions = ws.discover_subagent_sessions(self.root)
+        hits = [s for s in sessions if s["session"] == fixtures.SUB_SESSION]
+        self.assertEqual(len(hits), 1,
+                          "esperaba exactamente 1 sesión %r, encontró %r" %
+                          (fixtures.SUB_SESSION, [s["session"] for s in sessions]))
+        return hits[0]
+
+    def test_session_census_splits_states(self):
+        s = self._session()
+        self.assertEqual(len(s["done"]), 1)
+        self.assertEqual(len(s["running"]), 1)
+        self.assertEqual(len(s["silent"]), 1)
+
+    def test_excludes_workflow_agents(self):
+        s = self._session()
+        ids = {a["agentId"] for a in s["agents"]}
+        self.assertNotIn(fixtures.SUB_WF_AGENT_ID, ids)
+        self.assertEqual(len(s["agents"]), 3)
+
+    def test_shape_has_the_expected_top_level_keys(self):
+        s = self._session()
+        self.assertEqual(s["kind"], "subagent-session")
+        self.assertEqual(s["cwd"], fixtures.CWD_ENC)
+        self.assertEqual(s["session"], fixtures.SUB_SESSION)
+        for key in ("path", "agents", "running", "silent", "done",
+                    "activity", "elapsedS"):
+            self.assertIn(key, s)
+
+    def test_done_agent_is_marked_done_by_tooluseid_membership(self):
+        s = self._session()
+        self.assertIn(fixtures.SUB_DONE_AGENT, s["done"])
+        self.assertNotIn(fixtures.SUB_DONE_AGENT, s["running"])
+        self.assertNotIn(fixtures.SUB_DONE_AGENT, s["silent"])
+
+    def test_silent_agent_is_not_running(self):
+        s = self._session()
+        self.assertIn(fixtures.SUB_SILENT_AGENT, s["silent"])
+        self.assertNotIn(fixtures.SUB_SILENT_AGENT, s["running"])
+
+    def test_description_from_meta_is_the_label(self):
+        s = self._session()
+        by_id = {a["agentId"]: a for a in s["agents"]}
+        self.assertEqual(by_id[fixtures.SUB_DONE_AGENT]["label"],
+                          "busca campos")
+        self.assertEqual(by_id[fixtures.SUB_RUNNING_AGENT]["label"],
+                          "en marcha")
+        self.assertEqual(by_id[fixtures.SUB_SILENT_AGENT]["label"],
+                          "sin noticias")
+
+    def test_order_is_stable_across_two_consecutive_calls(self):
+        s1 = self._session()
+        s2 = self._session()
+        order1 = [a["agentId"] for a in s1["agents"]]
+        order2 = [a["agentId"] for a in s2["agents"]]
+        self.assertEqual(order1, order2)
+
+    def test_order_is_by_first_timestamp_then_agentid(self):
+        s = self._session()
+        order = [a["agentId"] for a in s["agents"]]
+        # todos los transcripts de fixtures comparten el mismo primer
+        # timestamp (TS.format(0)): con empate, desempata por agentId.
+        self.assertEqual(order, sorted(order))
+
+    def test_a_session_with_zero_pure_subagents_is_absent(self):
+        sessions = ws.discover_subagent_sessions(self.root)
+        # sess-bbb / sess-aaa sólo tienen agentes bajo subagents/workflows/:
+        # no deben aparecer en el censo de subagentes puros.
+        self.assertNotIn("sess-bbb", [s["session"] for s in sessions])
+        self.assertNotIn("sess-aaa", [s["session"] for s in sessions])
+
+
 if __name__ == "__main__":
     unittest.main()

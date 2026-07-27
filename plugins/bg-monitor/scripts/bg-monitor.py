@@ -423,6 +423,21 @@ def session_tool_results(path):
                           lambda: _scan_tool_results(path))
 
 
+def subagent_agent_files(session_dir):
+    """Transcripts agent-*.jsonl de los subagentes PUROS de una sesión.
+
+    Glob DIRECTO sobre <session_dir>/subagents/agent-*.jsonl: no baja a
+    subagents/workflows/<runId>/, que es donde viven los agentes lanzados con
+    la tool Workflow (esos los censa discover_active()/_live_model(), no
+    esto — un subagente puro no tiene journal ni 'result' propio). El patrón
+    ya no matchea esa ruta por tener un nivel de más, pero se filtra también
+    por 'workflows'+os.sep de forma explícita: cinturón y tirantes por si el
+    patrón cambia algún día a uno recursivo."""
+    pattern = os.path.join(session_dir, "subagents", "agent-*.jsonl")
+    marker = os.sep + "workflows" + os.sep
+    return [p for p in glob.glob(pattern) if marker not in p]
+
+
 def discover(root):
     """Devuelve lista de (journal_dict, journal_path) ordenada por inicio desc.
 
@@ -668,6 +683,143 @@ def discover_active(root, window_sec=ACTIVE_WINDOW_SEC):
         if model:
             out.append(model)
     out.sort(key=live_activity_of, reverse=True)
+    return out
+
+
+def discover_subagent_sessions(root, window_sec=ACTIVE_WINDOW_SEC):
+    """Censo de sesiones con subagentes PUROS en marcha — el análogo de
+    discover_active()/_live_model() para agentes lanzados con la tool
+    Agent/Task (sin Workflow), agrupados por sesión.
+
+    Mismo criterio que discover_active(): el censo son los transcripts en
+    disco (subagent_agent_files), nunca un journal — un subagente puro no
+    tiene ninguno. 'done' sale de session_tool_results() (¿su toolUseId tiene
+    tool_result en el jsonl de la sesión padre?); 'silent'/'running' salen
+    del mismo reloj de silencio que un agente de workflow
+    (agent_silence_s/live_agent_state, AGENT_SILENT_SEC). Una sesión sin
+    escritura observable en los últimos window_sec queda fuera, igual que un
+    run de workflow inactivo cae de discover_active().
+
+    Orden de sesiones: más actividad primero, empate por (cwd, session) para
+    que sea estable. Orden de agentes DENTRO de una sesión: por el primer
+    timestamp de su transcript, empate por agentId — mismo criterio que
+    _live_model(), estable entre llamadas consecutivas.
+    """
+    now = time.time()
+    by_session = {}
+    pattern = os.path.join(root, "*", "*", "subagents", "agent-*.jsonl")
+    marker = os.sep + "workflows" + os.sep
+    for p in glob.glob(pattern):
+        if marker in p:
+            continue
+        sub_dir = os.path.dirname(p)
+        session_dir = os.path.dirname(sub_dir)
+        by_session.setdefault(session_dir, []).append(p)
+
+    out = []
+    for session_dir in sorted(by_session):
+        files = by_session[session_dir]
+        cwd = os.path.basename(os.path.dirname(session_dir))
+        session_id = os.path.basename(session_dir)
+        sub_dir = os.path.join(session_dir, "subagents")
+
+        aids = []
+        for p in files:
+            base = os.path.basename(p)
+            aid = base[len("agent-"):-len(".jsonl")]
+            if aid:
+                aids.append(aid)
+        if not aids:
+            continue
+
+        metas = {}
+        for aid in aids:
+            meta_path = os.path.join(sub_dir, "agent-%s.meta.json" % aid)
+            m = read_json_retry(meta_path)
+            metas[aid] = m if isinstance(m, dict) else {}
+
+        parent_path = parent_session_path(root, cwd, session_id)
+        finished_ids = session_tool_results(parent_path)
+        done_map = {}
+        for aid in aids:
+            tuid = metas[aid].get("toolUseId")
+            if isinstance(tuid, str) and tuid in finished_ids:
+                done_map[aid] = True
+
+        # sin 'result' propio (no hay journal): _live_agent_detail sólo lo usa
+        # para rellenar det['result'], que aquí no aplica.
+        details = {aid: _live_agent_detail(sub_dir, aid, None) for aid in aids}
+
+        def _order_key(aid, _details=details):
+            try:
+                ts = float(_details.get(aid, {}).get("start_ts"))
+            except (TypeError, ValueError):
+                ts = None
+            if ts and ts > 0:
+                return (0, ts, aid)
+            return (1, 0.0, aid)
+
+        order = sorted(aids, key=_order_key)
+
+        running, silent, done_ids = [], [], []
+        for aid in order:
+            det = details[aid]
+            det["silence_s"] = agent_silence_s(det, now)
+            state = live_agent_state(aid, done_map, det, now)
+            if state == "done":
+                done_ids.append(aid)
+            elif state == "silent":
+                silent.append(aid)
+            else:
+                running.append(aid)
+
+        fs_activity = _fs_activity(sub_dir, now)
+        activity = _live_activity(0, fs_activity, details, now)
+        if not activity or now - activity > window_sec:
+            continue  # nada escrito en la ventana: la sesión no está "activa"
+
+        starts = [details[a].get("start_ts") for a in aids
+                  if isinstance(details[a].get("start_ts"), (int, float))]
+        elapsed_s = int(now - min(starts)) if starts else None
+
+        done_set = set(done_ids)
+        silent_set = set(silent)
+        agents = []
+        for i, aid in enumerate(order, 1):
+            det = details[aid]
+            meta = metas.get(aid) or {}
+            lt = det.get("last_tool")
+            state = ("done" if aid in done_set
+                     else "silent" if aid in silent_set else "running")
+            desc = meta.get("description")
+            label = desc if isinstance(desc, str) and desc.strip() else None
+            agents.append({
+                "index": i, "agentId": aid, "state": state, "bucket": state,
+                "label": label, "agentType": det.get("type"),
+                "role": det.get("role"), "promptPreview": det.get("prompt"),
+                "tokens": det.get("tokens") or 0,
+                "toolCalls": det.get("calls") or 0,
+                "lastToolName": lt[0] if lt else None,
+                "lastToolSummary": lt[1] if lt else None,
+                "toolUseId": meta.get("toolUseId"),
+                "spawnDepth": meta.get("spawnDepth"),
+                "activeForS": (int(now - det["start_ts"])
+                               if state == "running" and det.get("start_ts")
+                               else None),
+                "silentForS": det.get("silence_s") if state == "silent"
+                              else None,
+            })
+
+        out.append({
+            "kind": "subagent-session",
+            "cwd": cwd, "session": session_id, "path": sub_dir,
+            "agents": agents,
+            "running": running, "silent": silent, "done": done_ids,
+            "order": order, "details": details,
+            "activity": activity, "elapsedS": elapsed_s,
+        })
+
+    out.sort(key=lambda s: (-s["activity"], s["cwd"], s["session"]))
     return out
 
 
