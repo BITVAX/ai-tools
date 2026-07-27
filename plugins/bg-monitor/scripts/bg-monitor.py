@@ -1558,6 +1558,38 @@ def print_subagent_sessions_text(sessions):
         print()
 
 
+def print_active_all_md(models, sessions):
+    """Vista viva por defecto: runs de workflow + sesiones de subagentes
+    puros, cada censo por su propio discover_*() pero unificados en UNA sola
+    vista — sección de workflows y, debajo, sección de sesiones. Sin
+    especial-casear el mezclado por-agente: cada renderer ya sabe pintar su
+    censo (print_active_md / print_subagent_sessions_md), así que esto es
+    sólo orquestación.
+
+    El mensaje de "nada activo" es el MISMO texto de siempre
+    (print_active_md con models=[]): si NINGUNO de los dos censos tiene nada,
+    delegar en él en vez de escribir un mensaje nuevo es lo que garantiza que
+    el caso "nada vivo" no cambia de una palabra."""
+    if not models and not sessions:
+        print_active_md(models)
+        return
+    if models:
+        print_active_md(models)
+    if sessions:
+        print_subagent_sessions_md(sessions)
+
+
+def print_active_all_text(models, sessions):
+    """Igual que print_active_all_md pero en texto plano — ver ahí."""
+    if not models and not sessions:
+        print_active_text(models)
+        return
+    if models:
+        print_active_text(models)
+    if sessions:
+        print_subagent_sessions_text(sessions)
+
+
 def print_agents_md(flat):
     if not flat:
         print("_No hay ningún agente activo ahora mismo (ni de workflow ni "
@@ -2242,6 +2274,7 @@ def live_model_to_dict(m, now=None):
             "silentForS": det.get("silence_s") if state == "silent" else None,
         })
     return {
+        "kind": "workflow-run",
         "runId": m.get("runId"), "workflowName": m.get("name"),
         "status": "running", "live": True,
         "startTime": None, "durationMs": None,
@@ -3011,9 +3044,16 @@ def main():
         # corre AHORA, censado por los transcripts de cada run vivo. Antes
         # aquí se filtraban los journals FINALES por status=='running', que
         # son justo los runs que ya no están vivos.
+        # Y desde la tarea 8, "lo que corre ahora" también incluye las
+        # sesiones de subagentes puros — el mismo censo que ya se pinta en
+        # markdown/texto, ahora también aquí. 'kind' distingue cada entrada
+        # ('workflow-run' vs 'subagent-session') en la lista plana.
         print(json.dumps(
             [live_model_to_dict(m)
-             for m in discover_active(args.root, args.active_window)],
+             for m in discover_active(args.root, args.active_window)]
+            + [subagent_session_to_dict(s)
+               for s in discover_subagent_sessions(args.root,
+                                                    args.active_window)],
             ensure_ascii=False, indent=2))
         return
 
@@ -3024,8 +3064,10 @@ def main():
         return
 
     # Por defecto (y con --active): SOLO lo que corre AHORA mismo, en vivo
-    # (reconstruido desde journal.jsonl). El histórico de runs terminados
-    # queda detrás de --all / --list / --run. Sin run activo -> una línea.
+    # (reconstruido desde journal.jsonl y, desde la tarea 8, también desde
+    # las sesiones de subagentes puros — el mismo censo que --subagents).
+    # El histórico de runs terminados queda detrás de --all / --list / --run.
+    # Sin nada activo -> una línea.
     # args.agent/args.subagents/args.session/args.agents están en la lista
     # aunque sus ramas de arriba siempre hagan return: el fallo que esto
     # arregla fue justo un modo que no aparecía aquí y caía sin ruido en la
@@ -3033,7 +3075,9 @@ def main():
     if not (args.all or args.list or args.run or args.json or args.agent
             or args.subagents or args.session or args.agents):
         active = discover_active(args.root, args.active_window)
-        (print_active_md if args.markdown else print_active_text)(active)
+        sessions = discover_subagent_sessions(args.root, args.active_window)
+        (print_active_all_md if args.markdown
+         else print_active_all_text)(active, sessions)
         return
 
     if args.list:

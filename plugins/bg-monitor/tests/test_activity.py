@@ -13,7 +13,9 @@ parseados) y las dos redes que la hacen segura: un reloj adelantado no
 inmortaliza un run, y un scandir que falla no lo borra.
 """
 import io
+import json
 import os
+import sys
 import tempfile
 import time
 import unittest
@@ -319,6 +321,114 @@ class TestLivePrinters(TreeTestCase):
                                    "mtime": 0, "activity": 0, "order": [],
                                    "done": {}, "running": [], "details": {}}])
         self.assertIn("últ. act. —", buf.getvalue())
+
+
+def run_cli(*argv):
+    buf = io.StringIO()
+    old, code = sys.argv, 0
+    sys.argv = ["bg-monitor.py"] + list(argv)
+    try:
+        with redirect_stdout(buf):
+            ws.main()
+    except SystemExit as exc:
+        code = exc.code if isinstance(exc.code, int) else 1
+    finally:
+        sys.argv = old
+    return buf.getvalue(), code
+
+
+class TestLiveViewIncludesSubagentSessions(unittest.TestCase):
+    """La vista viva por defecto (sin flag, `--active`) tiene que enseñar
+    TAMBIÉN las sesiones de subagentes puros (Agent/Task tool sin Workflow),
+    no sólo los runs de workflow — build_tree() ya trae una sesión viva
+    (fixtures.SUB_SESSION) separada del run vivo wf_live01, así que el
+    fixture por sí solo basta para distinguir "sólo workflows" de "workflows
+    + sesiones"."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = fixtures.build_tree(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def cli(self, *argv):
+        return run_cli("--root", self.root, *argv)
+
+    def sub_transcripts(self):
+        sub = os.path.join(self.root, PROJ, fixtures.SUB_SESSION, "subagents")
+        return [os.path.join(sub, n) for n in os.listdir(sub)
+                if n.startswith("agent-") and n.endswith(".jsonl")]
+
+    def sub_metas(self):
+        sub = os.path.join(self.root, PROJ, fixtures.SUB_SESSION, "subagents")
+        return [os.path.join(sub, n) for n in os.listdir(sub)
+                if n.endswith(".meta.json")]
+
+    def age_out_the_session(self):
+        # empuja el ÚNICO reloj de la sesión (mtime de sus transcripts, los
+        # timestamps EN el fixture ya son viejos de por sí) más allá de la
+        # ventana activa: eso es "todos los agentes done/aged out" desde el
+        # punto de vista del censo — discover_subagent_sessions() la excluye.
+        fixtures.age_files(WINDOW + 300,
+                           *(self.sub_transcripts() + self.sub_metas()))
+
+    def test_markdown_lists_the_live_subagent_session(self):
+        out, code = self.cli("--markdown")
+        self.assertEqual(code, 0)
+        self.assertIn("wf_live01", out)                 # el run sigue ahí
+        self.assertIn(fixtures.SUB_SESSION, out)         # y la sesión también
+        self.assertIn(fixtures.SUB_RUNNING_AGENT[:15], out)
+
+    def test_terminal_lists_the_live_subagent_session(self):
+        out, code = self.cli()
+        self.assertEqual(code, 0)
+        self.assertIn("wf_live01", out)
+        self.assertIn(fixtures.SUB_SESSION, out)
+        self.assertIn(fixtures.SUB_RUNNING_AGENT[:15], out)
+
+    def test_json_active_includes_the_subagent_session(self):
+        out, code = self.cli("--json", "--active")
+        self.assertEqual(code, 0)
+        data = json.loads(out)
+        kinds = {d.get("kind") for d in data}
+        self.assertIn("subagent-session", kinds)
+        sess = next(d for d in data if d.get("kind") == "subagent-session")
+        self.assertEqual(sess["session"], fixtures.SUB_SESSION)
+        runs = [d for d in data if d.get("runId") == "wf_live01"]
+        self.assertEqual(len(runs), 1)
+
+    def test_aged_out_session_does_not_appear(self):
+        self.age_out_the_session()
+        out, code = self.cli("--markdown")
+        self.assertEqual(code, 0)
+        self.assertNotIn(fixtures.SUB_SESSION, out)
+        self.assertIn("wf_live01", out)                  # el run sigue vivo
+
+    def test_aged_out_session_absent_from_json_active(self):
+        self.age_out_the_session()
+        out, code = self.cli("--json", "--active")
+        data = json.loads(out)
+        kinds = {d.get("kind") for d in data}
+        self.assertNotIn("subagent-session", kinds)
+
+    def test_nothing_live_is_still_the_single_line_message(self):
+        # envejece TODO: el run de workflow y la sesión de subagentes
+        live = live_dir(self.root)
+        journal = os.path.join(live, "journal.jsonl")
+        transcripts = [os.path.join(live, n) for n in os.listdir(live)
+                       if n.startswith("agent-") and n.endswith(".jsonl")]
+        self.age_out_the_session()
+        fixtures.age_files(WINDOW + 300, journal, *transcripts)
+        out, code = self.cli("--markdown")
+        self.assertEqual(code, 0)
+        self.assertIn("No hay ningún workflow activo ahora mismo.", out)
+        # una sola línea de contenido (más el salto que trae el propio texto)
+        self.assertNotIn(fixtures.SUB_SESSION, out)
+        self.assertNotIn("wf_live01", out)
+
+        out_txt, _ = self.cli()
+        self.assertIn("No hay ningún workflow activo ahora mismo.", out_txt)
 
 
 class TestApiDoesNotLieAboutActivity(unittest.TestCase):
