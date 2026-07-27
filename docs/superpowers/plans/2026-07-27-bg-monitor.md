@@ -440,3 +440,36 @@ PY
 - **Spec coverage:** three sources → Phases 0/1/2; both visions → 5+6 (grouped+flat) reused for tasks in 12; web superset → 9+14; read-only scope → no kill task in plan (phase 4 explicitly out); rename/replace → Phase 0 + 15; ports → Global Constraints + 1.
 - **Placeholder scan:** the two investigation tasks (10, and the deferred fixture in 3→4) are *deliberate* empirical steps that produce concrete artifacts, not "TODO"s; all code steps carry real signatures/logic. No "add error handling" hand-waves — the defensive contract is in Global Constraints and each reader spells out `errors="replace"` + `except (OSError, ValueError)`.
 - **Type consistency:** `session_tool_results`/`session_task_info` return `set`/`dict`; `discover_subagent_sessions`/`discover_bg_tasks` return `list[dict]` with a `kind` tag; `flat_*` unions them; done-detection is `toolUseId in session_tool_results(parent)` throughout. The flat-list function name is decided in 12 (unify on one) — callers updated there.
+
+---
+
+## Phase 2b/3 additions (user-requested mid-run: plugin-settings + skill)
+
+### Task 16: plugin-settings — `.claude/bg-monitor.local.md`
+
+**Files:**
+- Modify: `plugins/bg-monitor/scripts/bg-monitor.py` (add `load_settings()`, wire defaults), `plugins/bg-monitor/scripts/bg-web.py` (port/window from settings), `.gitignore` (repo root), `plugins/bg-monitor/README.md`
+- Test: `plugins/bg-monitor/tests/test_settings.py` (create)
+
+**Interfaces:**
+- Produces: `load_settings(cwd=None) -> dict` — reads `<cwd or os.getcwd()>/.claude/bg-monitor.local.md`, parses its YAML frontmatter with a tiny **pure-stdlib** line parser (NO `import yaml`), returns `{port, active_window_sec, agent_silent_sec, tmp_root}` with any missing/malformed field falling back to the built-in default (`DEFAULT_PORT` 8378 / `ACTIVE_WINDOW_SEC` 1800 / `AGENT_SILENT_SEC` 600 / `None`). Never raises (missing file → all defaults; unreadable/odd → defaults + keep going). `tmp_root` with `..` path-traversal is rejected (fall back to default).
+
+**Precedence (hard rule):** explicit CLI arg > settings file value > built-in default. The CLI flags (`--active-window`, `--tmp-root`, and a new `--port` passthrough on the web) keep working and OVERRIDE the settings file; the settings file only supplies the default when the flag is absent.
+
+- [ ] **Step 1 (TDD):** write `test_settings.py` FIRST: file absent → all defaults; a well-formed file sets each field; a malformed/partial file → defaults for the bad fields, good ones honored; `tmp_root: ../evil` → rejected to default; precedence: an explicit arg beats the file. Run → FAIL.
+- [ ] **Step 2:** implement `load_settings()` (tiny frontmatter parser: read lines between the first two `---`, split on first `:`, strip quotes, coerce ints where expected, ignore unknown keys). `encoding="utf-8", errors="replace"`, `except (OSError, ValueError)` → defaults.
+- [ ] **Step 3:** wire it: the default/live view + subagent discovery read `active_window_sec`/`agent_silent_sec` from settings when no CLI override; `discover_bg_tasks` uses `tmp_root` from settings when no `--tmp-root`; `bg-web.py` binds `port` from settings when no `--port`. Keep CLI overrides winning.
+- [ ] **Step 4:** add `.claude/*.local.md` to the repo-root `.gitignore`.
+- [ ] **Step 5:** README: document the settings file with a template + note the web server must be restarted to pick up a port change. Spanish.
+- [ ] **Step 6:** full suite green + `claude plugin validate . --strict`. Commit `feat(bg-monitor): settings configurables via .claude/bg-monitor.local.md`.
+
+### Task 17: skill — auto-invoke the monitor
+
+**Files:**
+- Create: `plugins/bg-monitor/skills/bg-monitor/SKILL.md`
+- Modify: `plugins/bg-monitor/README.md` (mention the skill)
+
+- [ ] **Step 1:** create `skills/bg-monitor/SKILL.md`. Frontmatter (third person, concrete trigger phrases in ES+EN): name `bg-monitor`; description e.g. *"This skill should be used when the user asks '¿qué hay corriendo en background?', '¿qué agentes están activos?', 'muéstrame las tareas en background', 'is my workflow still running', 'what agents are active', 'check background activity', or wants to inspect Claude Code's on-disk background activity."*
+- [ ] **Step 2:** body in IMPERATIVE form, lean (~800-1500 words): the three sources (workflow runs, pure subagents, background Bash tasks), the two visions (grouped + flat), which command to reach for (`/bg-monitor:active` live, `:subagents`, `:tasks`, `:agents`, `:run`/`:session`/`:task`, `:agent <id>`, `:web`), and how to run the inspector script directly (`python3 ${CLAUDE_PLUGIN_ROOT}/scripts/bg-monitor.py --markdown --all` etc., with the `py -X utf8`→`python3`→`python` portability note). Point to the commands as the primary interface. No second person.
+- [ ] **Step 3:** `claude plugin validate . --strict` passes (skill auto-discovered). Optionally dispatch the `plugin-dev:skill-reviewer` agent and address its notes.
+- [ ] **Step 4:** README: one line that bg-monitor ships a skill so Claude auto-invokes it. Commit `feat(bg-monitor): skill para auto-invocar el monitor`.
