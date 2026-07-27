@@ -361,9 +361,42 @@ class TestFlatAgents(SubagentTreeCase):
             self.assertIn(e["state"], ("running", "silent", "done"))
 
     def test_sorted_by_activity_descending(self):
+        # build_tree() escribe el run de workflow y la sesión de subagentes en
+        # la misma tacada: sin envejecer una de las dos a propósito, las dos
+        # unidades comparten la MISMA actividad y el sort por activity queda
+        # indistinguible de un sort que sólo mirase el desempate por
+        # agentId (ver review de Task 6). Envejecemos aquí, dentro del test
+        # -- self.root es un tmp dir propio de este test, no la fixture
+        # compartida -- los ficheros del run de workflow (wf_live01) para que
+        # su actividad quede GENUINAMENTE por detrás de la de la sesión de
+        # subagentes (sess-eee), que no se toca y se queda "recién escrita".
+        d = os.path.join(self.root, fixtures.CWD_ENC, "sess-bbb",
+                          "subagents", "workflows", "wf_live01")
+        wf_files = [os.path.join(d, "journal.jsonl"),
+                    os.path.join(d, "agent-alive1.jsonl"),
+                    os.path.join(d, "agent-alive2.jsonl"),
+                    os.path.join(d, "agent-abroken.jsonl")]
+        fixtures.age_files(300, *wf_files)
+
         flat = ws.flat_agents(self.root)
         activities = [ws.live_activity_of(e) for e in flat]
         self.assertEqual(activities, sorted(activities, reverse=True))
+        # el sort es genuino, no un empate: hay una diferencia real entre el
+        # bloque más nuevo (subagent) y el más viejo (workflow, envejecido)
+        self.assertGreater(activities[0], activities[-1])
+
+        # el bloque ENTERO de la sesión de subagentes (más reciente) va antes
+        # que el bloque ENTERO del run de workflow (envejecido) -- ninguna
+        # entrada se intercala entre fuentes distintas
+        kinds_in_order = [e["kind"] for e in flat]
+        self.assertEqual(kinds_in_order, ["subagent"] * 3 + ["workflow"] * 3)
+
+        # DENTRO de cada bloque (misma actividad de unidad, un genuino
+        # empate) el desempate sigue siendo el agentId, alfabético
+        sub_ids = [e["agentId"] for e in flat if e["kind"] == "subagent"]
+        self.assertEqual(sub_ids, sorted(sub_ids))
+        wf_ids = [e["agentId"] for e in flat if e["kind"] == "workflow"]
+        self.assertEqual(wf_ids, sorted(wf_ids))
 
     def test_activity_is_always_readable_through_the_accessor(self):
         # sólo entran unidades que pasaron el gate de discover_active()/
