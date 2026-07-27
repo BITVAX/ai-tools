@@ -888,7 +888,8 @@ def live_activity_age_s(m, now=None):
     return max(0, int((time.time() if now is None else now) - act))
 
 
-def discover_active(root, window_sec=ACTIVE_WINDOW_SEC):
+def discover_active(root, window_sec=ACTIVE_WINDOW_SEC,
+                    silent_sec=AGENT_SILENT_SEC):
     """Runs en marcha: cada dir subagents/workflows/<runId> cuya sesión aún NO
     ha escrito el journal final workflows/<runId>.json y que haya ESCRITO algo
     (journal o transcript) hace < window_sec. Más activo 1º.
@@ -896,6 +897,13 @@ def discover_active(root, window_sec=ACTIVE_WINDOW_SEC):
     El orden de los filtros es deliberado: primero los dos isfile() —un stat
     cada uno, y el del journal final descarta 20 de los 23 dirs del árbol
     real—, y sólo los supervivientes pagan el scandir de _fs_activity.
+
+    'silent_sec' (tarea 16) es el umbral que decide cuándo un agente sin
+    'result' pasa de 'running' a 'silent' -- se limita a viajar hasta
+    _live_model()/live_agent_state(), nunca se usa aquí. Configurable vía
+    .claude/bg-monitor.local.md (load_settings()['agent_silent_sec']); sin
+    settings file se queda en AGENT_SILENT_SEC, exactamente el comportamiento
+    de antes de esta tarea.
     """
     out = []
     now = time.time()
@@ -919,14 +927,16 @@ def discover_active(root, window_sec=ACTIVE_WINDOW_SEC):
         # el mismo 'now' que ha decidido si el run entra: así el silencio de
         # sus agentes se mide contra el mismo instante que su actividad, y la
         # foto que sale es coherente entre todos los runs de una llamada
-        model = _live_model(d, jpath, run_id, session, fs, now)
+        model = _live_model(d, jpath, run_id, session, fs, now,
+                           silent_sec=silent_sec)
         if model:
             out.append(model)
     out.sort(key=live_activity_of, reverse=True)
     return out
 
 
-def discover_subagent_sessions(root, window_sec=ACTIVE_WINDOW_SEC):
+def discover_subagent_sessions(root, window_sec=ACTIVE_WINDOW_SEC,
+                               silent_sec=AGENT_SILENT_SEC):
     """Censo de sesiones con subagentes PUROS en marcha — el análogo de
     discover_active()/_live_model() para agentes lanzados con la tool
     Agent/Task (sin Workflow), agrupados por sesión.
@@ -936,9 +946,10 @@ def discover_subagent_sessions(root, window_sec=ACTIVE_WINDOW_SEC):
     tiene ninguno. 'done' sale de session_tool_results() (¿su toolUseId tiene
     tool_result en el jsonl de la sesión padre?); 'silent'/'running' salen
     del mismo reloj de silencio que un agente de workflow
-    (agent_silence_s/live_agent_state, AGENT_SILENT_SEC). Una sesión sin
-    escritura observable en los últimos window_sec queda fuera, igual que un
-    run de workflow inactivo cae de discover_active().
+    (agent_silence_s/live_agent_state, umbral 'silent_sec' -- tarea 16,
+    configurable vía .claude/bg-monitor.local.md, default AGENT_SILENT_SEC).
+    Una sesión sin escritura observable en los últimos window_sec queda
+    fuera, igual que un run de workflow inactivo cae de discover_active().
 
     Orden de sesiones: más actividad primero, empate por (cwd, session) para
     que sea estable. Orden de agentes DENTRO de una sesión: por el primer
@@ -1011,7 +1022,8 @@ def discover_subagent_sessions(root, window_sec=ACTIVE_WINDOW_SEC):
         for aid in order:
             det = details[aid]
             det["silence_s"] = agent_silence_s(det, now)
-            state = live_agent_state(aid, done_map, det, now)
+            state = live_agent_state(aid, done_map, det, now,
+                                     silent_sec=silent_sec)
             if state == "silent":
                 silent.append(aid)
             elif state == "running":
@@ -1098,7 +1110,8 @@ def _flatten_unit(m, kind, unit_id, unit_kind):
     return out
 
 
-def flat_agents(root, window_sec=ACTIVE_WINDOW_SEC):
+def flat_agents(root, window_sec=ACTIVE_WINDOW_SEC,
+                silent_sec=AGENT_SILENT_SEC):
     """Lista PLANA de agentes cruzando AMBAS fuentes vivas: los runs de
     discover_active() (Workflow tool) y las sesiones de
     discover_subagent_sessions() (Agent/Task tool sin Workflow), una entrada
@@ -1119,16 +1132,16 @@ def flat_agents(root, window_sec=ACTIVE_WINDOW_SEC):
     orden entre ellos cambiaría de una llamada a otra.
     """
     out = []
-    for m in discover_active(root, window_sec):
+    for m in discover_active(root, window_sec, silent_sec=silent_sec):
         out.extend(_flatten_unit(m, "workflow", m.get("runId"), "run"))
-    for s in discover_subagent_sessions(root, window_sec):
+    for s in discover_subagent_sessions(root, window_sec, silent_sec=silent_sec):
         out.extend(_flatten_unit(s, "subagent", s.get("session"), "session"))
     out.sort(key=lambda e: (-live_activity_of(e), str(e.get("agentId"))))
     return out
 
 
 def flat_items(root, tmp_root=None, projects_root=None,
-               window_sec=ACTIVE_WINDOW_SEC):
+               window_sec=ACTIVE_WINDOW_SEC, silent_sec=AGENT_SILENT_SEC):
     """flat_agents() + las tareas BACKGROUND de discover_bg_tasks(), una
     lista PLANA única ordenada por actividad DESCENDENTE.
 
@@ -1163,7 +1176,7 @@ def flat_items(root, tmp_root=None, projects_root=None,
     resolved_tmp_root = tmp_root
     if resolved_tmp_root is None:
         resolved_tmp_root = load_settings()["tmp_root"]
-    out = list(flat_agents(root, window_sec))
+    out = list(flat_agents(root, window_sec, silent_sec=silent_sec))
     out.extend(discover_bg_tasks(tmp_root=resolved_tmp_root, projects_root=proot,
                                  window_sec=window_sec))
     out.sort(key=lambda e: (-live_activity_of(e),
@@ -1416,7 +1429,8 @@ def live_agent_state(aid, done, det, now=None, silent_sec=AGENT_SILENT_SEC):
     return "running"
 
 
-def _live_model(d, jpath, run_id, session, fs_activity=None, now=None):
+def _live_model(d, jpath, run_id, session, fs_activity=None, now=None,
+                silent_sec=AGENT_SILENT_SEC):
     """Modelo de un run VIVO.
 
     El censo de agentes son los transcripts agent-*.jsonl del dir del run, NO
@@ -1514,7 +1528,7 @@ def _live_model(d, jpath, run_id, session, fs_activity=None, now=None):
     for aid in order:
         det = details[aid]
         det["silence_s"] = agent_silence_s(det, now)
-        state = live_agent_state(aid, done, det, now)
+        state = live_agent_state(aid, done, det, now, silent_sec=silent_sec)
         if state == "running":
             running.append(aid)
         elif state == "silent":
@@ -3063,7 +3077,8 @@ def _subagent_hits(s, query):
 
 
 def find_agent_hits(root, query, runs=None, run_filter=None,
-                    window_sec=ACTIVE_WINDOW_SEC):
+                    window_sec=ACTIVE_WINDOW_SEC,
+                    silent_sec=AGENT_SILENT_SEC):
     """Todos los agentes que casan con 'query', vivos primero.
 
     Busca en TRES sitios porque el agente que a uno le interesa mirar suele
@@ -3079,14 +3094,14 @@ def find_agent_hits(root, query, runs=None, run_filter=None,
     final —que puede ser el obsoleto de un resume— no vuelve a aportar agentes.
     Las sesiones de subagentes no tienen journal final del que dedupar.
     """
-    live = [m for m in discover_active(root, window_sec)
+    live = [m for m in discover_active(root, window_sec, silent_sec=silent_sec)
             if _run_matches(run_filter, m.get("runId"), m.get("name"))]
     hits = []
     live_ids = set()
     for m in live:
         live_ids.add(m.get("runId"))
         hits.extend(_live_hits(m, query))
-    for s in discover_subagent_sessions(root, window_sec):
+    for s in discover_subagent_sessions(root, window_sec, silent_sec=silent_sec):
         if not _run_matches(run_filter, s.get("session"), s.get("cwd")):
             continue
         hits.extend(_subagent_hits(s, query))
@@ -3401,8 +3416,16 @@ def main():
     # "no lo pasaron" de "pasaron justo el valor por defecto" -- con
     # default=ACTIVE_WINDOW_SEC (como antes de esta tarea) ambos casos son
     # indistinguibles y el settings file nunca podría aplicarse.
+    settings = load_settings()
     if args.active_window is None:
-        args.active_window = load_settings()["active_window_sec"]
+        args.active_window = settings["active_window_sec"]
+
+    # 'agent_silent_sec' (tarea 16, F1) no tiene flag de CLI propio -- no hace
+    # falta el baile del centinela default=None: siempre es settings file >
+    # default de fábrica, resuelto UNA vez aquí y pasado explícito a cada
+    # discover_active()/discover_subagent_sessions()/flat_agents()/
+    # find_agent_hits() de más abajo (el mismo patrón que active_window).
+    silent_sec = settings["agent_silent_sec"]
 
     if not os.path.isdir(args.root):
         print(f"No existe el directorio de proyectos: {args.root}",
@@ -3419,7 +3442,7 @@ def main():
     # no la nombraba y salía otra vista sin avisar.
     if args.agent:
         hits = find_agent_hits(args.root, args.agent, runs, args.run,
-                               args.active_window)
+                               args.active_window, silent_sec=silent_sec)
         if args.json:
             print(json.dumps([agent_hit_to_dict(h, args.full) for h in hits],
                              ensure_ascii=False, indent=2))
@@ -3447,7 +3470,8 @@ def main():
     # silencio a la vista viva de workflows si el `if` de más abajo no los
     # nombrase (la MISMA clase de bug que --agent, documentada arriba).
     if args.subagents:
-        sessions = discover_subagent_sessions(args.root, args.active_window)
+        sessions = discover_subagent_sessions(args.root, args.active_window,
+                                              silent_sec=silent_sec)
         if args.json:
             print(json.dumps(
                 [subagent_session_to_dict(s) for s in sessions],
@@ -3458,7 +3482,8 @@ def main():
         return
 
     if args.session:
-        sessions = discover_subagent_sessions(args.root, args.active_window)
+        sessions = discover_subagent_sessions(args.root, args.active_window,
+                                              silent_sec=silent_sec)
         selected = pick_subagent_sessions(sessions, args.session)
         if args.json:
             print(json.dumps(
@@ -3478,7 +3503,7 @@ def main():
         return
 
     if args.agents:
-        flat = flat_agents(args.root, args.active_window)
+        flat = flat_agents(args.root, args.active_window, silent_sec=silent_sec)
         if args.json:
             print(json.dumps([flat_agent_to_dict(e) for e in flat],
                              ensure_ascii=False, indent=2))
@@ -3497,10 +3522,12 @@ def main():
         # ('workflow-run' vs 'subagent-session') en la lista plana.
         print(json.dumps(
             [live_model_to_dict(m)
-             for m in discover_active(args.root, args.active_window)]
+             for m in discover_active(args.root, args.active_window,
+                                      silent_sec=silent_sec)]
             + [subagent_session_to_dict(s)
                for s in discover_subagent_sessions(args.root,
-                                                    args.active_window)],
+                                                    args.active_window,
+                                                    silent_sec=silent_sec)],
             ensure_ascii=False, indent=2))
         return
 
@@ -3521,8 +3548,10 @@ def main():
     # vista viva de workflows (la misma clase de bug para cada flag nueva).
     if not (args.all or args.list or args.run or args.json or args.agent
             or args.subagents or args.session or args.agents):
-        active = discover_active(args.root, args.active_window)
-        sessions = discover_subagent_sessions(args.root, args.active_window)
+        active = discover_active(args.root, args.active_window,
+                                 silent_sec=silent_sec)
+        sessions = discover_subagent_sessions(args.root, args.active_window,
+                                              silent_sec=silent_sec)
         (print_active_all_md if args.markdown
          else print_active_all_text)(active, sessions)
         return

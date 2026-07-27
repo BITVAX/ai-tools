@@ -22,6 +22,7 @@ restaurado en el finally.
 """
 import contextlib
 import io
+import json
 import os
 import shutil
 import sys
@@ -255,9 +256,14 @@ class TestPrecedenceMainActiveWindow(TmpCwdCase):
         seen = {}
         real = ws.discover_active
 
-        def spy(root, window_sec=ws.ACTIVE_WINDOW_SEC):
+        # silent_sec=... con default: main() (tras F1) llama discover_active()
+        # pasando SIEMPRE silent_sec por keyword -- un spy que sólo aceptara
+        # (root, window_sec) reventaría con TypeError en cuanto F1 empezó a
+        # threadear ese kwarg por este mismo call site.
+        def spy(root, window_sec=ws.ACTIVE_WINDOW_SEC,
+               silent_sec=ws.AGENT_SILENT_SEC):
             seen["window_sec"] = window_sec
-            return real(root, window_sec)
+            return real(root, window_sec, silent_sec=silent_sec)
 
         old_cwd = os.getcwd()
         os.chdir(self.cwd)
@@ -347,9 +353,10 @@ class TestPrecedenceBgWebPort(TmpCwdCase):
             def serve_forever(self_inner):
                 pass
 
-        def fake_make_server(root, port, window):
+        def fake_make_server(root, port, window, silent_sec=ws.AGENT_SILENT_SEC):
             captured["port"] = port
             captured["window"] = window
+            captured["silent_sec"] = silent_sec
             return _FakeServer()
 
         try:
@@ -364,12 +371,15 @@ class TestPrecedenceBgWebPort(TmpCwdCase):
         got = self._resolve([])
         self.assertEqual(got["port"], web.DEFAULT_PORT)
         self.assertEqual(got["window"], ws.ACTIVE_WINDOW_SEC)
+        self.assertEqual(got["silent_sec"], ws.AGENT_SILENT_SEC)
 
     def test_settings_file_used_when_no_flags(self):
         got = self._resolve([], settings_text="---\nport: 9500\n"
-                                              "active_window_sec: 33\n---\n")
+                                              "active_window_sec: 33\n"
+                                              "agent_silent_sec: 77\n---\n")
         self.assertEqual(got["port"], 9500)
         self.assertEqual(got["window"], 33)
+        self.assertEqual(got["silent_sec"], 77)
 
     def test_cli_flags_override_settings_file(self):
         got = self._resolve(["--port", "9600", "--active-window", "44"],
@@ -377,6 +387,101 @@ class TestPrecedenceBgWebPort(TmpCwdCase):
                                           "active_window_sec: 33\n---\n")
         self.assertEqual(got["port"], 9600)
         self.assertEqual(got["window"], 44)
+
+
+# --- F1 (revisión coordinador): agent_silent_sec debe CAMBIAR de verdad la
+# clasificación running/silent de un agente real -- no basta con que
+# load_settings() lo parsee. -------------------------------------------------
+_LIVE_PROJ = "-home-user-proj"
+_LIVE_SESS = "sess-silenttest"
+_LIVE_RUN = "wf_silenttest01"
+_LIVE_AID = "asilenttest1"
+
+
+def _build_live_run_with_one_agent(root):
+    """Un run VIVO mínimo con UN agente, bajo `root` (sin journal final, así
+    que discover_active() lo censa). Devuelve la ruta del transcript del
+    agente, para envejecer su mtime con fixtures.age_files() y así separar
+    "está corriendo" de "no ha escrito nada hace rato" -- ver test_censo.py,
+    mismo patrón (TS fijo + age_files, el mtime real manda sobre la fecha
+    interna del registro)."""
+    d = os.path.join(root, _LIVE_PROJ, _LIVE_SESS, "subagents", "workflows",
+                     _LIVE_RUN)
+    fixtures._w(os.path.join(d, "journal.jsonl"),
+               fixtures.jl({"type": "started", "key": "k-" + _LIVE_AID,
+                            "agentId": _LIVE_AID}))
+    ts = "2026-07-23T10:00:00.000Z"
+    transcript_path = os.path.join(d, "agent-%s.jsonl" % _LIVE_AID)
+    fixtures._w(transcript_path, fixtures.jl(
+        {"type": "user", "agentId": _LIVE_AID,
+         "message": {"role": "user", "content": "haz algo"},
+         "timestamp": ts},
+        {"type": "assistant", "agentId": _LIVE_AID,
+         "message": {"usage": {"output_tokens": 10},
+                     "content": [{"type": "tool_use", "id": "t0",
+                                  "name": "Read",
+                                  "input": {"file_path": "/x.py"}}]},
+         "timestamp": ts}))
+    fixtures._w(os.path.join(d, "agent-%s.meta.json" % _LIVE_AID),
+               json.dumps({"agentType": "workflow-subagent"}))
+    return transcript_path
+
+
+class TestAgentSilentSecEffect(TmpCwdCase):
+    """agent_silent_sec del settings file tiene que cambiar de verdad si un
+    agente sale 'running' o 'silent' -- no basta con que load_settings() lo
+    parsee, tiene que llegar hasta live_agent_state() a través de main() ->
+    discover_active()/flat_agents(). Drivea main() de verdad ('--agents
+    --json', que expone 'state' por agente) sobre un run vivo real cuyo único
+    agente se envejece a un punto FIJO (STALE_S) que cae a un lado u otro del
+    umbral según qué agent_silent_sec esté activo -- MISMOS ficheros en disco
+    en los tres tests, sólo cambia el settings file.
+    """
+
+    STALE_S = 200  # entre el settings pequeño (50s) y el grande (3600s) de abajo
+
+    def setUp(self):
+        super().setUp()
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = self.tmp.name
+        transcript_path = _build_live_run_with_one_agent(self.root)
+        fixtures.age_files(self.STALE_S, transcript_path)
+
+    def _agent_state(self):
+        old_cwd = os.getcwd()
+        os.chdir(self.cwd)
+        try:
+            out, code = run_cli("--root", self.root, "--json", "--agents")
+        finally:
+            os.chdir(old_cwd)
+        self.assertEqual(code, 0)
+        entries = json.loads(out)
+        hits = [e for e in entries if e.get("agentId") == _LIVE_AID]
+        self.assertEqual(len(hits), 1,
+                         "esperaba exactamente 1 entrada para %s en %r"
+                         % (_LIVE_AID, entries))
+        return hits[0]["state"]
+
+    def test_default_no_settings_file_stale_agent_is_running(self):
+        # STALE_S (200s) < AGENT_SILENT_SEC de fábrica (600s) -> 'running'
+        self.assertLess(self.STALE_S, ws.AGENT_SILENT_SEC)
+        self.assertEqual(self._agent_state(), "running")
+
+    def test_settings_file_lowers_threshold_flips_to_silent(self):
+        # agent_silent_sec MENOR que STALE_S reclasifica el MISMO agente, con
+        # los MISMOS ficheros en disco, a 'silent' -- la prueba de que el
+        # valor viaja de verdad hasta live_agent_state(), no sólo hasta
+        # load_settings().
+        _write_settings(self.cwd, "---\nagent_silent_sec: 50\n---\n")
+        self.assertGreater(self.STALE_S, 50)
+        self.assertEqual(self._agent_state(), "silent")
+
+    def test_settings_file_raises_threshold_stays_running(self):
+        # agent_silent_sec MAYOR que STALE_S (y que el default de fábrica)
+        # también se respeta -- no sólo el sentido "hacerlo más agresivo".
+        _write_settings(self.cwd, "---\nagent_silent_sec: 3600\n---\n")
+        self.assertEqual(self._agent_state(), "running")
 
 
 if __name__ == "__main__":

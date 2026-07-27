@@ -182,10 +182,13 @@ file, y el settings file gana al valor de fábrica.** `bg-monitor.py
 diga `active_window_sec` en el fichero, aunque exista; el fichero sólo entra
 en juego cuando no se pasa el flag.
 
-**El servidor web (`/bg-monitor:web`) sólo lee `port` al ARRANCAR.** Editar
-`port` en el fichero no mueve un servidor ya en marcha: hay que pararlo
-(`/bg-monitor:web stop`) y volver a arrancarlo (`/bg-monitor:web`) para que el
-cambio de puerto surta efecto.
+**El servidor web (`/bg-monitor:web`) sólo lee el fichero de settings al
+ARRANCAR — los CUATRO campos, no sólo `port`.** Editar `port`,
+`active_window_sec` o `agent_silent_sec` no mueve un servidor ya en marcha
+(el CLI, en cambio, relee el fichero en cada invocación: no hace falta
+reiniciar nada para que `/bg-monitor:active` recoja un cambio). Para que el
+servidor web recoja cualquier cambio del fichero hay que pararlo
+(`/bg-monitor:web stop`) y volver a arrancarlo (`/bg-monitor:web`).
 
 ## Modos de salida
 

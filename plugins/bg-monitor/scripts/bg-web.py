@@ -283,14 +283,20 @@ def _session_index_card(s, now):
             "elapsedS": s.get("elapsedS")}
 
 
-def api_index(root, window):
+def api_index(root, window, silent_sec=ws.AGENT_SILENT_SEC):
     """Runs activos (journal vivo) + histórico (journal final), sin duplicar:
     si un runId está vivo, gana el vivo y no aparece en history. Además, las
     dos fuentes de agentes VIVOS que no son un run de Workflow: las sesiones
     de subagentes PUROS (Agent/Task tool) y la lista plana que las cruza con
     los runs — ninguna de las dos se reparsea aquí, ambas ya las calculó el
-    inspector (discover_subagent_sessions/flat_agents)."""
-    active = ws.discover_active(root, window)
+    inspector (discover_subagent_sessions/flat_agents).
+
+    'silent_sec' (tarea 16, F1) es el umbral running/silent, resuelto una vez
+    en main() desde .claude/bg-monitor.local.md y pasado explícito en CADA
+    llamada — el dashboard sondea esto cada 2 s, así que "resuelto una vez"
+    tiene que decir "una vez por arranque del servidor", no "una vez por
+    tick": un servidor vivo no relee el fichero de settings a media marcha."""
+    active = ws.discover_active(root, window, silent_sec=silent_sec)
     active_ids = set()
     act = []
     now = time.time()
@@ -325,15 +331,16 @@ def api_index(root, window):
                      "startTime": j.get("startTime"),
                      "totalTokens": j.get("totalTokens")})
     subs = [_session_index_card(s, now)
-            for s in ws.discover_subagent_sessions(root, window)]
+            for s in ws.discover_subagent_sessions(root, window,
+                                                    silent_sec=silent_sec)]
     flat = [ws.flat_agent_to_dict(e, now)
-            for e in ws.flat_agents(root, window)]
+            for e in ws.flat_agents(root, window, silent_sec=silent_sec)]
     return {"active": act, "history": hist,
             "subagentSessions": subs, "flatAgents": flat}
 
 
-def _find_live(root, window, run_id):
-    for m in ws.discover_active(root, window):
+def _find_live(root, window, run_id, silent_sec=ws.AGENT_SILENT_SEC):
+    for m in ws.discover_active(root, window, silent_sec=silent_sec):
         if m["runId"] == run_id:
             return m
     return None
@@ -346,13 +353,14 @@ def _find_final(root, run_id):
     return None, None
 
 
-def _find_subagent_session(root, window, session_id):
+def _find_subagent_session(root, window, session_id,
+                           silent_sec=ws.AGENT_SILENT_SEC):
     """La sesión de discover_subagent_sessions() cuyo id es 'session_id', o
     None. Igual que _find_live: sólo hay censo VIVO — un subagente puro no
     tiene journal final del que reconstruir historia, así que fuera de la
     ventana activa la sesión deja de existir para la API, exactamente como
     deja de existir para el CLI."""
-    for s in ws.discover_subagent_sessions(root, window):
+    for s in ws.discover_subagent_sessions(root, window, silent_sec=silent_sec):
         if s.get("session") == session_id:
             return s
     return None
@@ -508,20 +516,21 @@ def _session_run_payload(s):
             "logs": [], "agents": agents, "result": None}
 
 
-def api_run(root, window, run_id):
-    m = _find_live(root, window, run_id)
+def api_run(root, window, run_id, silent_sec=ws.AGENT_SILENT_SEC):
+    m = _find_live(root, window, run_id, silent_sec=silent_sec)
     if m:
         return _live_run_payload(m)
     j, p = _find_final(root, run_id)
     if j:
         return _final_run_payload(j, p)
-    s = _find_subagent_session(root, window, run_id)
+    s = _find_subagent_session(root, window, run_id, silent_sec=silent_sec)
     if s:
         return _session_run_payload(s)
     return None
 
 
-def api_agent(root, window, run_id, agent_id, full=False):
+def api_agent(root, window, run_id, agent_id, full=False,
+             silent_sec=ws.AGENT_SILENT_SEC):
     """Transcript de un agente. 'label' es None cuando no hay más nombre que el
     propio agentId (que el cliente ya tiene): no lo repetimos disfrazado.
 
@@ -540,7 +549,7 @@ def api_agent(root, window, run_id, agent_id, full=False):
     búsqueda."""
     if "\\" in agent_id:
         return None  # separador de path en Windows -> 404, no filename
-    m = _find_live(root, window, run_id)
+    m = _find_live(root, window, run_id, silent_sec=silent_sec)
     if m:
         tpath = os.path.join(m["dir"], "agent-%s.jsonl" % agent_id)
         det = m["details"].get(agent_id, {})
@@ -564,7 +573,7 @@ def api_agent(root, window, run_id, agent_id, full=False):
         if base["prompt"] is None and entry:
             base["prompt"] = entry.get("promptPreview")
         return base
-    s = _find_subagent_session(root, window, run_id)
+    s = _find_subagent_session(root, window, run_id, silent_sec=silent_sec)
     if s is None:
         return None
     entry = next((a for a in (s.get("agents") or [])
@@ -613,7 +622,7 @@ def _read_script(path):
     return src, size, False, None
 
 
-def api_script(root, window, run_id):
+def api_script(root, window, run_id, silent_sec=ws.AGENT_SILENT_SEC):
     """Script .js persistido del run — vivo o terminado —, o None si el run no
     existe en disco (el handler lo traduce a 404).
 
@@ -623,7 +632,7 @@ def api_script(root, window, run_id):
     esta API. Va en su propio endpoint a propósito: /api/run/<id> se refresca
     cada 2 s y no puede cargar con decenas de KB de fuente.
     """
-    m = _find_live(root, window, run_id)
+    m = _find_live(root, window, run_id, silent_sec=silent_sec)
     if m:
         session = _live_session_dir(m)
         name, has_name = _name_fields(m["name"], run_id)
@@ -1129,6 +1138,7 @@ tick();
 class ApiHandler(BaseHTTPRequestHandler):
     root = ws.DEFAULT_ROOT
     window = ws.ACTIVE_WINDOW_SEC
+    silent_sec = ws.AGENT_SILENT_SEC
     server_version = "bg-web/" + VERSION
 
     def log_message(self, fmt, *args):  # sin ruido en stdout
@@ -1215,23 +1225,27 @@ class ApiHandler(BaseHTTPRequestHandler):
             return self._json({"ok": True, "version": VERSION,
                                "root": self.root})
         if path == "/api/index":
-            return self._json(api_index(self.root, self.window))
+            return self._json(api_index(self.root, self.window,
+                                        silent_sec=self.silent_sec))
         m = re.match(r"^/api/run/([^/]+)/agent/([^/]+)$", path)
         if m:
             payload = api_agent(self.root, self.window,
-                                m.group(1), m.group(2), full)
+                                m.group(1), m.group(2), full,
+                                silent_sec=self.silent_sec)
             if payload is None:
                 return self._json({"error": "run desconocido"}, 404)
             return self._json(payload)
         m = re.match(r"^/api/run/([^/]+)/script$", path)
         if m:
-            payload = api_script(self.root, self.window, m.group(1))
+            payload = api_script(self.root, self.window, m.group(1),
+                                 silent_sec=self.silent_sec)
             if payload is None:
                 return self._json({"error": "run desconocido"}, 404)
             return self._json(payload)
         m = re.match(r"^/api/run/([^/]+)$", path)
         if m:
-            payload = api_run(self.root, self.window, m.group(1))
+            payload = api_run(self.root, self.window, m.group(1),
+                              silent_sec=self.silent_sec)
             if payload is None:
                 return self._json({"error": "run desconocido"}, 404)
             return self._json(payload)
@@ -1268,9 +1282,10 @@ def _health(port):
     return _health_at("http://127.0.0.1:%d" % port)
 
 
-def make_server(root, port=DEFAULT_PORT, window=ws.ACTIVE_WINDOW_SEC):
+def make_server(root, port=DEFAULT_PORT, window=ws.ACTIVE_WINDOW_SEC,
+               silent_sec=ws.AGENT_SILENT_SEC):
     handler = type("Handler", (ApiHandler,),
-                   {"root": root, "window": window})
+                   {"root": root, "window": window, "silent_sec": silent_sec})
     return ThreadingHTTPServer(("127.0.0.1", port), handler)
 
 
@@ -1309,6 +1324,13 @@ def main():
         args.port = settings["port"]
     if args.active_window is None:
         args.active_window = settings["active_window_sec"]
+    # 'agent_silent_sec' (tarea 16, F1) no tiene flag de CLI propio -- settings
+    # file > default de fábrica, sin el baile del centinela (no hay flag del
+    # que distinguir "omitido"). Se resuelve UNA vez al arrancar el proceso y
+    # viaja al handler vía make_server()/ApiHandler.silent_sec: el servidor no
+    # relee el fichero de settings en cada tick de 2 s, sólo al arrancar —
+    # igual que 'port', un cambio exige reiniciar (ver README).
+    silent_sec = settings["agent_silent_sec"]
 
     url = "http://127.0.0.1:%d" % args.port
 
@@ -1356,7 +1378,7 @@ def main():
               "(¿puerto ocupado? ¿python sin permisos?)" % url)
         sys.exit(1)
 
-    srv = make_server(args.root, args.port, args.active_window)
+    srv = make_server(args.root, args.port, args.active_window, silent_sec)
     print("bg-web escuchando en %s" % url)
     try:
         srv.serve_forever()
