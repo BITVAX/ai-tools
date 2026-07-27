@@ -388,9 +388,16 @@ def script_path(root, session, name):
                         "workflows", "scripts", name)
 
 
-def start_server(web, root):
-    """Servidor real en puerto efímero (0) en un thread daemon."""
-    srv = web.make_server(root, port=0)
+def start_server(web, root, tmp_root=None):
+    """Servidor real en puerto efímero (0) en un thread daemon.
+
+    `tmp_root` (tarea 14) SIEMPRE que el servidor vaya a atender /api/index o
+    /api/task/<id>: sin él, ApiHandler.tmp_root queda en None y
+    discover_bg_tasks() autodetecta la base /tmp/claude-* REAL de la máquina
+    de desarrollo -- exactamente el mismo escape a host state que ya mordió
+    al CLI en la tarea 13 (ver test_activity.py/test_settings.py de esa
+    tarea). Pásalo siempre que el test vaya a leer /api/index."""
+    srv = web.make_server(root, port=0, tmp_root=tmp_root)
     th = threading.Thread(target=srv.serve_forever, daemon=True)
     th.start()
     return srv, "http://127.0.0.1:%d" % srv.server_address[1]

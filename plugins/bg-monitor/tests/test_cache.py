@@ -250,6 +250,14 @@ class TestIndexDoesNotReparseEveryTick(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.root = fixtures.build_tree(self.tmp.name)
+        # tmp_root propio, VACÍO y aislado (tarea 14): api_index() ahora
+        # también censa tareas background. Sin esto, tmp_root=None hace que
+        # discover_bg_tasks() autodetecte el /tmp/claude-* REAL de la máquina
+        # que corre los tests -- y con tareas reales de verdad en marcha, su
+        # 'lastActivityS' cambia entre dos llamadas (segundos de reloj real),
+        # rompiendo la comparación byte-a-byte de este test de abajo incluso
+        # sin ningún bug de caché. Un tmp_root vacío da 'tasks': [] siempre.
+        self.tmproot = tempfile.TemporaryDirectory()
         self.live = os.path.join(self.root, "-home-user-proj", "sess-bbb",
                                  "subagents", "workflows", "wf_live01")
         ws.TRANSCRIPT_CACHE.clear()
@@ -268,17 +276,22 @@ class TestIndexDoesNotReparseEveryTick(unittest.TestCase):
         ws.TRANSCRIPT_CACHE.clear()
         ws.JSON_CACHE.clear()
         self.tmp.cleanup()
+        self.tmproot.cleanup()
+
+    def index(self):
+        return web.api_index(self.root, ws.ACTIVE_WINDOW_SEC,
+                             tmp_root=self.tmproot.name)
 
     def test_the_second_tick_parses_nothing(self):
-        first = web.api_index(self.root, ws.ACTIVE_WINDOW_SEC)
+        first = self.index()
         self.assertTrue(self.parses)                 # el primero sí lee
         n = len(self.parses)
-        second = web.api_index(self.root, ws.ACTIVE_WINDOW_SEC)
+        second = self.index()
         self.assertEqual(len(self.parses), n)        # el segundo, cero
         self.assertEqual(first, second)              # y dice lo mismo
 
     def test_only_the_transcript_that_grew_is_reparsed(self):
-        web.api_index(self.root, ws.ACTIVE_WINDOW_SEC)
+        self.index()
         self.parses.clear()
         t = os.path.join(self.live, "agent-alive2.jsonl")
         _append(t, fixtures.jl(
@@ -288,7 +301,7 @@ class TestIndexDoesNotReparseEveryTick(unittest.TestCase):
                                       "name": "Write",
                                       "input": {"file_path": "/z.py"}}]},
              "timestamp": "2026-07-23T10:00:40.000Z"}))
-        idx = web.api_index(self.root, ws.ACTIVE_WINDOW_SEC)
+        idx = self.index()
         self.assertEqual(self.parses, [t])
         live = [a for a in idx["active"] if a["runId"] == "wf_live01"][0]
         self.assertTrue(live["agents"])

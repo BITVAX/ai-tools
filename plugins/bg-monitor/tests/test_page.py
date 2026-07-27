@@ -19,6 +19,40 @@ import fixtures
 PAGE = fixtures.load_web().PAGE
 NODE = shutil.which("node")
 
+# Una CUARTA tarea background, con "<" en su comando -- para probar que la
+# tabla de Tareas de vDash y la cabecera de vTask escapan de verdad (tarea
+# 14). Añadida a mano (no via fixtures._build_tasks, que sólo conoce las tres
+# de siempre) porque el escenario es específico de ESTE fichero.
+XSS_TASK_ID = "taskxss1"
+XSS_TASK_CMD = 'echo "<script>alert(1)</script>"'
+_XSS_TOOLUSEID = "tu-task-xss"
+
+
+def _add_command_injection_task(root, tmp_root):
+    path = fixtures.task_output_path(tmp_root, XSS_TASK_ID)
+    fixtures._w(path, "<b>hecho</b>\n")
+    sess_path = os.path.join(root, fixtures.CWD_ENC,
+                             fixtures.TASK_SESSION + ".jsonl")
+    with open(sess_path, "a", encoding="utf-8") as fh:
+        fh.write(fixtures.jl(
+            {"type": "assistant", "message": {"content": [
+                {"type": "tool_use", "id": _XSS_TOOLUSEID, "name": "Bash",
+                 "input": {"command": XSS_TASK_CMD, "run_in_background": True,
+                           "description": "comando con <b>marcado</b>"}}]}},
+            {"type": "queue-operation", "operation": "task-notification",
+             "sessionId": fixtures.TASK_SESSION,
+             "content": (
+                 "<task-notification>\n"
+                 "<task-id>%s</task-id>\n"
+                 "<tool-use-id>%s</tool-use-id>\n"
+                 "<output-file>%s</output-file>\n"
+                 "<status>completed</status>\n"
+                 "<summary>Background command \"x\" completed "
+                 "(exit code 0)</summary>\n"
+                 "</task-notification>" % (XSS_TASK_ID, _XSS_TOOLUSEID,
+                                           path))}))
+    return path
+
 # Trozo de la SPA sin DOM: de 'const esc=' a 'function route(' — ahí viven los
 # helpers puros (esc/fmtTok/fmtDur/escCode/hi…), ejecutables fuera del navegador.
 HELPERS = PAGE[PAGE.index("const esc="):PAGE.index("function route(")]
@@ -35,7 +69,7 @@ RENDER_TAIL = """
 const inp=JSON.parse(require("fs").readFileSync(process.argv[2],"utf8"));
 const out={};
 for(const [k,[fn,data]] of Object.entries(inp)){
- try{out[k]={html:({vDash,vRun,vScript,vAgent})[fn](data)}}
+ try{out[k]={html:({vDash,vRun,vScript,vAgent,vTask})[fn](data)}}
  catch(e){out[k]={err:String((e&&e.stack)||e)}}}
 console.log(JSON.stringify(out));
 """
@@ -112,7 +146,9 @@ class TestPageContract(unittest.TestCase):
         self.assertLess(PAGE.index(r"\/script$/"), PAGE.index(r"^#\/run\/(.+)$"))
 
     def test_script_is_out_of_the_2s_poll(self):
-        self.assertIn('r.v==="dash"||(r.v!=="script"&&data.live)', PAGE)
+        self.assertIn(
+            'r.v==="dash"||(r.v==="task"?data.state==="running":\n'
+            '  (r.v!=="script"&&data.live))', PAGE)
 
     def test_title_beats_uid_in_the_history_table(self):
         self.assertLess(PAGE.index("<th>nombre</th>"), PAGE.index("<th>run</th>"))
@@ -171,6 +207,22 @@ class TestPageContract(unittest.TestCase):
     def test_dash_has_a_flat_agents_section(self):
         self.assertIn("Agentes (plano)", PAGE)
         self.assertIn("d.flatAgents", PAGE)
+
+    def test_dash_has_a_tasks_section(self):
+        self.assertIn(">Tareas", PAGE)
+        self.assertIn("d.tasks", PAGE)
+
+    def test_task_view_is_routed_and_linked(self):
+        self.assertIn(r"/^#\/task\/(.+)$/", PAGE)
+        self.assertIn('"/api/task/"+r.task', PAGE)
+        self.assertIn('data-task="', PAGE)
+
+    def test_task_rows_navigate_via_the_delegated_click_handler(self):
+        self.assertIn('tr[data-run],tr[data-task]', PAGE)
+        self.assertIn('"#/task/"+tr.dataset.task', PAGE)
+
+    def test_task_view_only_polls_while_running(self):
+        self.assertIn('data.state==="running"', PAGE)
 
 
 @unittest.skipUnless(NODE, "node no está en el PATH")
@@ -237,10 +289,23 @@ class TestPageRender(unittest.TestCase):
     def setUpClass(cls):
         cls.web = fixtures.load_web()
         cls.tmp = tempfile.TemporaryDirectory()
-        cls.root = fixtures.build_tree(cls.tmp.name)
+        # tmp_root propio y aislado (tarea 14): api_index()/api_task() se
+        # llaman aquí en proceso (sin servidor HTTP de por medio), pero el
+        # riesgo de host-state es el mismo -- sin tmp_root explícito
+        # discover_bg_tasks() autodetectaría el /tmp/claude-* real.
+        cls.tmproot = tempfile.TemporaryDirectory()
+        cls.root = fixtures.build_tree(cls.tmp.name, cls.tmproot.name)
+        _add_command_injection_task(cls.root, cls.tmproot.name)
         w = cls.web.ws.ACTIVE_WINDOW_SEC
         pay = {
-            "dash": ["vDash", cls.web.api_index(cls.root, w)],
+            "dash": ["vDash", cls.web.api_index(cls.root, w,
+                                                tmp_root=cls.tmproot.name)],
+            "task-done": ["vTask", cls.web.api_task(
+                cls.root, cls.tmproot.name, w, fixtures.TASK_DONE_ID)],
+            "task-running": ["vTask", cls.web.api_task(
+                cls.root, cls.tmproot.name, w, fixtures.TASK_RUNNING_ID)],
+            "task-xss": ["vTask", cls.web.api_task(
+                cls.root, cls.tmproot.name, w, XSS_TASK_ID)],
             "run-live": ["vRun", cls.web.api_run(cls.root, w, "wf_live01")],
             "run-final": ["vRun", cls.web.api_run(cls.root, w, "wf_final01")],
             "script-ok": ["vScript",
@@ -291,13 +356,15 @@ class TestPageRender(unittest.TestCase):
         # es el caso real que dejaba la cabecera muda
         os.remove(js)
         pay["run-bare"] = ["vRun", cls.web.api_run(cls.root, w, "wf_live01")]
-        pay["dash-bare"] = ["vDash", cls.web.api_index(cls.root, w)]
+        pay["dash-bare"] = ["vDash", cls.web.api_index(
+            cls.root, w, tmp_root=cls.tmproot.name)]
         cls.pay = pay
         cls.out = render(pay)
 
     @classmethod
     def tearDownClass(cls):
         cls.tmp.cleanup()
+        cls.tmproot.cleanup()
 
     def html(self, key):
         v = self.out[key]
@@ -401,6 +468,45 @@ class TestPageRender(unittest.TestCase):
         # tabla plana, cruzados con al menos un agente de workflow
         self.assertIn(fixtures.SUB_DONE_AGENT, h)
         self.assertIn("alive1", h)
+
+    def test_dash_paints_the_tasks_section_with_all_three_states(self):
+        h = self.html("dash")
+        self.assertIn(">Tareas", h)
+        self.assertIn(fixtures.TASK_DONE_ID, h)
+        self.assertIn(fixtures.TASK_FAILED_ID, h)
+        self.assertIn(fixtures.TASK_RUNNING_ID, h)
+        self.assertIn('data-task="%s"' % fixtures.TASK_DONE_ID, h)
+        self.assertIn(fixtures.TASK_DONE_CMD, h)
+
+    def test_dash_escapes_a_task_command_containing_angle_brackets(self):
+        h = self.html("dash")
+        self.assertIn(XSS_TASK_ID, h)
+        # el comando crudo con '<script>' NUNCA debe aparecer sin escapar
+        self.assertNotIn("<script>alert(1)</script>", h)
+        self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt;", h)
+
+    def test_task_view_shows_command_state_exit_and_output_tail(self):
+        h = self.html("task-done")
+        self.assertEqual(self.pay["task-done"][1]["state"], "done")
+        self.assertIn(fixtures.TASK_DONE_ID, h)
+        self.assertIn(fixtures.TASK_DONE_CMD, h)
+        self.assertIn("hecho", h)
+        self.assertNotIn('class="err"', h)
+
+    def test_task_view_of_a_running_task_has_no_exit_code(self):
+        h = self.html("task-running")
+        self.assertEqual(self.pay["task-running"][1]["exit"], None)
+        self.assertIn(fixtures.TASK_RUNNING_ID, h)
+        self.assertIn("todavia", h)
+
+    def test_task_view_escapes_a_command_with_angle_brackets(self):
+        h = self.html("task-xss")
+        self.assertIn(XSS_TASK_ID, h)
+        self.assertNotIn("<script>alert(1)</script>", h)
+        self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt;", h)
+        # el propio output ('<b>hecho</b>') tampoco se interpreta como marcado
+        self.assertNotIn("<b>hecho</b>", h)
+        self.assertIn("&lt;b&gt;hecho&lt;/b&gt;", h)
 
     def test_subagent_session_renders_through_the_run_view(self):
         # vRun no necesita saber de sesiones: la misma vista pinta un run de

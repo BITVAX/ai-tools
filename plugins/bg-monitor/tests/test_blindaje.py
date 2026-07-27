@@ -110,14 +110,21 @@ class TreeCase(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.root = self.tmp.name
+        # tmp_root propio y aislado (tarea 14): serve() acaba sirviendo
+        # /api/index, que ahora también censa tareas background -- sin
+        # --tmp-root/tmp_root explícito discover_bg_tasks() autodetectaría
+        # el /tmp/claude-* REAL de la máquina que corre los tests.
+        self.tmproot = tempfile.TemporaryDirectory()
         ws.JSON_CACHE.clear()
         ws.TRANSCRIPT_CACHE.clear()
 
     def tearDown(self):
         self.tmp.cleanup()
+        self.tmproot.cleanup()
 
     def serve(self):
-        srv, base = fixtures.start_server(web, self.root)
+        srv, base = fixtures.start_server(web, self.root,
+                                          tmp_root=self.tmproot.name)
         self.addCleanup(srv.server_close)
         self.addCleanup(srv.shutdown)
         return base

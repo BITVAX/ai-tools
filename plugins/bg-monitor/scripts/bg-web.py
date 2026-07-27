@@ -23,7 +23,7 @@ import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 DEFAULT_PORT = 8378
 MAX_BLOB = 8192  # caracteres máx. de un input/output de tool en la API (spec: 8 KB)
 # Tope del script .js que sirve /api/run/<id>/script. El mayor del árbol real
@@ -195,6 +195,44 @@ class TranscriptCache(object):
 CACHE = TranscriptCache()
 
 
+# Límites de la lectura COMPLETA (?full=1) de un .output de tarea. La lectura
+# recortada por defecto ya usa los límites de fábrica de
+# ws.read_task_output_tail (TASK_TAIL_MAX_LINES/TASK_TAIL_MAX_CHARS, 200/8000):
+# de ahí que api_task() la llame SIN pasar límites para el caso normal. Para
+# 'full' no hay contrato de "sin límite" -- un .output puede ser un log de
+# horas -- así que se le pasan límites igual de generosos que MAX_SCRIPT (el
+# tope del .js completo), sólo que en líneas/caracteres en vez de bytes.
+TASK_TAIL_FULL_MAX_LINES = 10 ** 9  # en la práctica, "todas las líneas"
+TASK_TAIL_FULL_MAX_CHARS = 2 * 1024 * 1024  # 2 MB, mismo orden que MAX_SCRIPT
+
+
+def _read_task_output(path, full=False):
+    """(texto, truncated) del .output de una tarea -- SIEMPRE vía
+    ws.read_task_output_tail (nunca una lectura nueva): 'full' sólo cambia los
+    límites que se le pasan, no el lector."""
+    if full:
+        return ws.read_task_output_tail(path, TASK_TAIL_FULL_MAX_LINES,
+                                        TASK_TAIL_FULL_MAX_CHARS)
+    return ws.read_task_output_tail(path)
+
+
+class TaskOutputCache(object):
+    """Cache de _read_task_output por (mtime, size, full) -- mismo mecanismo
+    y mismo motivo que TranscriptCache: la vista de una tarea puede seguir
+    sondeando cada 2 s mientras está 'running', y su .output no cambia entre
+    dos ticks casi siempre."""
+
+    def __init__(self, maxsize=ws.TRANSCRIPT_CACHE_MAX):
+        self._c = ws.FileCache(maxsize)
+
+    def get(self, path, full=False):
+        return self._c.get(path, ("full", bool(full)),
+                           lambda: _read_task_output(path, full))
+
+
+TASK_CACHE = TaskOutputCache()
+
+
 def _name_fields(name, run_id):
     """(name, hasName) — nombre pintable + si es un título de verdad.
 
@@ -283,19 +321,27 @@ def _session_index_card(s, now):
             "elapsedS": s.get("elapsedS")}
 
 
-def api_index(root, window, silent_sec=ws.AGENT_SILENT_SEC):
+def api_index(root, window, silent_sec=ws.AGENT_SILENT_SEC, tmp_root=None):
     """Runs activos (journal vivo) + histórico (journal final), sin duplicar:
     si un runId está vivo, gana el vivo y no aparece en history. Además, las
     dos fuentes de agentes VIVOS que no son un run de Workflow: las sesiones
     de subagentes PUROS (Agent/Task tool) y la lista plana que las cruza con
     los runs — ninguna de las dos se reparsea aquí, ambas ya las calculó el
-    inspector (discover_subagent_sessions/flat_agents).
+    inspector (discover_subagent_sessions/flat_agents). Y las tareas BACKGROUND
+    (Bash run_in_background=true): TODAS, cualquier estado (running/done/
+    failed) — a diferencia de la vista viva del CLI (live_bg_tasks()), que sólo
+    enseña las 'running' dentro de la ventana. El dashboard tiene su propia
+    sección «Tareas» con histórico incluido, así que aquí se sirve el censo
+    entero de discover_bg_tasks(), sin el filtro.
 
     'silent_sec' (tarea 16, F1) es el umbral running/silent, resuelto una vez
     en main() desde .claude/bg-monitor.local.md y pasado explícito en CADA
     llamada — el dashboard sondea esto cada 2 s, así que "resuelto una vez"
     tiene que decir "una vez por arranque del servidor", no "una vez por
-    tick": un servidor vivo no relee el fichero de settings a media marcha."""
+    tick": un servidor vivo no relee el fichero de settings a media marcha.
+    'tmp_root' (tarea 14) sigue la MISMA regla: se resuelve una vez en main()
+    (CLI > .claude/bg-monitor.local.md > autodetección) y viaja aquí ya
+    resuelto — nunca se relee el settings file por request."""
     active = ws.discover_active(root, window, silent_sec=silent_sec)
     active_ids = set()
     act = []
@@ -335,8 +381,12 @@ def api_index(root, window, silent_sec=ws.AGENT_SILENT_SEC):
                                                     silent_sec=silent_sec)]
     flat = [ws.flat_agent_to_dict(e, now)
             for e in ws.flat_agents(root, window, silent_sec=silent_sec)]
+    tasks = [ws.bg_task_to_dict(t, now)
+             for t in ws.discover_bg_tasks(tmp_root=tmp_root,
+                                           projects_root=root,
+                                           window_sec=window, now=now)]
     return {"active": act, "history": hist,
-            "subagentSessions": subs, "flatAgents": flat}
+            "subagentSessions": subs, "flatAgents": flat, "tasks": tasks}
 
 
 def _find_live(root, window, run_id, silent_sec=ws.AGENT_SILENT_SEC):
@@ -659,6 +709,40 @@ def api_script(root, window, run_id, silent_sec=ws.AGENT_SILENT_SEC):
     return out
 
 
+def api_task(root, tmp_root, window, taskid, full=False):
+    """Payload de UNA tarea BACKGROUND, o None si 'taskid' no está en el censo
+    actual de discover_bg_tasks() (el handler lo traduce a 404 — igual que un
+    runId desconocido en /api/run/<id>: aquí sí hay un id genuinamente
+    inexistente que distinguir, a diferencia de un agentId dentro de un run
+    conocido, donde la API nunca sabe si "no existe" o "aún no ha escrito").
+
+    Reusa bg_task_to_dict() (los mismos campos que la card de /api/index) y le
+    añade la cola de su .output — LAZY, sólo aquí: /api/index nunca lee el
+    contenido de un .output (ver discover_bg_tasks). La lectura pasa por
+    TASK_CACHE, así que el poll de 2 s de la vista de tarea no relee un
+    fichero que no ha cambiado.
+
+    Un .output que desaparece o se vuelve ilegible ENTRE el censo y la
+    lectura (carrera, permisos) no es un taskid desconocido — la tarea SÍ
+    está en el censo — así que aquí se queda en 'error', un dato que falta,
+    nunca un 404: mismo principio que /api/run/<id>/script con un run que no
+    conservó su .js.
+    """
+    now = time.time()
+    tasks = ws.discover_bg_tasks(tmp_root=tmp_root, projects_root=root,
+                                 window_sec=window, now=now)
+    t = next((x for x in tasks if x.get("taskid") == taskid), None)
+    if t is None:
+        return None
+    out = ws.bg_task_to_dict(t, now)
+    tail, truncated = TASK_CACHE.get(t.get("path") or "", full)
+    out["outputTail"] = tail
+    out["outputTruncated"] = truncated
+    out["error"] = (None if tail is not None else
+                    "no se pudo leer el .output de esta tarea")
+    return out
+
+
 PAGE = r"""<!doctype html>
 <html lang="es"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -831,10 +915,12 @@ function route(){const h=location.hash||"#/";let m;
   return{v:"agent",run:m[1],agent:m[2]};
  if(m=h.match(/^#\/run\/([^/]+)\/script$/))return{v:"script",run:m[1]};
  if(m=h.match(/^#\/run\/(.+)$/))return{v:"run",run:m[1]};
+ if(m=h.match(/^#\/task\/(.+)$/))return{v:"task",task:m[1]};
  return{v:"dash"}}
 function apiFor(r){return r.v==="agent"?
  "/api/run/"+r.run+"/agent/"+r.agent:
  r.v==="script"?"/api/run/"+r.run+"/script":
+ r.v==="task"?"/api/task/"+r.task:
  r.v==="run"?"/api/run/"+r.run:"/api/index"}
 async function tick(){clearTimeout(timer);const r=route();let data,body;
  try{const resp=await fetch(apiFor(r),{cache:"no-store"});
@@ -844,12 +930,19 @@ async function tick(){clearTimeout(timer);const r=route();let data,body;
  catch(e){$("#app").innerHTML='<p class="err">⚠ '+esc(e.message)+
   ' — ¿servidor parado?</p>';timer=setTimeout(tick,POLL);return}
  if(body!==lastBody){lastBody=body;render(r,data)}
- // el script NO entra en el poll: se carga una vez al entrar en la vista
- if(r.v==="dash"||(r.v!=="script"&&data.live))timer=setTimeout(tick,POLL)}
+ // el script NO entra en el poll: se carga una vez al entrar en la vista.
+ // una tarea sólo sigue sondeándose mientras está 'running' -- una done/
+ // failed no va a cambiar, igual que un run final no entra en el poll de
+ // 'live'.
+ const keepPolling=r.v==="dash"||(r.v==="task"?data.state==="running":
+  (r.v!=="script"&&data.live));
+ if(keepPolling)timer=setTimeout(tick,POLL)}
 addEventListener("hashchange",()=>{lastBody=null;scrollTo(0,0);tick()});
 document.addEventListener("click",e=>{
- const tr=e.target.closest("tr[data-run]");
- if(tr)location.hash="#/run/"+tr.dataset.run});
+ const tr=e.target.closest("tr[data-run],tr[data-task]");
+ if(!tr)return;
+ location.hash=tr.dataset.run?"#/run/"+tr.dataset.run:
+  "#/task/"+tr.dataset.task});
 // filtro del histórico: delegado en document para sobrevivir al innerHTML
 document.addEventListener("input",e=>{
  if(e.target.id==="hq"){histQuery=e.target.value;applyHistFilter()}});
@@ -873,7 +966,8 @@ function render(r,data){
  const af=document.activeElement,afId=af&&af.id;let selS=null,selE=null;
  if(afId){try{selS=af.selectionStart;selE=af.selectionEnd}catch(e){}}
  $("#app").innerHTML=r.v==="dash"?vDash(data):
-  r.v==="run"?vRun(data):r.v==="script"?vScript(data):vAgent(data);
+  r.v==="run"?vRun(data):r.v==="script"?vScript(data):
+  r.v==="task"?vTask(data):vAgent(data);
  document.querySelectorAll("details[data-id]").forEach(d=>{
   if(open.has(d.dataset.id))d.open=true});
  if(r.v==="dash")applyHistFilter();
@@ -884,6 +978,7 @@ function render(r,data){
  cr.textContent=r.v==="dash"?"":
   r.v==="run"?(data.name||r.run):
   r.v==="script"?(data.name||r.run)+" · script":
+  r.v==="task"?(data.taskid||r.task):
   r.run+" · "+(data.label||r.agent);
  cr.title=cr.textContent;
  if(r.v==="agent"&&data.live&&ascChecked&&nearBottom)
@@ -904,6 +999,15 @@ const NO_SCRIPT="este run no conservó su script: no hay ningún .js suyo en "+
 const SILENT_HINT="tiene transcript en disco pero no escribe desde entonces "+
  "y su run no ha registrado su 'result': puede seguir dentro de una tool "+
  "larga o haber terminado sin que nadie lo apuntase";
+// Tareas BACKGROUND (Bash run_in_background=true): TRES estados, mismo
+// vocabulario que _bg_task_state_label() del inspector. 'running' es el
+// único con pulso -- 'done'/'failed' ya no van a cambiar, así que su punto es
+// sólido (verde/rojo), sin animación.
+const TASK_STATE_LABEL={running:"▶ en curso",done:"✅ terminada",
+ failed:"✖ fallida"};
+const taskStateLabel=s=>TASK_STATE_LABEL[s]||s||"—";
+const taskDotOf=st=>st==="running"?"dot-run pulse":
+ st==="done"?"dot-run":st==="failed"?"dot-err":"dot-dim";
 function vDash(d){
  // manda el título; el uid baja a dato menor. En vivo puede no haber título
  // (sin .js persistido): entonces el uid ES el título, en mono y marcado.
@@ -967,6 +1071,17 @@ function vDash(d){
   '</td><td class="num">'+(e.toolCalls??"?")+'</td><td class="dim" title="'+
   esc(tail)+'">'+esc(tail)+'</td><td class="dim">'+
   (e.lastActivityS!=null?ago(e.lastActivityS):"—")+'</td></tr>'}).join("");
+ // Tareas BACKGROUND (Bash run_in_background=true): TODO estado, no sólo las
+ // 'running' -- a diferencia de la ventana viva del CLI, el dashboard tiene
+ // su propio histórico aquí mismo, sin un modo aparte.
+ const taskRows=(d.tasks||[]).map(t=>'<tr data-task="'+esc(t.taskid)+
+  '"><td><span class="dot '+taskDotOf(t.state)+'"></span> '+
+  esc(taskStateLabel(t.state))+'</td><td class="mono">'+esc(t.taskid)+
+  '</td><td class="dim" title="'+esc(t.command||"—")+'">'+
+  esc(t.command||"—")+'</td><td class="num">'+
+  (t.exit==null?"—":t.exit)+'</td><td class="dim">'+
+  (t.lastActivityS!=null?ago(t.lastActivityS):"—")+'</td><td class="num">'+
+  fmtB(t.sizeBytes)+'</td></tr>').join("");
  return '<h2>▶ Activos ('+d.active.length+')</h2>'+
   (d.active.length?'<div class="cards">'+act+'</div>':
    '<p class="dim">ninguno ahora mismo</p>')+
@@ -979,6 +1094,12 @@ function vDash(d){
    '<th>tipo</th><th>estado</th><th>tok</th><th>calls</th><th>rol/tarea</th>'+
    '<th>actividad</th></tr></thead><tbody>'+flatRows+'</tbody></table>':
    '<p class="dim">sin agentes vivos</p>')+
+  '<h2>Tareas ('+(d.tasks||[]).length+')</h2>'+
+  ((d.tasks||[]).length?
+   '<table><thead><tr><th>estado</th><th>taskid</th><th>comando</th>'+
+   '<th>exit</th><th>actividad</th><th>tamaño</th></tr></thead><tbody>'+
+   taskRows+'</tbody></table>':
+   '<p class="dim">ninguna tarea background en disco ahora mismo</p>')+
   '<h2>Histórico ('+d.history.length+')</h2>'+
   (d.history.length?'<div class="filters"><input id="hq" type="search" '+
    'placeholder="filtrar por nombre o uid…" value="'+esc(histQuery)+
@@ -1093,6 +1214,27 @@ function vScript(d){
   '<pre class="src">'+hi(d.source)+'</pre></div>'+
   (d.truncated?'<p class="dim">… fichero recortado: sólo se sirven los '+
    'primeros '+d.source.length+' caracteres de '+fmtB(d.bytes)+'</p>':"")}
+function vTask(d){
+ const head='<div class="agenthead"><a href="#/">← tareas</a>'+
+  '<strong class="mono">'+esc(d.taskid)+'</strong>'+
+  '<span class="dot '+taskDotOf(d.state)+'"></span><span class="dim">'+
+  esc(taskStateLabel(d.state))+'</span>'+
+  '<span class="badge">exit '+(d.exit==null?"—":d.exit)+'</span>'+
+  '<span class="dim">'+fmtB(d.sizeBytes)+'</span>'+
+  (d.lastActivityS!=null?'<span class="dim">act. hace '+
+   ago(d.lastActivityS)+'</span>':"")+'</div>';
+ const meta='<p class="uid">'+esc(d.cwd||"")+' · '+esc(d.session||"")+
+  '</p><p class="mono">'+esc(d.command||"—")+'</p>';
+ // error de DATOS (el .output desapareció o se volvió ilegible ENTRE el
+ // censo y la lectura): se pinta, no se traduce en "sin output" mudo
+ const err=d.error?'<p class="err">⚠ '+esc(d.error)+'</p>':"";
+ const tail=d.outputTail!=null?
+  '<details data-id="tail" open><summary>cola del output'+
+  (d.outputTruncated?' (recortada — <a href="'+esc(apiFor(route()))+
+   '?full=1" target="_blank">ver completo</a>)':"")+
+  '</summary><pre>'+esc(d.outputTail)+'</pre></details>':
+  '<p class="dim">sin output que enseñar</p>';
+ return head+meta+err+tail}
 function vAgent(d){
  const head='<div class="agenthead"><a href="#/run/'+esc(d.runId)+
   '">← run</a>'+(d.label?'<strong>'+esc(d.label)+'</strong>'+
@@ -1139,6 +1281,11 @@ class ApiHandler(BaseHTTPRequestHandler):
     root = ws.DEFAULT_ROOT
     window = ws.ACTIVE_WINDOW_SEC
     silent_sec = ws.AGENT_SILENT_SEC
+    # None = autodetección (ver ws._bg_tmp_bases) -- mismo default que el CLI
+    # sin --tmp-root. Resuelto UNA vez en main() (CLI > settings file >
+    # autodetectar) y horneado aquí vía make_server(): el servidor NO relee
+    # el settings file en cada tick de 2 s, sólo al arrancar (tarea 14).
+    tmp_root = None
     server_version = "bg-web/" + VERSION
 
     def log_message(self, fmt, *args):  # sin ruido en stdout
@@ -1226,7 +1373,15 @@ class ApiHandler(BaseHTTPRequestHandler):
                                "root": self.root})
         if path == "/api/index":
             return self._json(api_index(self.root, self.window,
-                                        silent_sec=self.silent_sec))
+                                        silent_sec=self.silent_sec,
+                                        tmp_root=self.tmp_root))
+        m = re.match(r"^/api/task/([^/]+)$", path)
+        if m:
+            payload = api_task(self.root, self.tmp_root, self.window,
+                               m.group(1), full)
+            if payload is None:
+                return self._json({"error": "tarea desconocida"}, 404)
+            return self._json(payload)
         m = re.match(r"^/api/run/([^/]+)/agent/([^/]+)$", path)
         if m:
             payload = api_agent(self.root, self.window,
@@ -1283,9 +1438,10 @@ def _health(port):
 
 
 def make_server(root, port=DEFAULT_PORT, window=ws.ACTIVE_WINDOW_SEC,
-               silent_sec=ws.AGENT_SILENT_SEC):
+               silent_sec=ws.AGENT_SILENT_SEC, tmp_root=None):
     handler = type("Handler", (ApiHandler,),
-                   {"root": root, "window": window, "silent_sec": silent_sec})
+                   {"root": root, "window": window, "silent_sec": silent_sec,
+                    "tmp_root": tmp_root})
     return ThreadingHTTPServer(("127.0.0.1", port), handler)
 
 
@@ -1305,6 +1461,12 @@ def main():
                     help="def: %d, o 'active_window_sec' de "
                          ".claude/bg-monitor.local.md si existe"
                          % ws.ACTIVE_WINDOW_SEC)
+    ap.add_argument("--tmp-root", default=None, dest="tmp_root",
+                    help="base tmp de las tareas background (Bash "
+                         "run_in_background=true); def: autodetección, o "
+                         "'tmp_root' de .claude/bg-monitor.local.md si "
+                         "existe (RESTART del servidor para que un cambio "
+                         "surta efecto)")
     ap.add_argument("--ensure", action="store_true",
                     help="arranca en background si no corre ya; imprime URL")
     ap.add_argument("--stop", action="store_true")
@@ -1312,24 +1474,28 @@ def main():
                     help=argparse.SUPPRESS)
     args = ap.parse_args()
 
-    # PRECEDENCIA (tarea 16): --port/--active-window explícitos > settings
-    # file (.claude/bg-monitor.local.md del cwd donde se lanza bg-web.py) >
+    # PRECEDENCIA (tarea 16, extendida en la 14 a --tmp-root): --port/
+    # --active-window/--tmp-root explícitos > settings file
+    # (.claude/bg-monitor.local.md del cwd donde se lanza bg-web.py) >
     # default de fábrica. default=None arriba es el CENTINELA que distingue
     # "no lo pasaron" de "pasaron el valor por defecto"; sin él el settings
-    # file no podría aplicarse nunca. Un cambio de puerto en el fichero sólo
-    # se recoge al ARRANCAR el proceso -- de ahí el aviso en el --help y en
-    # el README: el servidor ya vivo sigue en el puerto con el que arrancó.
+    # file no podría aplicarse nunca. Un cambio de puerto/tmp_root en el
+    # fichero sólo se recoge al ARRANCAR el proceso -- de ahí el aviso en el
+    # --help y en el README: el servidor ya vivo sigue con lo que tenía al
+    # arrancar.
     settings = ws.load_settings()
     if args.port is None:
         args.port = settings["port"]
     if args.active_window is None:
         args.active_window = settings["active_window_sec"]
+    if args.tmp_root is None:
+        args.tmp_root = settings["tmp_root"]
     # 'agent_silent_sec' (tarea 16, F1) no tiene flag de CLI propio -- settings
     # file > default de fábrica, sin el baile del centinela (no hay flag del
     # que distinguir "omitido"). Se resuelve UNA vez al arrancar el proceso y
     # viaja al handler vía make_server()/ApiHandler.silent_sec: el servidor no
     # relee el fichero de settings en cada tick de 2 s, sólo al arrancar —
-    # igual que 'port', un cambio exige reiniciar (ver README).
+    # igual que 'port'/'tmp_root', un cambio exige reiniciar (ver README).
     silent_sec = settings["agent_silent_sec"]
 
     url = "http://127.0.0.1:%d" % args.port
@@ -1361,6 +1527,13 @@ def main():
         cmd = [sys.executable, "-X", "utf8", os.path.abspath(__file__),
                "--port", str(args.port), "--root", args.root,
                "--active-window", str(args.active_window)]
+        # tmp_root YA resuelto arriba (CLI > settings > None); si sigue en
+        # None el hijo lo vuelve a resolver igual desde el mismo settings
+        # file (hereda el cwd del padre) -- sólo hace falta pasarlo cuando
+        # hay un valor concreto que un 'None' en la línea de comandos no
+        # podría representar sin ambigüedad.
+        if args.tmp_root is not None:
+            cmd += ["--tmp-root", args.tmp_root]
         kw = {"stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL,
               "stdin": subprocess.DEVNULL, "close_fds": True}
         if os.name == "nt":
@@ -1378,7 +1551,8 @@ def main():
               "(¿puerto ocupado? ¿python sin permisos?)" % url)
         sys.exit(1)
 
-    srv = make_server(args.root, args.port, args.active_window, silent_sec)
+    srv = make_server(args.root, args.port, args.active_window, silent_sec,
+                      args.tmp_root)
     print("bg-web escuchando en %s" % url)
     try:
         srv.serve_forever()

@@ -48,18 +48,28 @@ def tool_rec(agent_id, tid, name, inp, ts):
 
 
 class ApiTestCase(unittest.TestCase):
-    """Base: árbol sintético + servidor efímero por test."""
+    """Base: árbol sintético + servidor efímero por test.
+
+    `self.tmproot` (tarea 14) es la base de tareas BACKGROUND, aislada de
+    /tmp real: build_tree(root, tmp_root) con un tmp_root no-None deja además
+    las tres tareas de fixtures (TASK_DONE_ID/TASK_FAILED_ID/TASK_RUNNING_ID,
+    ver fixtures._build_tasks) bajo TASK_SESSION, y start_server() se lo pasa
+    al servidor para que /api/index y /api/task/<id> nunca autodetecten el
+    /tmp/claude-* real de la máquina que corre los tests."""
 
     def setUp(self):
         self.web = fixtures.load_web()
         self.tmp = tempfile.TemporaryDirectory()
-        self.root = fixtures.build_tree(self.tmp.name)
-        self.srv, self.base = fixtures.start_server(self.web, self.root)
+        self.tmproot = tempfile.TemporaryDirectory()
+        self.root = fixtures.build_tree(self.tmp.name, self.tmproot.name)
+        self.srv, self.base = fixtures.start_server(
+            self.web, self.root, tmp_root=self.tmproot.name)
 
     def tearDown(self):
         self.srv.shutdown()
         self.srv.server_close()
         self.tmp.cleanup()
+        self.tmproot.cleanup()
 
     def get(self, path):
         return fixtures.get_json(self.base, path)
@@ -69,7 +79,7 @@ class TestHealth(ApiTestCase):
     def test_health(self):
         h = self.get("/api/health")
         self.assertTrue(h["ok"])
-        self.assertEqual(h["version"], "0.2.0")
+        self.assertEqual(h["version"], "0.3.0")
         self.assertEqual(h["root"], self.root)
 
 
@@ -126,6 +136,103 @@ class TestIndex(ApiTestCase):
         wf_units = {e["unit"] for e in d["flatAgents"]
                     if e["kind"] == "workflow"}
         self.assertIn("wf_live01", wf_units)
+
+
+class TestIndexTasks(ApiTestCase):
+    """/api/index gana 'tasks' (tarea 14): TODAS las tareas background del
+    censo (running/done/failed), no sólo las 'running' de la vista viva del
+    CLI -- el dashboard tiene su propia sección con histórico incluido."""
+
+    def test_index_carries_the_three_fixture_tasks_with_states(self):
+        by_id = {t["taskid"]: t for t in self.get("/api/index")["tasks"]}
+        self.assertEqual(set(by_id), {fixtures.TASK_DONE_ID,
+                                      fixtures.TASK_FAILED_ID,
+                                      fixtures.TASK_RUNNING_ID})
+        self.assertEqual(by_id[fixtures.TASK_DONE_ID]["state"], "done")
+        self.assertEqual(by_id[fixtures.TASK_DONE_ID]["command"],
+                         fixtures.TASK_DONE_CMD)
+        self.assertEqual(by_id[fixtures.TASK_DONE_ID]["exit"], 0)
+        self.assertEqual(by_id[fixtures.TASK_FAILED_ID]["state"], "failed")
+        self.assertEqual(by_id[fixtures.TASK_FAILED_ID]["command"],
+                         fixtures.TASK_FAILED_CMD)
+        self.assertEqual(by_id[fixtures.TASK_RUNNING_ID]["state"], "running")
+        # index card: taskid/state/command/exit/lastActivityS/sizeBytes
+        for t in by_id.values():
+            self.assertIsNotNone(t["lastActivityS"])
+            self.assertLess(t["lastActivityS"], 60)
+            self.assertGreater(t["sizeBytes"], 0)
+
+    def test_index_tasks_is_not_filtered_to_running_only(self):
+        # a diferencia de la vista viva del CLI (live_bg_tasks): el
+        # dashboard enseña done/failed también, no sólo lo que corre ahora
+        states = {t["state"] for t in self.get("/api/index")["tasks"]}
+        self.assertEqual(states, {"done", "failed", "running"})
+
+
+class TestTaskDetail(ApiTestCase):
+    """/api/task/<taskid> (tarea 14) -- comando/estado/exit/actividad/tamaño
+    + la cola clipeada del .output, vía read_task_output_tail (nunca un
+    lector nuevo). ?full=1 la devuelve entera."""
+
+    def test_task_detail_returns_command_state_exit_and_clipped_tail(self):
+        d = self.get("/api/task/%s" % fixtures.TASK_DONE_ID)
+        self.assertIsNone(d["error"])
+        self.assertEqual(d["taskid"], fixtures.TASK_DONE_ID)
+        self.assertEqual(d["command"], fixtures.TASK_DONE_CMD)
+        self.assertEqual(d["state"], "done")
+        self.assertEqual(d["exit"], 0)
+        self.assertIn("hecho", d["outputTail"])
+        self.assertFalse(d["outputTruncated"])
+        self.assertIsNotNone(d["lastActivityS"])
+        self.assertGreater(d["sizeBytes"], 0)
+
+    def test_task_detail_of_the_failed_task(self):
+        d = self.get("/api/task/%s" % fixtures.TASK_FAILED_ID)
+        self.assertEqual(d["state"], "failed")
+        self.assertIn("boom", d["outputTail"])
+
+    def test_task_detail_of_the_running_task_has_no_notification_fields(self):
+        d = self.get("/api/task/%s" % fixtures.TASK_RUNNING_ID)
+        self.assertEqual(d["state"], "running")
+        self.assertIsNone(d["command"])   # sin notificación -> sin comando
+        self.assertIsNone(d["exit"])
+        self.assertIn("todavia", d["outputTail"])
+
+    def test_full_unclips_a_truncated_output(self):
+        path = fixtures.task_output_path(self.tmproot.name,
+                                         fixtures.TASK_DONE_ID)
+        big = "x" * (self.web.ws.TASK_TAIL_MAX_CHARS + 1000)
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(big)
+        clipped = self.get("/api/task/%s" % fixtures.TASK_DONE_ID)
+        self.assertTrue(clipped["outputTruncated"])
+        self.assertEqual(len(clipped["outputTail"]),
+                         self.web.ws.TASK_TAIL_MAX_CHARS)
+        full = self.get("/api/task/%s?full=1" % fixtures.TASK_DONE_ID)
+        self.assertFalse(full["outputTruncated"])
+        self.assertEqual(len(full["outputTail"]), len(big))
+
+    def test_unknown_taskid_is_404(self):
+        import urllib.error
+        with self.assertRaises(urllib.error.HTTPError) as cm:
+            self.get("/api/task/no-such-task-xyz")
+        self.assertEqual(cm.exception.code, 404)
+
+    def test_unreadable_output_is_an_error_field_not_a_crash(self):
+        # el .output SIGUE en el censo (discover_bg_tasks lo encuentra), pero
+        # su lectura falla -- carrera/permisos -- entre el censo y la cola:
+        # eso es un dato que falta (campo 'error'), nunca un 404, porque el
+        # taskid SÍ es conocido.
+        import unittest.mock
+        with unittest.mock.patch.object(
+                self.web.ws, "read_task_output_tail",
+                lambda *a, **k: (None, False)):
+            d = self.web.api_task(self.root, self.tmproot.name,
+                                  self.web.ws.ACTIVE_WINDOW_SEC,
+                                  fixtures.TASK_DONE_ID)
+        self.assertIsNone(d["outputTail"])
+        self.assertIn("no se pudo leer", d["error"])
+        self.assertEqual(d["taskid"], fixtures.TASK_DONE_ID)  # el resto sigue
 
 
 class TestRun(ApiTestCase):

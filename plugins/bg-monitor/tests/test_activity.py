@@ -447,15 +447,24 @@ class TestApiDoesNotLieAboutActivity(unittest.TestCase):
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
-        self.root = fixtures.build_tree(self.tmp.name)
+        # tmp_root propio y aislado (tarea 14): /api/index ahora también
+        # censa tareas background, y sin --tmp-root/tmp_root explícito
+        # discover_bg_tasks() autodetectaría el /tmp/claude-* REAL de la
+        # máquina que corre los tests -- mismo escape a host state que ya
+        # mordió al CLI (ver test_settings.py/TestPrecedenceMainActiveWindow
+        # de la tarea 13).
+        self.tmproot = tempfile.TemporaryDirectory()
+        self.root = fixtures.build_tree(self.tmp.name, self.tmproot.name)
         self.journal = os.path.join(live_dir(self.root), "journal.jsonl")
         fixtures.age_files(600, self.journal)      # hand-off de hace 10 min
-        self.srv, self.base = fixtures.start_server(web, self.root)
+        self.srv, self.base = fixtures.start_server(
+            web, self.root, tmp_root=self.tmproot.name)
 
     def tearDown(self):
         self.srv.shutdown()
         self.srv.server_close()
         self.tmp.cleanup()
+        self.tmproot.cleanup()
 
     def get(self, path):
         return fixtures.get_json(self.base, path)

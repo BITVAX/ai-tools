@@ -1,6 +1,6 @@
 ---
 description: Monitor web de workflows en el navegador (dashboard vivo de runs, agentes y sus mensajes) — arranca/reusa el servidor local y da la URL
-argument-hint: "[stop] [--port <n>] [--root <dir>]"
+argument-hint: "[stop] [--port <n>] [--root <dir>] [--tmp-root <dir>]"
 allowed-tools: Bash(python3:*), Bash(py:*), Bash(python:*)
 ---
 

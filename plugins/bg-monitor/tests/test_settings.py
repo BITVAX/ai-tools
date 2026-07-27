@@ -350,9 +350,10 @@ class TestPrecedenceFlatItemsTmpRoot(TmpCwdCase):
 
 
 class TestPrecedenceBgWebPort(TmpCwdCase):
-    """bg-web.py main(): --port/--active-window explícitos ganan al settings
-    file, que gana al default de fábrica. No arranca un servidor real (sin
-    red aquí): sólo se comprueba la RESOLUCIÓN de args antes de bind."""
+    """bg-web.py main(): --port/--active-window/--tmp-root explícitos ganan
+    al settings file, que gana al default de fábrica. No arranca un servidor
+    real (sin red aquí): sólo se comprueba la RESOLUCIÓN de args antes de
+    bind."""
 
     def _resolve(self, argv, settings_text=None):
         if settings_text is not None:
@@ -366,10 +367,12 @@ class TestPrecedenceBgWebPort(TmpCwdCase):
             def serve_forever(self_inner):
                 pass
 
-        def fake_make_server(root, port, window, silent_sec=ws.AGENT_SILENT_SEC):
+        def fake_make_server(root, port, window,
+                             silent_sec=ws.AGENT_SILENT_SEC, tmp_root=None):
             captured["port"] = port
             captured["window"] = window
             captured["silent_sec"] = silent_sec
+            captured["tmp_root"] = tmp_root
             return _FakeServer()
 
         try:
@@ -385,21 +388,32 @@ class TestPrecedenceBgWebPort(TmpCwdCase):
         self.assertEqual(got["port"], web.DEFAULT_PORT)
         self.assertEqual(got["window"], ws.ACTIVE_WINDOW_SEC)
         self.assertEqual(got["silent_sec"], ws.AGENT_SILENT_SEC)
+        self.assertIsNone(got["tmp_root"])
 
     def test_settings_file_used_when_no_flags(self):
         got = self._resolve([], settings_text="---\nport: 9500\n"
                                               "active_window_sec: 33\n"
-                                              "agent_silent_sec: 77\n---\n")
+                                              "agent_silent_sec: 77\n"
+                                              "tmp_root: /alt/tmp\n---\n")
         self.assertEqual(got["port"], 9500)
         self.assertEqual(got["window"], 33)
         self.assertEqual(got["silent_sec"], 77)
+        self.assertEqual(got["tmp_root"], "/alt/tmp")
 
     def test_cli_flags_override_settings_file(self):
-        got = self._resolve(["--port", "9600", "--active-window", "44"],
+        got = self._resolve(["--port", "9600", "--active-window", "44",
+                             "--tmp-root", "/cli/tmp"],
                             settings_text="---\nport: 9500\n"
-                                          "active_window_sec: 33\n---\n")
+                                          "active_window_sec: 33\n"
+                                          "tmp_root: /alt/tmp\n---\n")
         self.assertEqual(got["port"], 9600)
         self.assertEqual(got["window"], 44)
+        self.assertEqual(got["tmp_root"], "/cli/tmp")
+
+    def test_cli_tmp_root_flag_alone_overrides_the_settings_file(self):
+        got = self._resolve(["--tmp-root", "/cli/only"],
+                            settings_text="---\ntmp_root: /alt/tmp\n---\n")
+        self.assertEqual(got["tmp_root"], "/cli/only")
 
 
 # --- F1 (revisión coordinador): agent_silent_sec debe CAMBIAR de verdad la
