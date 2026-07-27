@@ -372,6 +372,57 @@ def is_journal(obj):
             and "workflowProgress" in obj)
 
 
+# --- subagentes PUROS (Agent/Task tool, sin Workflow tool) -----------------
+# Un subagente lanzado directo con la tool Agent/Task no tiene journal propio
+# ni 'result': la única fuente de si ya terminó es el jsonl de la SESIÓN
+# PADRE que lo lanzó — ahí queda, como en cualquier tool-call, el tool_use
+# que lo lanzó (name="Agent") y, cuando vuelve, un tool_result cuyo
+# tool_use_id es el mismo id. session_tool_results() indexa ese jsonl una vez
+# y devuelve el set de tool_use_ids ya resueltos: done-detection es entonces
+# "¿el toolUseId del agente está en este set?".
+def parent_session_path(root, cwd_encoded, session_id):
+    """<root>/<cwd_encoded>/<session_id>.jsonl — el jsonl de la sesión que
+    lanzó el subagente, HERMANO de su directorio de sesión, no dentro."""
+    return os.path.join(root, cwd_encoded, session_id + ".jsonl")
+
+
+def _scan_tool_results(path):
+    """tool_use_ids con tool_result en `path`. Nunca lanza: un byte inválido
+    o un record raro cuesta ESE record, nunca el fichero entero."""
+    out = set()
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                try:
+                    d = json.loads(line)
+                    msg = d.get("message") if isinstance(d, dict) else None
+                    content = msg.get("content") if isinstance(msg, dict) \
+                        else None
+                    if not isinstance(content, list):
+                        continue
+                    for c in content:
+                        if not (isinstance(c, dict)
+                                and c.get("type") == "tool_result"):
+                            continue
+                        tid = c.get("tool_use_id")
+                        if isinstance(tid, str):
+                            out.add(tid)
+                except (ValueError, AttributeError, TypeError):
+                    continue
+    except (OSError, ValueError):
+        return set()
+    return out
+
+
+def session_tool_results(path):
+    """Set (COMPARTIDO, sólo lectura) de tool_use_ids con tool_result en la
+    sesión padre `path`. Cacheado por (mtime, size) vía FileCache — mismo
+    patrón que read_json_retry, variant distinto porque el fichero es un
+    jsonl de sesión, no un journal .json. set() si no se puede leer."""
+    return JSON_CACHE.get(path, "toolresults",
+                          lambda: _scan_tool_results(path))
+
+
 def discover(root):
     """Devuelve lista de (journal_dict, journal_path) ordenada por inicio desc.
 

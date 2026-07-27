@@ -37,6 +37,28 @@ def jl(*objs):
 
 TS = "2026-07-23T10:00:{:02d}.000Z"
 
+# Encoding del cwd tal y como lo usa build_tree(): raíz de proyecto sintética
+# compartida por todas las sesiones del árbol de fixtures.
+CWD_ENC = "-home-user-proj"
+
+# Sesión con subagentes PUROS (Agent/Task tool, sin Workflow tool) que
+# build_tree() añade para el done-detection de la tarea 3: SUB_DONE_AGENT
+# terminó (su toolUseId tiene tool_result en la sesión padre),
+# SUB_RUNNING_AGENT no (transcript reciente), SUB_SILENT_AGENT tampoco pero
+# su transcript está envejecido más allá de AGENT_SILENT_SEC.
+SUB_SESSION = "sess-eee"
+SUB_DONE_AGENT = "asubdone1"
+SUB_RUNNING_AGENT = "asubrun1"
+SUB_SILENT_AGENT = "asubsilent1"
+SUB_DONE_TOOLUSEID = "tu-sub-done"
+SUB_RUNNING_TOOLUSEID = "tu-sub-running"
+SUB_SILENT_TOOLUSEID = "tu-sub-silent"
+# subagents/workflows/<runId>/ hermano de los subagentes puros de arriba:
+# pertenece a un run del Workflow tool y debe quedar EXCLUIDO del censo de
+# subagentes puros (tarea 5). Se guarda como dato, no como fixture invisible.
+SUB_WF_RUN_ID = "wf_nested01"
+SUB_WF_AGENT_ID = "awfnested1"
+
 
 def transcript_lines(agent_id, n_tools=2, big_output=False):
     """Transcript .jsonl realista: prompt, tool_use/tool_result x n, texto final."""
@@ -75,7 +97,7 @@ def build_tree(root):
     en el journal vivo, así que es el TERCER agente del censo de wf_live01 (el
     censo de un run vivo son sus agent-*.jsonl, ver _live_model). Antes era
     invisible; ahora cuenta, y varios tests afirman 3 donde antes decían 2."""
-    proj = os.path.join(root, "-home-user-proj")
+    proj = os.path.join(root, CWD_ENC)
 
     # --- run terminado: journal final + 1 transcript ---
     sa = os.path.join(proj, "sess-aaa")
@@ -141,6 +163,60 @@ def build_tree(root):
 
     # --- transcript corrupto (0 registros válidos) ---
     _w(os.path.join(d, "agent-abroken.jsonl"), "{esto no es json\n")
+
+    # --- sesión con subagentes PUROS (Agent/Task tool, sin Workflow tool) --
+    # La sesión padre vive en <proj>/<SUB_SESSION>.jsonl, HERMANO del dir de
+    # sesión (parent_session_path), no dentro. Ahí quedan los tool_use que
+    # lanzaron a los tres subagentes y el tool_result SOLO del que terminó:
+    # done-detection es "¿su toolUseId tiene tool_result en la sesión padre?".
+    se = os.path.join(proj, SUB_SESSION)
+    sub = os.path.join(se, "subagents")
+    _w(os.path.join(sub, "agent-%s.jsonl" % SUB_DONE_AGENT),
+       transcript_lines(SUB_DONE_AGENT))
+    _wj(os.path.join(sub, "agent-%s.meta.json" % SUB_DONE_AGENT),
+        {"agentType": "Explore", "description": "busca campos",
+         "toolUseId": SUB_DONE_TOOLUSEID, "spawnDepth": 0})
+    _w(os.path.join(sub, "agent-%s.jsonl" % SUB_RUNNING_AGENT),
+       transcript_lines(SUB_RUNNING_AGENT))
+    _wj(os.path.join(sub, "agent-%s.meta.json" % SUB_RUNNING_AGENT),
+        {"agentType": "general-purpose", "description": "en marcha",
+         "toolUseId": SUB_RUNNING_TOOLUSEID, "spawnDepth": 0})
+    silent_path = os.path.join(sub, "agent-%s.jsonl" % SUB_SILENT_AGENT)
+    _w(silent_path, transcript_lines(SUB_SILENT_AGENT))
+    _wj(os.path.join(sub, "agent-%s.meta.json" % SUB_SILENT_AGENT),
+        {"agentType": "general-purpose", "description": "sin noticias",
+         "toolUseId": SUB_SILENT_TOOLUSEID, "spawnDepth": 0})
+    # envejecido más allá de AGENT_SILENT_SEC: build_tree() escribe todo el
+    # árbol de una tacada (mismo reloj para todos), así que sin age_files()
+    # este agente sería indistinguible de SUB_RUNNING_AGENT.
+    ws = load_web().ws
+    age_files(ws.AGENT_SILENT_SEC + 60, silent_path)
+
+    # subagents/workflows/<runId>/ es HERMANO de los subagentes puros de
+    # arriba pero pertenece a un run del Workflow tool: debe quedar
+    # EXCLUIDO del censo de subagentes puros (tarea 5).
+    wfd = os.path.join(sub, "workflows", SUB_WF_RUN_ID)
+    _w(os.path.join(wfd, "agent-%s.jsonl" % SUB_WF_AGENT_ID),
+       transcript_lines(SUB_WF_AGENT_ID))
+    _wj(os.path.join(wfd, "agent-%s.meta.json" % SUB_WF_AGENT_ID),
+        {"agentType": "workflow"})
+
+    _w(os.path.join(proj, SUB_SESSION + ".jsonl"), jl(
+        {"type": "assistant", "message": {"content": [
+            {"type": "tool_use", "id": SUB_DONE_TOOLUSEID, "name": "Agent",
+             "input": {"description": "busca campos",
+                       "prompt": "Busca X"}}]}},
+        {"type": "assistant", "message": {"content": [
+            {"type": "tool_use", "id": SUB_RUNNING_TOOLUSEID, "name": "Agent",
+             "input": {"description": "en marcha",
+                       "prompt": "Busca Y"}}]}},
+        {"type": "assistant", "message": {"content": [
+            {"type": "tool_use", "id": SUB_SILENT_TOOLUSEID, "name": "Agent",
+             "input": {"description": "sin noticias",
+                       "prompt": "Busca Z"}}]}},
+        {"type": "user", "message": {"content": [
+            {"type": "tool_result", "tool_use_id": SUB_DONE_TOOLUSEID,
+             "content": [{"type": "text", "text": "listo"}]}]}}))
     return root
 
 
@@ -188,7 +264,7 @@ def build_tree_with_scripts(root):
     note si alguien deja de mirar la sesión viva).
     """
     build_tree(root)
-    proj = os.path.join(root, "-home-user-proj")
+    proj = os.path.join(root, CWD_ENC)
     sd = os.path.join(proj, "sess-ddd")
     _wj(os.path.join(sd, "workflows", "wf_final02.json"), {
         "runId": "wf_final02", "workflowName": "review-changes-2",
@@ -229,7 +305,7 @@ def age_files(secs, *paths):
 
 
 def script_path(root, session, name):
-    return os.path.join(root, "-home-user-proj", session,
+    return os.path.join(root, CWD_ENC, session,
                         "workflows", "scripts", name)
 
 
