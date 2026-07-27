@@ -147,6 +147,46 @@ escrito más recientemente, así un run reanudado reemplaza al registro viejo en
 vez de duplicar o mostrar el estado obsoleto. El discriminador de "journal real"
 es el contenido (`runId` + `workflowProgress`), no el nombre del fichero.
 
+## Configuración — `.claude/bg-monitor.local.md`
+
+El plugin admite settings por-proyecto siguiendo el patrón estándar de Claude
+Code: un fichero `.claude/bg-monitor.local.md` en la raíz del proyecto desde el
+que se lanza el CLI o el servidor web, con frontmatter YAML entre `---`. Es
+**gestionado a mano por el usuario y nunca se versiona** (el repo lo ignora en
+`.gitignore`, `.claude/*.local.md`).
+
+Plantilla (todos los campos son opcionales; falta uno o el fichero entero →
+valor por defecto de fábrica):
+
+```markdown
+---
+port: 8378
+active_window_sec: 1800
+agent_silent_sec: 600
+tmp_root: /ruta/opcional/a/un/tmp-root-alternativo
+---
+
+Notas propias del usuario (opcional, no se procesan).
+```
+
+| Campo | Qué controla | Por defecto |
+|-------|--------------|-------------|
+| `port` | Puerto de `/bg-monitor:web` (`bg-web.py`) | `8378` |
+| `active_window_sec` | Ventana de "actividad reciente" para contar un run/sesión como activo | `1800` (30 min) |
+| `agent_silent_sec` | Segundos sin escribir para que un agente pase a "sin noticias" | `600` (10 min) |
+| `tmp_root` | Base alternativa de las tareas background (`/tmp/claude-*`); un valor con `..` (path traversal) se rechaza y cae al autodetectado | autodetectar |
+
+**Precedencia: un flag de línea de comandos explícito SIEMPRE gana al settings
+file, y el settings file gana al valor de fábrica.** `bg-monitor.py
+--active-window 60` o `/bg-monitor:active --active-window 60` anulan lo que
+diga `active_window_sec` en el fichero, aunque exista; el fichero sólo entra
+en juego cuando no se pasa el flag.
+
+**El servidor web (`/bg-monitor:web`) sólo lee `port` al ARRANCAR.** Editar
+`port` en el fichero no mueve un servidor ya en marcha: hay que pararlo
+(`/bg-monitor:web stop`) y volver a arrancarlo (`/bg-monitor:web`) para que el
+cambio de puerto surta efecto.
+
 ## Modos de salida
 
 - `--markdown` (el que usan los comandos `/bg-monitor:*`): tablas y

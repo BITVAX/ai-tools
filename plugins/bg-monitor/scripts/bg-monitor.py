@@ -60,6 +60,12 @@ for _stream in (sys.stdout, sys.stderr):
 HOME = os.path.expanduser("~")
 DEFAULT_ROOT = os.path.join(HOME, ".claude", "projects")
 
+# Mirror LITERAL de bg-web.DEFAULT_PORT (tarea 16). No se importa desde ahí:
+# bg-web.py YA importa este módulo (ver _load_ws() en bg-web.py) para no
+# reimplementar el parsing (regla del repo); importar en la otra dirección
+# crearía un ciclo. test_settings.py comprueba que ambos literales no diverjan.
+DEFAULT_PORT = 8378
+
 # --- normalización de estados (vocabulario real del CLI) -------------------
 DONE_STATES    = {"done", "completed", "success", "ok"}
 RUN_STATES     = {"running", "working", "active", "in_progress"}
@@ -661,6 +667,98 @@ FUTURE_GRACE_SEC = 120
 AGENT_SILENT_SEC = 600  # 10 min
 
 
+# --- settings de usuario: .claude/bg-monitor.local.md (tarea 16) -----------
+# Patrón "plugin-settings" de Claude Code: frontmatter YAML entre '---' en un
+# fichero por-proyecto, gestionado a mano por el usuario, NUNCA versionado
+# (ver .gitignore). El plugin es stdlib puro (ver CLAUDE.md del repo) así que
+# el parser es DELIBERADAMENTE artesanal -- nada de `import yaml`, que no es
+# stdlib. No hace falta más que cuatro escalares: no hay listas, ni anidado,
+# ni multi-línea.
+_SETTINGS_INT_FIELDS = ("port", "active_window_sec", "agent_silent_sec")
+
+
+def load_settings(cwd=None):
+    """Lee <cwd o os.getcwd()>/.claude/bg-monitor.local.md y devuelve
+    {port, active_window_sec, agent_silent_sec, tmp_root}.
+
+    Cualquier campo AUSENTE o MAL FORMADO cae al valor de fábrica
+    (DEFAULT_PORT/ACTIVE_WINDOW_SEC/AGENT_SILENT_SEC/None) -- campo a campo,
+    no fichero a fichero: un 'port' con un valor no numérico no debe tirar un
+    'active_window_sec' bueno que esté al lado.
+
+    NUNCA lanza -- mismo principio que read_json_retry()/_scan_task_notifications
+    para datos que escribe/edita OTRO proceso (aquí, a mano, el usuario, con
+    más razón para tolerar un error de formato): fichero ausente, ilegible,
+    con bytes inválidos o sin el '---' de cierre -> defaults completos.
+    encoding="utf-8", errors="replace" (nunca UnicodeDecodeError) y
+    except (OSError, ValueError) alrededor de la apertura (una ruta con un
+    NUL, un directorio con ese nombre en vez de fichero, permisos).
+
+    Claves desconocidas se ignoran. El parser NO es YAML: primera línea
+    '---', pares 'clave: valor' (split en el PRIMER ':', para no romper un
+    valor tipo 'C:\\ruta' en Windows) hasta la segunda '---'; sin esa segunda
+    marca el bloque no está bien formado y se cae a defaults enteros --
+    "no sé dónde termina el frontmatter" es tan poco fiable como no tener
+    ninguno. Los valores se despojan de espacios y, si vienen envueltos en un
+    único par de comillas simples o dobles, de esas comillas.
+
+    Seguridad: un 'tmp_root' que contenga '..' (path traversal -- apuntar
+    fuera del árbol esperado con un '../../lo-que-sea') se RECHAZA -> cae al
+    default (None, que ya significa "autodetectar", ver _bg_tmp_bases()).
+    """
+    defaults = {
+        "port": DEFAULT_PORT,
+        "active_window_sec": ACTIVE_WINDOW_SEC,
+        "agent_silent_sec": AGENT_SILENT_SEC,
+        "tmp_root": None,
+    }
+    path = os.path.join(cwd or os.getcwd(), ".claude", "bg-monitor.local.md")
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            lines = fh.readlines()
+    except (OSError, ValueError):
+        return defaults
+
+    raw = {}
+    in_frontmatter = False
+    closed = False
+    for line in lines:
+        stripped = line.rstrip("\r\n").strip()
+        if stripped == "---":
+            if not in_frontmatter:
+                in_frontmatter = True
+                continue
+            closed = True
+            break
+        if not in_frontmatter or ":" not in stripped:
+            continue
+        key, _, value = stripped.partition(":")
+        key = key.strip()
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
+            value = value[1:-1]
+        if key:
+            raw[key] = value
+
+    if not closed:
+        return defaults  # frontmatter sin cerrar: no se puede confiar en él
+
+    out = dict(defaults)
+    for field in _SETTINGS_INT_FIELDS:
+        if field not in raw:
+            continue
+        try:
+            out[field] = int(raw[field])
+        except (TypeError, ValueError):
+            pass  # malformado -> se queda el default de ese campo
+    if "tmp_root" in raw:
+        v = raw["tmp_root"]
+        if v and ".." not in v:
+            out["tmp_root"] = v
+        # vacío o con '..' -> se queda el default (None)
+    return out
+
+
 def _fs_activity(d, now=None):
     """Epoch de la última escritura observable en el dir de un run vivo.
 
@@ -1053,10 +1151,20 @@ def flat_items(root, tmp_root=None, projects_root=None,
     Desempate determinista: agentId para agentes, taskid para tareas (ambos
     con el mismo prefijo de campo 'agentId' ausente en tareas, así que se usa
     'taskid' cuando 'agentId' no está presente).
+
+    PRECEDENCIA (tarea 16): un 'tmp_root' explícito (el que pondrá --tmp-root
+    cuando exista) SIEMPRE gana; si viene None se resuelve con
+    load_settings()['tmp_root'], que a su vez es None si no hay settings file
+    o no fija ese campo -- en ese caso discover_bg_tasks() sigue autodetectando
+    exactamente como antes de esta tarea (ver _bg_tmp_bases()). Sólo se lee el
+    settings file cuando hace falta (tmp_root explícito no lo toca).
     """
     proot = root if projects_root is None else projects_root
+    resolved_tmp_root = tmp_root
+    if resolved_tmp_root is None:
+        resolved_tmp_root = load_settings()["tmp_root"]
     out = list(flat_agents(root, window_sec))
-    out.extend(discover_bg_tasks(tmp_root=tmp_root, projects_root=proot,
+    out.extend(discover_bg_tasks(tmp_root=resolved_tmp_root, projects_root=proot,
                                  window_sec=window_sec))
     out.sort(key=lambda e: (-live_activity_of(e),
                             str(e.get("agentId") or e.get("taskid"))))
@@ -3279,12 +3387,22 @@ def main():
     ap.add_argument("--json", action="store_true", help="salida JSON")
     ap.add_argument("--markdown", "--md", action="store_true", dest="markdown",
                     help="salida Markdown (tablas/cabeceras para la UI)")
-    ap.add_argument("--active-window", type=int, default=ACTIVE_WINDOW_SEC,
+    ap.add_argument("--active-window", type=int, default=None,
                     dest="active_window",
                     help="seg. máx. desde la última escritura del run (journal "
                          "vivo o transcript de cualquier agente) para contarlo "
-                         f"como activo (def: {ACTIVE_WINDOW_SEC})")
+                         f"como activo (def: {ACTIVE_WINDOW_SEC}, o "
+                         "active_window_sec de .claude/bg-monitor.local.md "
+                         "si existe)")
     args = ap.parse_args()
+
+    # PRECEDENCIA (tarea 16): --active-window explícito > settings file >
+    # default de fábrica. default=None arriba es el CENTINELA que distingue
+    # "no lo pasaron" de "pasaron justo el valor por defecto" -- con
+    # default=ACTIVE_WINDOW_SEC (como antes de esta tarea) ambos casos son
+    # indistinguibles y el settings file nunca podría aplicarse.
+    if args.active_window is None:
+        args.active_window = load_settings()["active_window_sec"]
 
     if not os.path.isdir(args.root):
         print(f"No existe el directorio de proyectos: {args.root}",

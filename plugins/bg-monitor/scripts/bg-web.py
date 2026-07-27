@@ -1279,17 +1279,37 @@ def main():
         description="Monitor web de los workflows de Claude Code.")
     ap.add_argument("action", nargs="?", choices=["stop"],
                     help="'stop' = parar el servidor")
-    ap.add_argument("--port", type=int, default=DEFAULT_PORT)
+    ap.add_argument("--port", type=int, default=None,
+                    help="def: %d, o 'port' de .claude/bg-monitor.local.md "
+                         "si existe (RESTART del servidor para que un cambio "
+                         "de puerto surta efecto)" % DEFAULT_PORT)
     ap.add_argument("--root", default=ws.DEFAULT_ROOT,
                     help="dir de proyectos (def: ~/.claude/projects)")
     ap.add_argument("--active-window", type=int,
-                    default=ws.ACTIVE_WINDOW_SEC, dest="active_window")
+                    default=None, dest="active_window",
+                    help="def: %d, o 'active_window_sec' de "
+                         ".claude/bg-monitor.local.md si existe"
+                         % ws.ACTIVE_WINDOW_SEC)
     ap.add_argument("--ensure", action="store_true",
                     help="arranca en background si no corre ya; imprime URL")
     ap.add_argument("--stop", action="store_true")
     ap.add_argument("--ensure-tries", type=int, default=50,
                     help=argparse.SUPPRESS)
     args = ap.parse_args()
+
+    # PRECEDENCIA (tarea 16): --port/--active-window explícitos > settings
+    # file (.claude/bg-monitor.local.md del cwd donde se lanza bg-web.py) >
+    # default de fábrica. default=None arriba es el CENTINELA que distingue
+    # "no lo pasaron" de "pasaron el valor por defecto"; sin él el settings
+    # file no podría aplicarse nunca. Un cambio de puerto en el fichero sólo
+    # se recoge al ARRANCAR el proceso -- de ahí el aviso en el --help y en
+    # el README: el servidor ya vivo sigue en el puerto con el que arrancó.
+    settings = ws.load_settings()
+    if args.port is None:
+        args.port = settings["port"]
+    if args.active_window is None:
+        args.active_window = settings["active_window_sec"]
+
     url = "http://127.0.0.1:%d" % args.port
 
     if args.stop or args.action == "stop":

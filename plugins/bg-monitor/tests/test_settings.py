@@ -1,0 +1,383 @@
+"""load_settings() — .claude/bg-monitor.local.md, tarea 16.
+
+Patrón "plugin-settings" de Claude Code: frontmatter YAML entre '---' en un
+fichero por-PROYECTO (bajo el cwd desde el que se lanza el CLI/servidor),
+gestionado a mano por el usuario, NUNCA versionado (ver .gitignore). El
+plugin es stdlib puro (ver CLAUDE.md), así que el parser de load_settings()
+es artesanal a propósito -- nada de `import yaml`.
+
+PRECEDENCIA que este fichero fija con tests, no sólo con el docstring de
+load_settings(): explícito (CLI / parámetro) > settings file > default de
+fábrica. Los tests de precedencia DRIVEAN main() de verdad (via run_cli, el
+mismo helper que ya usa test_agent.py) y flat_items() -- nunca sólo
+load_settings() a solas -- porque el bug real que esto puede esconder está en
+la resolución del argparse (un default mal puesto que nunca deja distinguir
+"no me lo pasaron" de "me pasaron el valor por defecto"), no en el parser de
+frontmatter.
+
+Nunca se toca el `.claude` real del repo/proyecto: cada test usa un cwd
+temporal propio (tempfile) y pasa `cwd=` explícito a load_settings(), o
+monkeypatchea os.getcwd() vía os.chdir() sólo dentro de un tmpdir, siempre
+restaurado en el finally.
+"""
+import contextlib
+import io
+import os
+import shutil
+import sys
+import tempfile
+import unittest
+import unittest.mock
+
+import fixtures
+
+web = fixtures.load_web()
+ws = web.ws
+
+
+def _write_settings(cwd, text):
+    path = os.path.join(cwd, ".claude", "bg-monitor.local.md")
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write(text)
+    return path
+
+
+def _defaults():
+    return {
+        "port": ws.DEFAULT_PORT,
+        "active_window_sec": ws.ACTIVE_WINDOW_SEC,
+        "agent_silent_sec": ws.AGENT_SILENT_SEC,
+        "tmp_root": None,
+    }
+
+
+class TmpCwdCase(unittest.TestCase):
+    """Un cwd temporal propio por test, nunca el .claude real del repo."""
+
+    def setUp(self):
+        self.cwd = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.cwd, ignore_errors=True)
+
+
+# --- fichero AUSENTE ---------------------------------------------------
+class TestFileAbsent(TmpCwdCase):
+    def test_no_claude_dir_at_all(self):
+        self.assertEqual(ws.load_settings(cwd=self.cwd), _defaults())
+
+    def test_claude_dir_exists_but_no_settings_file(self):
+        os.makedirs(os.path.join(self.cwd, ".claude"))
+        self.assertEqual(ws.load_settings(cwd=self.cwd), _defaults())
+
+    def test_cwd_default_is_os_getcwd(self):
+        # sin cwd= explícito, usa os.getcwd() -- un dir temporal vacío sin
+        # .claude/bg-monitor.local.md da defaults igual que con cwd= pasado.
+        old = os.getcwd()
+        os.chdir(self.cwd)
+        try:
+            self.assertEqual(ws.load_settings(), _defaults())
+        finally:
+            os.chdir(old)
+
+
+# --- fichero BIEN formado -----------------------------------------------
+class TestWellFormed(TmpCwdCase):
+    def test_all_fields_set(self):
+        _write_settings(self.cwd, """---
+port: 9999
+active_window_sec: 60
+agent_silent_sec: 120
+tmp_root: /custom/tmp
+---
+
+# Notas
+Cuerpo markdown que load_settings() ignora.
+""")
+        got = ws.load_settings(cwd=self.cwd)
+        self.assertEqual(got, {
+            "port": 9999,
+            "active_window_sec": 60,
+            "agent_silent_sec": 120,
+            "tmp_root": "/custom/tmp",
+        })
+
+    def test_int_coercion_quoted_and_unquoted(self):
+        _write_settings(self.cwd, '---\nport: "9001"\nactive_window_sec: 42\n---\n')
+        got = ws.load_settings(cwd=self.cwd)
+        self.assertEqual(got["port"], 9001)
+        self.assertIsInstance(got["port"], int)
+        self.assertEqual(got["active_window_sec"], 42)
+        self.assertIsInstance(got["active_window_sec"], int)
+
+    def test_single_quoted_tmp_root_stripped(self):
+        _write_settings(self.cwd, "---\ntmp_root: '/a/b'\n---\n")
+        self.assertEqual(ws.load_settings(cwd=self.cwd)["tmp_root"], "/a/b")
+
+    def test_no_body_still_parses_frontmatter(self):
+        _write_settings(self.cwd, "---\nport: 1234\n---\n")
+        self.assertEqual(ws.load_settings(cwd=self.cwd)["port"], 1234)
+
+
+# --- fichero MAL formado / PARCIAL --------------------------------------
+class TestMalformedPartial(TmpCwdCase):
+    def test_bad_field_defaults_good_field_honored(self):
+        _write_settings(self.cwd,
+                        "---\nport: not-a-number\nactive_window_sec: 42\n---\n")
+        got = ws.load_settings(cwd=self.cwd)
+        self.assertEqual(got["port"], ws.DEFAULT_PORT)   # malformado -> default
+        self.assertEqual(got["active_window_sec"], 42)   # bueno -> honrado
+
+    def test_float_string_port_is_malformed(self):
+        _write_settings(self.cwd, "---\nport: 8080.5\n---\n")
+        self.assertEqual(ws.load_settings(cwd=self.cwd)["port"], ws.DEFAULT_PORT)
+
+    def test_unknown_keys_ignored(self):
+        _write_settings(self.cwd, "---\nfoo: bar\nport: 1234\n---\n")
+        got = ws.load_settings(cwd=self.cwd)
+        self.assertEqual(got["port"], 1234)
+        self.assertNotIn("foo", got)
+
+    def test_empty_frontmatter_all_defaults(self):
+        _write_settings(self.cwd, "---\n---\n")
+        self.assertEqual(ws.load_settings(cwd=self.cwd), _defaults())
+
+    def test_missing_closing_marker_all_defaults(self):
+        # nunca cierra el frontmatter -> no se puede confiar en nada de él
+        _write_settings(self.cwd, "---\nport: 1234\nactive_window_sec: 42\n")
+        self.assertEqual(ws.load_settings(cwd=self.cwd), _defaults())
+
+    def test_blank_and_commentless_lines_skipped(self):
+        _write_settings(self.cwd, "---\n\nport: 1234\n\n---\n")
+        self.assertEqual(ws.load_settings(cwd=self.cwd)["port"], 1234)
+
+
+# --- tmp_root: traversal ---------------------------------------------------
+class TestTmpRootTraversal(TmpCwdCase):
+    def test_dotdot_rejected(self):
+        _write_settings(self.cwd, "---\ntmp_root: ../evil\n---\n")
+        self.assertIsNone(ws.load_settings(cwd=self.cwd)["tmp_root"])
+
+    def test_dotdot_nested_rejected(self):
+        _write_settings(self.cwd, "---\ntmp_root: /safe/../../evil\n---\n")
+        self.assertIsNone(ws.load_settings(cwd=self.cwd)["tmp_root"])
+
+    def test_dotdot_windows_style_rejected(self):
+        _write_settings(self.cwd, "---\ntmp_root: ..\\evil\n---\n")
+        self.assertIsNone(ws.load_settings(cwd=self.cwd)["tmp_root"])
+
+    def test_clean_absolute_path_accepted(self):
+        _write_settings(self.cwd, "---\ntmp_root: /safe/place\n---\n")
+        self.assertEqual(ws.load_settings(cwd=self.cwd)["tmp_root"], "/safe/place")
+
+    def test_empty_tmp_root_value_defaults_to_none(self):
+        _write_settings(self.cwd, "---\ntmp_root:\n---\n")
+        self.assertIsNone(ws.load_settings(cwd=self.cwd)["tmp_root"])
+
+
+# --- ilegible / bytes raros: nunca lanza ------------------------------------
+class TestUnreadableOrOddBytes(TmpCwdCase):
+    def test_invalid_utf8_bytes_never_raise(self):
+        path = os.path.join(self.cwd, ".claude", "bg-monitor.local.md")
+        os.makedirs(os.path.dirname(path))
+        with open(path, "wb") as fh:
+            fh.write(b"---\nport: 1234\n\xff\xfe garbage \x00\n---\n")
+        got = ws.load_settings(cwd=self.cwd)  # no debe lanzar
+        self.assertIn("port", got)
+
+    def test_settings_path_is_a_directory_not_a_file(self):
+        # el nombre del fichero de settings existe pero es un directorio ->
+        # open() lanza OSError (IsADirectoryError es subclase de OSError)
+        path = os.path.join(self.cwd, ".claude", "bg-monitor.local.md")
+        os.makedirs(path)
+        self.assertEqual(ws.load_settings(cwd=self.cwd), _defaults())
+
+    def test_completely_random_bytes_no_frontmatter(self):
+        path = os.path.join(self.cwd, ".claude", "bg-monitor.local.md")
+        os.makedirs(os.path.dirname(path))
+        with open(path, "wb") as fh:
+            fh.write(os.urandom(256))
+        got = ws.load_settings(cwd=self.cwd)  # no debe lanzar
+        self.assertEqual(got["port"], ws.DEFAULT_PORT)
+
+
+class TestDefaultsUseRealConstants(unittest.TestCase):
+    def test_port_default_mirrors_bg_web(self):
+        # bg-monitor.DEFAULT_PORT es un mirror LITERAL de bg-web.DEFAULT_PORT
+        # (bg-web importa bg-monitor, no al revés -- ver bg-web.py _load_ws());
+        # este test es la comprobación de que no diverjan.
+        self.assertEqual(ws.DEFAULT_PORT, web.DEFAULT_PORT)
+
+    def test_defaults_pull_from_module_constants_not_hardcoded(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            got = ws.load_settings(cwd=tmp)
+        self.assertEqual(got["active_window_sec"], ws.ACTIVE_WINDOW_SEC)
+        self.assertEqual(got["agent_silent_sec"], ws.AGENT_SILENT_SEC)
+
+
+# --- PRECEDENCIA: CLI explícito > settings file > default de fábrica -------
+def run_cli(*argv):
+    """Copiado del helper de test_agent.py: main() en proceso, (stdout, code)."""
+    buf = io.StringIO()
+    old, code = sys.argv, 0
+    sys.argv = ["bg-monitor.py"] + list(argv)
+    try:
+        with redirect_stdout_ctx(buf):
+            ws.main()
+    except SystemExit as exc:
+        code = exc.code if isinstance(exc.code, int) else 1
+    finally:
+        sys.argv = old
+    return buf.getvalue(), code
+
+
+def redirect_stdout_ctx(buf):
+    return contextlib.redirect_stdout(buf)
+
+
+class TestPrecedenceMainActiveWindow(TmpCwdCase):
+    """--active-window explícito debe ganar SIEMPRE al settings file, y el
+    settings file debe ganar al default de fábrica cuando no hay flag.
+
+    Drivea main() de verdad (no sólo load_settings()): espía con qué
+    window_sec se llama a discover_active(), que es la función real que
+    main() invoca en la vista por defecto -- así el test falla si algún día
+    se rompe la resolución del argparse (el centinela default=None), no sólo
+    si se rompe el parser de frontmatter.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = fixtures.build_tree(self.tmp.name)
+
+    def _window_used(self, *argv):
+        seen = {}
+        real = ws.discover_active
+
+        def spy(root, window_sec=ws.ACTIVE_WINDOW_SEC):
+            seen["window_sec"] = window_sec
+            return real(root, window_sec)
+
+        old_cwd = os.getcwd()
+        os.chdir(self.cwd)
+        try:
+            with unittest.mock.patch.object(ws, "discover_active", spy):
+                run_cli("--root", self.root, "--markdown", *argv)
+        finally:
+            os.chdir(old_cwd)
+        return seen.get("window_sec")
+
+    def test_no_file_no_flag_uses_builtin_default(self):
+        self.assertEqual(self._window_used(), ws.ACTIVE_WINDOW_SEC)
+
+    def test_settings_file_used_when_no_cli_flag(self):
+        _write_settings(self.cwd, "---\nactive_window_sec: 55\n---\n")
+        self.assertEqual(self._window_used(), 55)
+
+    def test_cli_flag_overrides_settings_file(self):
+        _write_settings(self.cwd, "---\nactive_window_sec: 55\n---\n")
+        self.assertEqual(self._window_used("--active-window", "999"), 999)
+
+    def test_cli_flag_wins_even_without_settings_file(self):
+        self.assertEqual(self._window_used("--active-window", "777"), 777)
+
+
+class TestPrecedenceFlatItemsTmpRoot(TmpCwdCase):
+    """flat_items(): tmp_root explícito > settings file > None (autodetectar).
+
+    'tmp_root explícito' representa aquí el futuro --tmp-root de CLI (tareas
+    13/14, ver docstring de flat_items()): quien lo exponga sólo tiene que
+    pasar su valor (o None si el usuario no lo puso) a flat_items(), y esta
+    resolución ya se encarga del resto.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = fixtures.build_tree(self.tmp.name)
+
+    def _tmp_root_used(self, explicit_tmp_root):
+        seen = {}
+        real = ws.discover_bg_tasks
+
+        def spy(tmp_root=None, **kw):
+            seen["tmp_root"] = tmp_root
+            return real(tmp_root=tmp_root, **kw)
+
+        old_cwd = os.getcwd()
+        os.chdir(self.cwd)
+        try:
+            with unittest.mock.patch.object(ws, "discover_bg_tasks", spy):
+                ws.flat_items(self.root, tmp_root=explicit_tmp_root)
+        finally:
+            os.chdir(old_cwd)
+        return seen.get("tmp_root")
+
+    def test_no_file_no_explicit_stays_none_autodetect(self):
+        self.assertIsNone(self._tmp_root_used(None))
+
+    def test_settings_file_used_when_explicit_omitted(self):
+        target = os.path.join(self.cwd, "custom-tmp-base")
+        _write_settings(self.cwd, "---\ntmp_root: %s\n---\n" % target)
+        self.assertEqual(self._tmp_root_used(None), target)
+
+    def test_explicit_beats_settings_file(self):
+        target = os.path.join(self.cwd, "custom-tmp-base")
+        _write_settings(self.cwd, "---\ntmp_root: %s\n---\n" % target)
+        explicit = os.path.join(self.cwd, "explicit-tmp-base")
+        self.assertEqual(self._tmp_root_used(explicit), explicit)
+
+
+class TestPrecedenceBgWebPort(TmpCwdCase):
+    """bg-web.py main(): --port/--active-window explícitos ganan al settings
+    file, que gana al default de fábrica. No arranca un servidor real (sin
+    red aquí): sólo se comprueba la RESOLUCIÓN de args antes de bind."""
+
+    def _resolve(self, argv, settings_text=None):
+        if settings_text is not None:
+            _write_settings(self.cwd, settings_text)
+        old_argv, old_cwd = sys.argv, os.getcwd()
+        sys.argv = ["bg-web.py"] + list(argv)
+        os.chdir(self.cwd)
+        captured = {}
+
+        class _FakeServer(object):
+            def serve_forever(self_inner):
+                pass
+
+        def fake_make_server(root, port, window):
+            captured["port"] = port
+            captured["window"] = window
+            return _FakeServer()
+
+        try:
+            with unittest.mock.patch.object(web, "make_server", fake_make_server):
+                web.main()
+        finally:
+            sys.argv = old_argv
+            os.chdir(old_cwd)
+        return captured
+
+    def test_no_file_no_flag_uses_builtin_defaults(self):
+        got = self._resolve([])
+        self.assertEqual(got["port"], web.DEFAULT_PORT)
+        self.assertEqual(got["window"], ws.ACTIVE_WINDOW_SEC)
+
+    def test_settings_file_used_when_no_flags(self):
+        got = self._resolve([], settings_text="---\nport: 9500\n"
+                                              "active_window_sec: 33\n---\n")
+        self.assertEqual(got["port"], 9500)
+        self.assertEqual(got["window"], 33)
+
+    def test_cli_flags_override_settings_file(self):
+        got = self._resolve(["--port", "9600", "--active-window", "44"],
+                            settings_text="---\nport: 9500\n"
+                                          "active_window_sec: 33\n---\n")
+        self.assertEqual(got["port"], 9600)
+        self.assertEqual(got["window"], 44)
+
+
+if __name__ == "__main__":
+    unittest.main()

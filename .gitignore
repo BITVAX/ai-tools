@@ -5,3 +5,7 @@ __pycache__/
 *.bak
 *.swp
 .memsearch/
+
+# Settings de plugin por-proyecto (patrón plugin-settings de Claude Code):
+# gestionadas a mano por cada usuario, nunca compartidas/versionadas.
+.claude/*.local.md
