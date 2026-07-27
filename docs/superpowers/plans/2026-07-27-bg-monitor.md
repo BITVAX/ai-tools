@@ -29,7 +29,7 @@ Every task's requirements implicitly include this section.
 
 Deterministic. Deliverable: a new plugin identical in behavior to `workflow-status` under the new name, on port 8378, with the ported suite green and `validate --strict` passing. Nothing under `plugins/workflow-status/` changes.
 
-### Task P0.1: Copy the tree and rename the plugin identity
+### Task 1: Copy the tree and rename the plugin identity
 
 **Files:**
 - Create: `plugins/bg-monitor/**` (copy of `plugins/workflow-status/**`)
@@ -83,7 +83,7 @@ git add plugins/bg-monitor .claude-plugin/marketplace.json
 git commit -m "feat(bg-monitor): portar workflow-status al plugin nuevo (:8378, v0.1.0)"
 ```
 
-### Task P0.2: Rename command files and internal identifiers
+### Task 2: Rename command files and internal identifiers
 
 **Files:**
 - Modify: `plugins/bg-monitor/commands/*.md`, `plugins/bg-monitor/README.md`
@@ -136,7 +136,7 @@ Deliverable: `bg-monitor` discovers pure `Agent`/`Task` subagents, grouped by se
 - `agent-<id>.meta.json` → `{agentType, description, toolUseId, spawnDepth}`.
 - **done** ⇔ the parent session `<root>/<cwd-encoded>/<session-id>.jsonl` contains a `tool_result` whose `content[].tool_use_id == meta.toolUseId` (record `type:"user"`). The spawn is the matching `tool_use` (`id==toolUseId`, `name=="Agent"`).
 
-### Task P1.1: Parent-session `tool_result` index (done-detection primitive)
+### Task 3: Parent-session `tool_result` index (done-detection primitive)
 
 **Files:**
 - Modify: `plugins/bg-monitor/scripts/bg-monitor.py`
@@ -156,7 +156,7 @@ from bg_monitor import parent_session_path, session_tool_results  # loaded via i
 
 class TestToolResults(unittest.TestCase):
     def test_finished_tooluseid_is_in_the_set(self):
-        root = fixtures.build_tree(self.tmp)   # extended in P1.2 to add a subagent session
+        root = fixtures.build_tree(self.tmp)   # extended in 4 to add a subagent session
         p = parent_session_path(root, fixtures.CWD_ENC, fixtures.SUB_SESSION)
         self.assertIn(fixtures.SUB_DONE_TOOLUSEID, session_tool_results(p))
     def test_unfinished_tooluseid_is_absent(self):
@@ -170,7 +170,7 @@ class TestToolResults(unittest.TestCase):
 - [ ] **Step 2: Run it — expect ImportError / fixture attrs missing (fails).**
 
 Run: `python3 -m unittest test_subagents -v` (from the tests dir)
-Expected: FAIL (functions/fixtures not defined). Fixtures land in P1.2 — for now assert the import fails.
+Expected: FAIL (functions/fixtures not defined). Fixtures land in 4 — for now assert the import fails.
 
 - [ ] **Step 3: Implement `parent_session_path` + `session_tool_results`**
 
@@ -204,11 +204,11 @@ def session_tool_results(path):
 ```
 (Use the existing `FileCache` API; if `get` doesn't take a producer variant, mirror `read_json_retry`'s caching call. Cached value is a read-only `set` — never mutate it downstream.)
 
-- [ ] **Step 4: (deferred)** test passes after P1.2 adds the fixtures. Proceed to P1.2, then return and run Step 1's tests green.
+- [ ] **Step 4: (deferred)** test passes after 4 adds the fixtures. Proceed to 4, then return and run Step 1's tests green.
 
-- [ ] **Step 5: Commit** (with P1.2, since the tests depend on the fixtures)
+- [ ] **Step 5: Commit** (with 4, since the tests depend on the fixtures)
 
-### Task P1.2: Extend `build_tree()` with a subagent session
+### Task 4: Extend `build_tree()` with a subagent session
 
 **Files:**
 - Modify: `plugins/bg-monitor/tests/fixtures.py`
@@ -224,7 +224,7 @@ def session_tool_results(path):
 
 - [ ] **Step 2: Keep clocks pull-apart-able** — write all records, then `age_files()` the silent agent past `AGENT_SILENT_SEC`. Do not rely on equal mtimes.
 
-- [ ] **Step 3: Run P1.1's tests** → green now.
+- [ ] **Step 3: Run 3's tests** → green now.
 
 Run: `python3 -m unittest test_subagents -v`
 Expected: PASS.
@@ -236,7 +236,7 @@ git add plugins/bg-monitor/scripts/bg-monitor.py plugins/bg-monitor/tests/test_s
 git commit -m "feat(bg-monitor): done-detection de subagentes por tool_result de la sesión padre"
 ```
 
-### Task P1.3: Discover subagent sessions (census + states)
+### Task 5: Discover subagent sessions (census + states)
 
 **Files:**
 - Modify: `plugins/bg-monitor/scripts/bg-monitor.py`
@@ -272,7 +272,7 @@ def test_excludes_workflow_agents(self):
 
 - [ ] **Step 5: Commit** `feat(bg-monitor): censo de subagentes puros agrupado por sesión`.
 
-### Task P1.4: Flat recent-agents list (cross-source)
+### Task 6: Flat recent-agents list (cross-source)
 
 **Files:**
 - Modify: `plugins/bg-monitor/scripts/bg-monitor.py`
@@ -287,7 +287,7 @@ def test_excludes_workflow_agents(self):
 - [ ] **Step 4: Run — PASS.**
 - [ ] **Step 5: Commit** `feat(bg-monitor): vista plana de agentes cruzando workflows y subagentes`.
 
-### Task P1.5: CLI surface + renderers (3 modes) for subagents
+### Task 7: CLI surface + renderers (3 modes) for subagents
 
 **Files:**
 - Modify: `plugins/bg-monitor/scripts/bg-monitor.py`, `plugins/bg-monitor/commands/` (add `subagents.md`, `agents.md`, `session.md`)
@@ -303,7 +303,7 @@ def test_excludes_workflow_agents(self):
 - [ ] **Step 4: Run — PASS**, plus full suite + `validate --strict`.
 - [ ] **Step 5: Commit** `feat(bg-monitor): comandos :subagents/:agents/:session y --agent sobre subagentes`.
 
-### Task P1.6: Live view includes subagent sessions
+### Task 8: Live view includes subagent sessions
 
 **Files:**
 - Modify: `plugins/bg-monitor/scripts/bg-monitor.py`
@@ -316,7 +316,7 @@ def test_excludes_workflow_agents(self):
 - [ ] **Step 2: Run — FAIL. Step 3: Implement the merge. Step 4: PASS.**
 - [ ] **Step 5: Commit** `feat(bg-monitor): la vista viva incluye sesiones de subagentes`.
 
-### Task P1.7: Web dashboard — subagent section + API
+### Task 9: Web dashboard — subagent section + API
 
 **Files:**
 - Modify: `plugins/bg-monitor/scripts/bg-web.py` (endpoints + `PAGE`)
@@ -348,7 +348,7 @@ Deliverable: `bg-monitor` lists background Bash tasks with `running`/`done`/`fai
   - **command**: find the `tool_result` whose text contains `Command running in background with ID: <taskid>` → its `tool_use_id` → the `Bash` `tool_use` with that `id` → `input.command`, `input.run_in_background`.
   - **status/exit**: records `type:"queue-operation"` whose `content` string contains `<task-notification>` with a matching `<task-id><taskid></task-id>` and `<status>completed|failed</status>` (parse exit code from the same text if present).
 
-### Task P2.1: Investigation — nail the notification text format
+### Task 10: Investigation — nail the notification text format
 
 **Files:**
 - Create: `plugins/bg-monitor/tests/data/README-task-format.md` (a short note recording the exact strings observed)
@@ -365,21 +365,21 @@ PY
 - [ ] **Step 2:** Record verbatim in the README: the exact launch-text prefix, the `<task-notification>` tag names actually present (`<task-id>`, `<status>`, exit field), and the status vocabulary (`completed`/`failed`/others). This file is the spec the parser tests assert against.
 - [ ] **Step 3: Commit** `test(bg-monitor): formato real de las task-notifications`.
 
-### Task P2.2: Parent-session task index (command + status)
+### Task 11: Parent-session task index (command + status)
 
 **Files:**
 - Modify: `plugins/bg-monitor/scripts/bg-monitor.py`
 - Test: `plugins/bg-monitor/tests/test_tasks.py` (create), `fixtures.py`
 
 **Interfaces:**
-- Produces: `session_task_info(parent_path) -> dict[str, dict]` — `taskid -> {command, run_in_background, status, exit}` (any field `None` when absent). Cached via `FileCache`; `errors="replace"`; `(OSError, ValueError)` → `{}`; per-record `try`. Uses the two mechanisms from P2.1, matched by exact strings recorded there.
+- Produces: `session_task_info(parent_path) -> dict[str, dict]` — `taskid -> {command, run_in_background, status, exit}` (any field `None` when absent). Cached via `FileCache`; `errors="replace"`; `(OSError, ValueError)` → `{}`; per-record `try`. Uses the two mechanisms from 10, matched by exact strings recorded there.
 
 - [ ] **Step 1:** Extend `fixtures.build_tree()`: a `TMP_ROOT/<CWD_ENC>/<TASK_SESSION>/tasks/` with a **done** task (`.output` + a `completed` notification and its launch tool_result/command in the parent), a **failed** task (`failed`/nonzero exit), and a **running** task (`.output`, no notification). Add module attrs `TASK_SESSION`, `TASK_DONE_ID`, `TASK_FAILED_ID`, `TASK_RUNNING_ID`, `TASK_DONE_CMD`.
 - [ ] **Step 2: Failing tests** — `session_task_info` returns command+`completed` for the done task, `failed`+exit for the failed one, and `{status:None}`-ish for the running one; unreadable parent → `{}`.
 - [ ] **Step 3: Run — FAIL. Step 4: Implement. Step 5: Run — PASS.**
 - [ ] **Step 6: Commit** `feat(bg-monitor): índice de tareas background desde la sesión padre`.
 
-### Task P2.3: Discover background tasks
+### Task 12: Discover background tasks
 
 **Files:**
 - Modify: `plugins/bg-monitor/scripts/bg-monitor.py`
@@ -390,10 +390,10 @@ PY
 
 - [ ] **Step 1: Failing tests** — three tasks discovered with correct states/commands; a task whose parent session is missing still appears (id + mtime, `status:None`, `state:"running"`), never crashes.
 - [ ] **Step 2: Run — FAIL. Step 3: Implement. Step 4: PASS.**
-- [ ] **Step 5:** Add tasks to `flat_agents` (rename to `flat_items` or keep and add a sibling `flat_items` unioning agents+tasks — pick one, update P1.4 callers). Test the flat list now includes tasks.
+- [ ] **Step 5:** Add tasks to `flat_agents` (rename to `flat_items` or keep and add a sibling `flat_items` unioning agents+tasks — pick one, update 6 callers). Test the flat list now includes tasks.
 - [ ] **Step 6: Commit** `feat(bg-monitor): discovery de tareas background`.
 
-### Task P2.4: CLI `:tasks` + `:task <id>` + live view + 3 modes
+### Task 13: CLI `:tasks` + `:task <id>` + live view + 3 modes
 
 **Files:**
 - Modify: `plugins/bg-monitor/scripts/bg-monitor.py`, `commands/tasks.md`, `commands/task.md`
@@ -406,7 +406,7 @@ PY
 - [ ] **Step 2: Run — FAIL. Step 3: Implement + two command files (verbatim print). Step 4: PASS + full suite + validate.**
 - [ ] **Step 5: Commit** `feat(bg-monitor): comandos :tasks/:task y tareas en la vista viva`.
 
-### Task P2.5: Web dashboard — tasks section
+### Task 14: Web dashboard — tasks section
 
 **Files:**
 - Modify: `plugins/bg-monitor/scripts/bg-web.py` (endpoints + `PAGE`)
@@ -424,7 +424,7 @@ PY
 
 ## Phase 3 — Docs + deprecation note
 
-### Task P3.1: bg-monitor CLAUDE.md/README + marketplace description
+### Task 15: bg-monitor CLAUDE.md/README + marketplace description
 
 **Files:**
 - Create/Modify: `plugins/bg-monitor/README.md`, root `CLAUDE.md` (add a bg-monitor section describing the three sources and that it supersedes workflow-status), `.claude-plugin/marketplace.json` (bg-monitor description lists all commands).
@@ -437,6 +437,6 @@ PY
 
 ## Self-Review (author checklist — done)
 
-- **Spec coverage:** three sources → Phases 0/1/2; both visions → P1.3+P1.4 (grouped+flat) reused for tasks in P2.3; web superset → P1.7+P2.5; read-only scope → no kill task in plan (phase 4 explicitly out); rename/replace → Phase 0 + P3.1; ports → Global Constraints + P0.1.
-- **Placeholder scan:** the two investigation tasks (P2.1, and the deferred fixture in P1.1→P1.2) are *deliberate* empirical steps that produce concrete artifacts, not "TODO"s; all code steps carry real signatures/logic. No "add error handling" hand-waves — the defensive contract is in Global Constraints and each reader spells out `errors="replace"` + `except (OSError, ValueError)`.
-- **Type consistency:** `session_tool_results`/`session_task_info` return `set`/`dict`; `discover_subagent_sessions`/`discover_bg_tasks` return `list[dict]` with a `kind` tag; `flat_*` unions them; done-detection is `toolUseId in session_tool_results(parent)` throughout. The flat-list function name is decided in P2.3 (unify on one) — callers updated there.
+- **Spec coverage:** three sources → Phases 0/1/2; both visions → 5+6 (grouped+flat) reused for tasks in 12; web superset → 9+14; read-only scope → no kill task in plan (phase 4 explicitly out); rename/replace → Phase 0 + 15; ports → Global Constraints + 1.
+- **Placeholder scan:** the two investigation tasks (10, and the deferred fixture in 3→4) are *deliberate* empirical steps that produce concrete artifacts, not "TODO"s; all code steps carry real signatures/logic. No "add error handling" hand-waves — the defensive contract is in Global Constraints and each reader spells out `errors="replace"` + `except (OSError, ValueError)`.
+- **Type consistency:** `session_tool_results`/`session_task_info` return `set`/`dict`; `discover_subagent_sessions`/`discover_bg_tasks` return `list[dict]` with a `kind` tag; `flat_*` unions them; done-detection is `toolUseId in session_tool_results(parent)` throughout. The flat-list function name is decided in 12 (unify on one) — callers updated there.
