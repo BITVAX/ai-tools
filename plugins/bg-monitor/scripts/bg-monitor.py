@@ -824,6 +824,67 @@ def discover_subagent_sessions(root, window_sec=ACTIVE_WINDOW_SEC):
     return out
 
 
+def _flatten_unit(m, kind, unit_id, unit_kind):
+    """Agentes de UNA unidad viva (un run de discover_active() o una sesión
+    de discover_subagent_sessions()) como entradas planas.
+
+    Ambas funciones exponen el mismo censo — 'order' (lista de agentId),
+    'details' (dict agentId -> det ya calculado por _live_agent_detail, sin
+    volver a tocar el transcript), 'done' (dict) y 'silent' (lista) — así que
+    esto no reparsea nada: sólo copia lo que discover_active()/
+    discover_subagent_sessions() ya calcularon y le añade las cuatro cosas
+    que dan sentido a una lista PLANA cruzando fuentes: 'kind', el id de la
+    unidad, el estado por agente y la actividad de la unidad (vía
+    live_activity_of(), nunca m['mtime'] ni un os.stat propio)."""
+    details = m.get("details") or {}
+    done = m.get("done") or {}
+    silent = set(m.get("silent") or [])
+    act = live_activity_of(m)
+    out = []
+    for aid in (m.get("order") or []):
+        det = details.get(aid) or {}
+        if not isinstance(det, dict):
+            det = {}
+        state = ("done" if aid in done
+                 else "silent" if aid in silent else "running")
+        entry = dict(det)  # copia: nunca mutar el det compartido del modelo
+        entry.update({
+            "kind": kind, "unitKind": unit_kind, "unit": unit_id,
+            "agentId": aid, "state": state, "activity": act,
+        })
+        out.append(entry)
+    return out
+
+
+def flat_agents(root, window_sec=ACTIVE_WINDOW_SEC):
+    """Lista PLANA de agentes cruzando AMBAS fuentes vivas: los runs de
+    discover_active() (Workflow tool) y las sesiones de
+    discover_subagent_sessions() (Agent/Task tool sin Workflow), una entrada
+    por agente, ordenada por actividad DESCENDENTE.
+
+    Cada entrada lleva 'kind' ('workflow' | 'subagent'), 'unit' (el runId o
+    el session al que pertenece — ver 'unitKind'), su 'state'
+    ('running'/'silent'/'done') y su 'activity', además de los campos de
+    detalle que ambos discovery ya calcularon (type, role, prompt, calls,
+    tokens, last_tool, start_ts, end_ts, last_write, result). No se vuelve a
+    leer ni un transcript aquí: todo sale de los 'details' que
+    discover_active()/discover_subagent_sessions() ya construyeron.
+
+    La actividad ordenada es la de la UNIDAD (run/sesión), leída SIEMPRE vía
+    live_activity_of() — no hay un reloj por agente independiente del de su
+    unidad en este modelo. Desempate por agentId: dos agentes de la misma
+    unidad comparten la misma actividad, y sin un desempate determinista el
+    orden entre ellos cambiaría de una llamada a otra.
+    """
+    out = []
+    for m in discover_active(root, window_sec):
+        out.extend(_flatten_unit(m, "workflow", m.get("runId"), "run"))
+    for s in discover_subagent_sessions(root, window_sec):
+        out.extend(_flatten_unit(s, "subagent", s.get("session"), "session"))
+    out.sort(key=lambda e: (-live_activity_of(e), str(e.get("agentId"))))
+    return out
+
+
 def _agent_ids_on_disk(d):
     """agentIds cuyo transcript existe en el dir de un run vivo.
 

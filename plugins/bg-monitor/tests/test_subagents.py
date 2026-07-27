@@ -326,5 +326,67 @@ class TestSubagentOrderByTimestamp(unittest.TestCase):
                           ["aid-a", "aid-b", "aid-c", "aid-y", "aid-z"])
 
 
+class TestFlatAgents(SubagentTreeCase):
+    """flat_agents(): unión de discover_active() (workflows vivos) y
+    discover_subagent_sessions() (subagentes puros) en una lista PLANA, cada
+    entrada etiquetada con su 'kind' y ordenada por actividad de su unidad
+    (leída vía live_activity_of, nunca un mtime crudo)."""
+
+    def test_contains_agents_from_both_sources(self):
+        flat = ws.flat_agents(self.root)
+        kinds = {e["kind"] for e in flat}
+        self.assertEqual(kinds, {"workflow", "subagent"})
+
+    def test_workflow_agents_are_present_with_their_unit(self):
+        flat = ws.flat_agents(self.root)
+        wf_entries = [e for e in flat if e["kind"] == "workflow"]
+        # censo de wf_live01: alive1, alive2 (journal) + abroken (transcript
+        # en disco sin evento 'started', ver build_tree())
+        self.assertEqual({e["agentId"] for e in wf_entries},
+                          {"alive1", "alive2", "abroken"})
+        self.assertEqual({e["unit"] for e in wf_entries}, {"wf_live01"})
+
+    def test_subagent_agents_are_present_with_their_unit(self):
+        flat = ws.flat_agents(self.root)
+        sub_entries = [e for e in flat if e["kind"] == "subagent"]
+        self.assertEqual({e["agentId"] for e in sub_entries}, {
+            fixtures.SUB_DONE_AGENT, fixtures.SUB_RUNNING_AGENT,
+            fixtures.SUB_SILENT_AGENT})
+        self.assertEqual({e["unit"] for e in sub_entries},
+                          {fixtures.SUB_SESSION})
+
+    def test_each_entry_carries_a_readable_state(self):
+        flat = ws.flat_agents(self.root)
+        for e in flat:
+            self.assertIn(e["state"], ("running", "silent", "done"))
+
+    def test_sorted_by_activity_descending(self):
+        flat = ws.flat_agents(self.root)
+        activities = [ws.live_activity_of(e) for e in flat]
+        self.assertEqual(activities, sorted(activities, reverse=True))
+
+    def test_activity_is_always_readable_through_the_accessor(self):
+        # sólo entran unidades que pasaron el gate de discover_active()/
+        # discover_subagent_sessions(), así que su actividad nunca es 0/None.
+        flat = ws.flat_agents(self.root)
+        for e in flat:
+            self.assertGreater(ws.live_activity_of(e), 0.0)
+
+    def test_stable_across_two_consecutive_calls(self):
+        f1 = [e["agentId"] for e in ws.flat_agents(self.root)]
+        f2 = [e["agentId"] for e in ws.flat_agents(self.root)]
+        self.assertEqual(f1, f2)
+
+    def test_done_state_marks_the_finished_workflow_agent(self):
+        flat = ws.flat_agents(self.root)
+        by_id = {e["agentId"]: e for e in flat if e["kind"] == "workflow"}
+        self.assertEqual(by_id["alive1"]["state"], "done")
+
+    def test_done_state_marks_the_finished_subagent(self):
+        flat = ws.flat_agents(self.root)
+        by_id = {e["agentId"]: e for e in flat if e["kind"] == "subagent"}
+        self.assertEqual(by_id[fixtures.SUB_DONE_AGENT]["state"], "done")
+
+
 if __name__ == "__main__":
     unittest.main()
