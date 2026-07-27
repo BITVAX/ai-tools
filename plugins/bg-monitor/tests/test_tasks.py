@@ -24,7 +24,6 @@ central es cross-platform: nada de os.getuid() sin guardia hasattr(), nada de
 import io
 import json
 import os
-import re
 import sys
 import tempfile
 import unittest
