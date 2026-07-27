@@ -1,151 +1,146 @@
 # bg-monitor
 
-Plugin de Claude Code para **inspeccionar el estado de los workflows** lanzados
-con el `Workflow` tool (multi-agente). Aporta los comandos
-**`/bg-monitor:active`**, **`:list`**, **`:all`**, **`:run`**, **`:agent`**
-y **`:web`**.
+Plugin de Claude Code para **inspeccionar toda la actividad de background**
+que Claude Code deja escrita en disco, sin relanzar ni parar nada
+(monitor de solo lectura). Es el **superset** de `workflow-status`: cubre
+las mismas capacidades (vista viva, histórico, deep-dive de un agente,
+dashboard web) más dos fuentes que `workflow-status` no ve. Ver
+[«Reemplaza a `workflow-status`»](#reemplaza-a-workflow-status) más abajo.
 
-## Qué muestra
+## Las tres fuentes
 
-- **Índice** de todos los runs (estado, agentes, duración, inicio, nombre).
-- **Progreso por fase** — siempre todas las fases, con hechas/total y estado
-  (✅ completa · ▶ en curso · ⏳ pendiente · ◐ parcial).
-- **Tareas terminadas** + la acción/resultado de cada agente.
-- **Qué queda** (en cola / bloqueados) y **qué se está haciendo** (en curso).
-- **Resumen del transcript** del agente en curso (traza tool-a-tool + último
-  texto). Si no hay ninguno vivo, resume el último agente finalizado.
+- **Workflow runs** — lo que ya cubría `workflow-status`: runs lanzados con
+  el tool `Workflow`, agrupados por `runId`, con sus agentes.
+- **Subagentes puros** — spawns del tool `Agent`/`Task` **sin** pasar por
+  `Workflow`. Se agrupan por la **sesión** que los lanzó (no hay `runId`);
+  cada sesión con al menos un subagente es una "unidad", análoga a un run.
+- **Tareas en background** — comandos `Bash(run_in_background=true)`. Cada
+  tarea es su propia unidad (no agrupa nada dentro).
 
-Funciona igual con workflows **vivos** (agentes escribiendo su transcript) que
-**inactivos** (`completed` / `aborted` / `failed`).
+Las tres se leen del mismo sitio y con el mismo criterio: el **censo es
+siempre lo que hay en disco** (transcript de agente / `.output` de tarea),
+nunca el journal ni la sesión padre — esos solo aportan el estado terminal
+(`result`, `task-notification`) y algo de metadata (nombre, comando). Un
+agente o tarea es **silencioso** cuando tiene transcript pero lleva un rato
+sin escribir y nadie registró su fin — se reporta como tal («sin noticias
+hace X»), nunca como terminado por defecto.
 
-## Uso
+## Las dos vistas
 
-Cada subcomando es un modo del inspector (salvo `:web`, que levanta el monitor en
-el navegador — ver más abajo). `:active` muestra **solo el/los
-workflow(s) activos en vivo** — lo que corre AHORA mismo, reconstruido de los
-**transcripts** de sus agentes; si no hay ninguno, una sola línea lo dice. El
-histórico queda en `:all` / `:list`.
+Para las tres fuentes hay siempre dos maneras de mirarlas:
 
-En `:active`, **cada agente** muestra su **tipo** (`agentType`), su **duración**
-(los terminados el total; los en curso el tiempo transcurrido), la **carga** (nº
-de tool-calls + out-tokens), su **última tool / acción en curso** y la **tarea
-que se le encargó**. La duración se reconstruye del transcript del agente porque
-el journal vivo no lleva timestamps. Debajo se listan las **fases** del workflow
-como plan; los agentes aún no arrancados no se listan (se crean dinámicamente).
+- **Agrupada por unidad** — un run con sus agentes, una sesión con sus
+  subagentes, una tarea con su detalle. Es la vista de `:active` (lo vivo) y
+  la del histórico (`:all`/`:list`).
+- **Listado plano** — todos los agentes de todas las fuentes en una sola
+  tabla, cruzando runs de workflow y sesiones de subagentes, ordenados por
+  actividad (`:agents`).
 
-Los agentes de un run vivo se cuentan **por su transcript en disco**
-(`agent-<id>.jsonl`), no por el journal, y salen en **tres** estados:
+## Comandos
 
-- **✅ terminado** — el journal registró su `result`.
-- **▶ en curso** — está escribiendo.
-- **💤 sin noticias** — tiene transcript, nadie anotó su `result` y lleva más de
-  10 min sin escribir. **No** significa que haya muerto: puede llevar 12 min
-  dentro de una sola tool-call, o haber terminado sin que nadie lo apuntase. Se
-  dice lo que consta («sin escribir hace X»), no un diagnóstico; y no cuenta
-  como terminado ni empuja la barra de progreso.
+| Comando | Qué hace |
+|---------|----------|
+| `/bg-monitor:active` | Todo lo **vivo** ahora: workflows + sesiones de subagentes + tareas con actividad reciente. |
+| `/bg-monitor:list` | Índice de todos los workflow runs (histórico, dedup por `runId`). |
+| `/bg-monitor:all` | Informe completo de todos los workflow runs (histórico). |
+| `/bg-monitor:run <id\|nombre>` | Detalle de UN workflow run. |
+| `/bg-monitor:agent <id\|label>` | Deep-dive del transcript de UN agente (workflow **o** subagente puro), vivo o histórico. |
+| `/bg-monitor:subagents` | Sesiones con subagentes puros activas ahora, agrupadas por sesión. |
+| `/bg-monitor:session <id\|cwd>` | Detalle de UNA sesión de subagentes puros. |
+| `/bg-monitor:agents` | Listado **plano** de todos los agentes activos ahora (workflows + subagentes). |
+| `/bg-monitor:tasks` | Índice de todas las tareas background encontradas en disco (cualquier estado). |
+| `/bg-monitor:task <id>` | Detalle de UNA tarea background: comando, estado, exit code, cola de su `.output`. |
+| `/bg-monitor:web` | Monitor web (ver más abajo). |
 
-Un run con **0 en curso y N sin noticias** delata casi siempre un journal
-congelado: quien lo escribe es la sesión que lanzó el workflow, y deja de
-escribir para siempre si esa sesión cambia de directorio (p.ej. al entrar o
-salir de un worktree de git). Antes, enumerar los agentes desde ese journal
-pintaba agentes fantasma «activo 3h08m» que en realidad habían terminado hacía
-horas, y escondía a los que arrancaron después de la congelación.
-
-```text
-/bg-monitor:active            # SOLO lo activo en vivo (o "nada activo")
-/bg-monitor:list              # índice de todos los runs (dedup por runId)
-/bg-monitor:all               # informe completo de todos los runs (histórico)
-/bg-monitor:run <id|nombre>   # detalle de un run concreto
-/bg-monitor:agent <id|label>  # deep-dive del journal de UN agente
-/bg-monitor:web               # monitor web local (ver más abajo)
-```
-
-**`:agent` busca en todos los runs, vivos e históricos**, y el id puede ir
-**abreviado**: basta el principio, que es justo lo que puedes copiar de las
-vistas (imprimen el agentId cortado a 15 caracteres). `--run` sólo *acota* la
-búsqueda; no hace falta. Si lo que escribes casa con varios agentes, en vez de
-elegir uno te lista los candidatos con su run y su estado.
-
-Los parámetros van **después** del subcomando, p.ej.:
+Cada subcomando es un modo del inspector (salvo `:web`, que arranca el
+servidor). Los parámetros van **después** del subcomando:
 
 ```text
 /bg-monitor:active --full                # no truncar previews largos
-/bg-monitor:active --active-window 3600  # segundos desde la última ESCRITURA
-                                          # del run para seguir contándolo
-                                          # como activo (def: 1800)
+/bg-monitor:active --active-window 3600  # seg. desde la última ESCRITURA
+                                          # del run/sesión para seguir
+                                          # contándolo como activo (def: 1800)
 /bg-monitor:run wf_91ca6e12 --full
 /bg-monitor:agent verify --run wf_91ca6e12
+/bg-monitor:session a1b2c3
+/bg-monitor:task bta7m3awd
 ```
 
-**Qué mide la ventana de `--active-window`:** la última vez que el run
-**escribió algo** — lo más nuevo entre el journal vivo y los transcripts de sus
-agentes —, no el mtime del journal. El journal vivo sólo se toca en los
-*hand-off* entre agentes (`started`/`result`), así que un run con un único agente
-trabajando lleva horas sin tocarlo aunque esté a pleno rendimiento (medido en
-el árbol real: journal parado 3634 s mientras el run escribía hacía 2 s). Con la
-escritura real como señal, esos runs ya no desaparecen de `:active`. Límite
-conocido: un agente atascado dentro de **una sola** tool-call no escribe nada y
-sí acaba cayéndose de la lista.
+**`:agent` busca en todos los orígenes** — workflows vivos e históricos y
+sesiones con subagentes puros — y el id puede ir **abreviado** (basta el
+principio, que es justo lo que imprimen las vistas: los ids salen cortados a
+15 caracteres). `--run` sólo *acota* la búsqueda dentro de un run de
+workflow; no hace falta. Si lo que escribes casa con varios agentes, en vez
+de elegir uno te lista los candidatos con su origen y su estado.
 
-El script subyacente también es ejecutable directamente (acepta los flags
-`--active`/`--list`/`--all`/`--run`/`--agent`/`--full`/`--json`):
+**`:session`/`:task` funcionan igual que `:run`**: un prefijo del id (o, para
+`:session`, un substring del cwd) basta; ninguna coincidencia lo explica y
+lista lo que sí hay, varias coincidencias piden acotar.
+
+El script subyacente también es ejecutable directamente (acepta los flags de
+arriba más `--full`/`--json`/`--markdown`/`--root`/`--tmp-root`):
 
 ```bash
 python3 scripts/bg-monitor.py --markdown --list
-python3 scripts/bg-monitor.py --json --run <id>      # salida machine-readable
+python3 scripts/bg-monitor.py --json --active
+python3 scripts/bg-monitor.py --json --tasks
+python3 scripts/bg-monitor.py --markdown --agent <id-prefix|label>
 ```
 
 ### `/bg-monitor:web` — monitor en el navegador
 
-Servidor web local (stdlib, sin dependencias) con dashboard en vivo:
-runs activos e históricos, fases, agentes y el transcript completo de cada
-agente (tools, argumentos, resultados y textos), refrescado cada 2 s.
+Servidor web local (stdlib, sin dependencias) con dashboard en vivo, superset
+de las tres fuentes: runs de workflow, sesiones de subagentes puros y tareas
+background, con ambas vistas (agrupada + plana) y el transcript completo de
+cada agente, refrescado cada 2 s.
 
-- `/bg-monitor:web` — arranca (o reutiliza) el servidor y da la URL
-  (por defecto `http://127.0.0.1:8378`).
+- `/bg-monitor:web` — arranca (o reutiliza) el servidor y da la URL (por
+  defecto **`http://127.0.0.1:8378`**).
 - `/bg-monitor:web stop` — lo para.
-- `/bg-monitor:web --port 9000 --root /otro/projects` — puerto/datos
-  alternativos.
+- `/bg-monitor:web --port 9000 --root /otro/projects --tmp-root /otro/tmp` —
+  puerto/datos alternativos.
 
-Cuatro vistas, cada una con su URL (el hash es navegable y compartible):
+También se puede lanzar a mano: `python3 scripts/bg-web.py` (foreground) o
+`--ensure` (background).
 
-| Vista | Ruta | Qué enseña |
-|-------|------|------------|
-| dashboard | `#/` | tarjetas de los runs activos (tiempo en curso, última actividad, chips de fases) + tabla del histórico |
-| run | `#/run/<id>` | las fases como stepper —o, si el workflow no declara ninguna, el progreso por agentes— y la fila de cada agente con tipo, carga, última tool y su tarea asignada; los que llevan rato sin escribir salen como «sin noticias» |
-| agente | `#/run/<id>/agent/<aid>` | transcript completo tool a tool, con auto-scroll para seguirlo en vivo |
-| script | `#/run/<id>/script` | el `.js` del workflow tal cual se persistió, numerado y con resaltado |
+**Puerto :8378, no :8377.** `workflow-status` sigue sirviendo en `:8377`; los
+dos monitores pueden convivir arrancados a la vez sin pisarse.
 
-**Visor del script.** El enlace «📜 ver script» de la cabecera del run abre el
-fichero `workflows/scripts/*<runId>.js` que Claude Code guardó: es la fuente real
-de las fases y del nombre del workflow. No todos los runs lo conservan; cuando
-falta, en vez del enlace aparece la etiqueta «sin script» explicando por qué (y
-no se inventa nada). Esta vista **no** entra en el refresco de 2 s —un `.js`
-puede ocupar decenas de KB—: se carga una vez al entrar.
+## El skill
 
-**Filtro del histórico.** Encima de la tabla hay una caja de búsqueda (por nombre
-o por uid) y un desplegable de estados; filtran en el cliente, sin recargar, y el
-contador dice cuántos runs quedan a la vista («7 de 18»).
-
-También se puede lanzar a mano:
-`python3 scripts/bg-web.py` (foreground) o `--ensure` (background).
+El plugin trae un skill (`skills/bg-monitor/SKILL.md`) que Claude invoca solo
+cuando detecta preguntas del tipo «¿qué hay corriendo en background?», «¿sigue
+vivo mi workflow?», «qué agentes hay activos» — sin que haga falta teclear el
+slash command. Prioriza los comandos como interfaz; solo cae al script
+directo (`bg-monitor.py`) para scripting, un flag no cubierto por ningún
+comando, o parsear JSON.
 
 ## Cómo funciona (origen de datos)
 
 Lee, sin dependencias externas (Python 3 stdlib), los ficheros que el CLI
-persiste por sesión bajo `~/.claude/projects/<cwd>/<session>/`:
+persiste por sesión bajo `~/.claude/projects/<cwd-encoded>/<session-id>/`
+(y, para las tareas background, `tasks/<taskid>.output` bajo el tmp del SO):
 
-| Fichero | Contenido |
-|---------|-----------|
-| `workflows/wf_<runId>.json` | journal FINAL: estado global + `workflowProgress[]` (se escribe al **terminar/abortar**) |
-| `subagents/workflows/<runId>/journal.jsonl` | journal **VIVO** (eventos `started`/`result`, **sin fechas**); sólo se escribe en los hand-off entre agentes y lo escribe la sesión que lanzó el run, así que **ni es el censo ni sirve de reloj**: aporta quién dio `result` y poco más |
-| `subagents/workflows/<runId>/agent-<id>.jsonl` | transcript tool-a-tool de cada agente. Un fichero = un agente: es **el censo** de un run vivo, y como crece cada pocos segundos, también **el reloj** (la señal real de que el run sigue trabajando) |
-| `workflows/scripts/*<runId>.js` | el script del workflow (nombre y fases) — lo que enseña el visor de `:web` cuando el run lo conservó |
+| Fichero | Fuente | Contenido |
+|---------|--------|-----------|
+| `workflows/wf_<runId>.json` | workflow | journal FINAL: estado global + `workflowProgress[]` (se escribe al **terminar/abortar**) |
+| `subagents/workflows/<runId>/journal.jsonl` | workflow | journal VIVO (`started`/`result`, **sin fechas**); solo hand-offs, escrito por la sesión que lanzó el run — **ni es el censo ni sirve de reloj**: aporta quién dio `result` y el orden de llegada, poco más |
+| `subagents/workflows/<runId>/agent-<id>.jsonl` | workflow | transcript tool-a-tool de cada agente — **el censo** de un run vivo (un fichero = un agente) y **el reloj** (crece cada pocos segundos mientras trabaja) |
+| `workflows/scripts/*<runId>.js` | workflow | el script del workflow (nombre y fases), best-effort |
+| `subagents/agent-<id>.jsonl` (fuera de `subagents/workflows/`) | subagente puro | mismo formato que el de workflow — mismo parser, mismo reloj, mismos estados |
+| `subagents/agent-<id>.meta.json` | subagente puro | `agentType`, `description` (la tarea encargada) y `toolUseId` — la clave para el done-detection |
+| `<session-id>.jsonl` (la sesión padre) | subagente puro / tarea | se cruza para el done-detection: un subagente está terminado si su `toolUseId` tiene `tool_result` ahí; una tarea saca su comando y su `task-notification` (estado + exit code) del mismo fichero |
+| `tasks/<taskid>.output` | tarea background | stdout+stderr crudo de un `Bash(run_in_background=true)`; sin sidecar de estado — el estado se cruza con la sesión padre de arriba |
 
-El histórico (`--all`/`--list`) deduplica por `runId` quedándose con el journal
-escrito más recientemente, así un run reanudado reemplaza al registro viejo en
-vez de duplicar o mostrar el estado obsoleto. El discriminador de "journal real"
-es el contenido (`runId` + `workflowProgress`), no el nombre del fichero.
+El histórico de workflows (`--all`/`--list`) deduplica por `runId` quedándose
+con el journal escrito más recientemente, así un run reanudado reemplaza al
+registro viejo en vez de duplicar o mostrar el estado obsoleto.
+
+**Este layout es empírico, no un contrato público.** Nadie lo documenta como
+API estable del CLI — se descubrió leyendo lo que Claude Code escribe hoy en
+disco, y puede cambiar con versiones futuras del CLI sin aviso. Es la pieza
+más frágil del plugin: si algo deja de encajar tras actualizar Claude Code,
+empezar por comparar contra un árbol real bajo `~/.claude/projects/`.
 
 ## Configuración — `.claude/bg-monitor.local.md`
 
@@ -172,7 +167,7 @@ Notas propias del usuario (opcional, no se procesan).
 | Campo | Qué controla | Por defecto |
 |-------|--------------|-------------|
 | `port` | Puerto de `/bg-monitor:web` (`bg-web.py`) | `8378` |
-| `active_window_sec` | Ventana de "actividad reciente" para contar un run/sesión como activo | `1800` (30 min) |
+| `active_window_sec` | Ventana de "actividad reciente" para contar un run/sesión/tarea como activo | `1800` (30 min) |
 | `agent_silent_sec` | Segundos sin escribir para que un agente pase a "sin noticias" | `600` (10 min) |
 | `tmp_root` | Base alternativa de las tareas background (`/tmp/claude-*`); un valor con `..` (path traversal) se rechaza y cae al autodetectado | autodetectar |
 
@@ -196,3 +191,24 @@ servidor web recoja cualquier cambio del fichero hay que pararlo
   cabeceras que la UI de Claude Code renderiza.
 - por defecto: salida de terminal con cajas/colores ANSI.
 - `--json`: estructura completa para consumo programático.
+
+## Multiplataforma
+
+Todo el acceso a rutas usa `os.path` (nunca separadores a mano) y la base de
+las tareas background se localiza haciendo glob de `claude-*` bajo el tmp del
+sistema operativo (nunca un `/tmp` fijo ni `os.getuid()`, que no existe en
+Windows) — `--tmp-root`/`tmp_root` son la vía para apuntarlo a otro sitio si
+el autodetectado falla. Funciona igual en Linux y Windows; pura stdlib de
+Python 3, sin dependencias externas.
+
+## Reemplaza a `workflow-status`
+
+`bg-monitor` nace como el **superset** que sustituye a `workflow-status`: es
+literalmente su código portado (mismo `FileCache`, mismo `ThreadingHTTPServer`,
+mismas convenciones defensivas de lectura) más las dos fuentes nuevas.
+`workflow-status` queda **congelado** durante la transición — sigue instalado
+y funcional, pero sin desarrollo nuevo — y ambos plugins conviven a propósito
+en el marketplace mientras se confirma que `bg-monitor` tiene paridad más los
+extras en uso real. La retirada de `workflow-status` (quitarlo de
+`marketplace.json` y borrar `plugins/workflow-status/`) queda a criterio de
+Nacho — no está automatizada ni es parte de este cambio.

@@ -11,9 +11,12 @@ as `<plugin>@bitvax-ai`. There is no build system, no package manager, and no
 dependencies — the only runtime is **Python 3 stdlib** (pure, no `pip install`).
 
 Design rule: **one utility = one plugin.** The marketplace grows by adding more
-small plugins, not by piling commands into one. It currently ships one plugin,
+small plugins, not by piling commands into one. It currently ships **two**
+plugins — `workflow-status` and its superset `bg-monitor` — which is a
+deliberate, temporary exception to that rule: see
+[`## bg-monitor`](#bg-monitor-superset-of-workflow-status) below for why.
 `workflow-status`, installed with `/plugin install workflow-status@bitvax-ai`,
-which inspects runs launched with Claude Code's `Workflow` tool. Its commands are
+inspects runs launched with Claude Code's `Workflow` tool. Its commands are
 `/workflow-status:active`, `:list`, `:all`, `:run`, `:agent`, `:web`.
 
 **Command namespacing is fixed to the plugin name** — `/<plugin-name>:<command>`,
@@ -58,6 +61,42 @@ The suite covers both scripts (see [Tests](#tests)), but the page tests need
 **`node`** on the PATH or they self-skip — run the suite on a host that has it
 before claiming the UI is green. Either way, also sanity-check changes by eye
 against real journals under `~/.claude/projects/`.
+
+## bg-monitor (superset of workflow-status)
+
+[plugins/bg-monitor/](plugins/bg-monitor/) — see its
+[README](plugins/bg-monitor/README.md) for full detail — is a **superset of
+`workflow-status`**: same architecture (one CLI script + a web server that
+imports it, `FileCache`, the same defensive-reading conventions documented
+below), extended to cover **three** sources instead of one, each still read
+straight from disk, never assumed running:
+
+- **Workflow runs** — what `workflow-status` already covers.
+- **Pure subagents** (`Agent`/`Task` tool, no `Workflow`) — grouped by the
+  session that spawned them; done-detection comes from a `tool_result` for
+  the subagent's `toolUseId` in the parent session's `.jsonl`, not a journal.
+- **Background Bash tasks** (`run_in_background=true`) — state/exit code
+  come from the parent session's `task-notification` events.
+
+Commands: `/bg-monitor:active`, `:list`, `:all`, `:run`, `:agent`, `:web`
+(parity with `workflow-status`) plus `:subagents`, `:session`, `:agents`
+(flat cross-source list), `:tasks`, `:task` for the two new sources. Web
+dashboard on **`http://127.0.0.1:8378`** — `workflow-status` keeps `:8377`,
+so both can run at once without colliding. Settings live in
+`.claude/bg-monitor.local.md` (port, active/silent windows, tmp root),
+gitignored and user-managed. It also ships a skill
+([skills/bg-monitor/SKILL.md](plugins/bg-monitor/skills/bg-monitor/SKILL.md))
+so Claude reaches for it on background-activity questions without a typed
+slash command.
+
+**Supersedes `workflow-status`.** `workflow-status` is now frozen — no new
+feature work, [plugins/workflow-status/](plugins/workflow-status/) stays as
+documented below — while `bg-monitor` is developed to parity plus the two
+new sources. Both ship side by side on purpose during this migration; the
+`one utility = one plugin` rule above tolerates this one pair as a
+transition, not a precedent. Retiring `workflow-status` (dropping it from
+`marketplace.json`, deleting its plugin directory) is left to Nacho to
+decide when — not automated by this note.
 
 ## Architecture
 
