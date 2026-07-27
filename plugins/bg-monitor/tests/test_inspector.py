@@ -1,4 +1,4 @@
-"""Tests del inspector (workflow-status.py): resumen de args de tool,
+"""Tests del inspector (bg-monitor.py): resumen de args de tool,
 detalle de agente vivo (rol/prompt) y localización del script persistido."""
 import io
 import os
@@ -15,7 +15,7 @@ def line_with(text, needle):
             return ln
     raise AssertionError("ninguna línea con %r en:\n%s" % (needle, text))
 
-# El inspector ya está cargado dentro de workflow-web (que lo importa por
+# El inspector ya está cargado dentro de bg-web (que lo importa por
 # importlib porque su nombre lleva guion): reutilizamos ese módulo.
 ws = fixtures.load_web().ws
 

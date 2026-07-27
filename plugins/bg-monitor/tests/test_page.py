@@ -1,4 +1,4 @@
-"""Tests de la SPA embebida (constante PAGE) de workflow-web.
+"""Tests de la SPA embebida (constante PAGE) de bg-web.
 
 Tres niveles: contrato de la página (subcadenas que la UI necesita, puro
 Python); ejecución de los helpers puros en node — única forma de comprobar de

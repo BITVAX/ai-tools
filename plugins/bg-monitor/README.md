@@ -1,8 +1,8 @@
-# workflow-status
+# bg-monitor
 
 Plugin de Claude Code para **inspeccionar el estado de los workflows** lanzados
 con el `Workflow` tool (multi-agente). Aporta los comandos
-**`/workflow-status:active`**, **`:list`**, **`:all`**, **`:run`**, **`:agent`**
+**`/bg-monitor:active`**, **`:list`**, **`:all`**, **`:run`**, **`:agent`**
 y **`:web`**.
 
 ## Qué muestra
@@ -52,12 +52,12 @@ pintaba agentes fantasma «activo 3h08m» que en realidad habían terminado hac�
 horas, y escondía a los que arrancaron después de la congelación.
 
 ```text
-/workflow-status:active            # SOLO lo activo en vivo (o "nada activo")
-/workflow-status:list              # índice de todos los runs (dedup por runId)
-/workflow-status:all               # informe completo de todos los runs (histórico)
-/workflow-status:run <id|nombre>   # detalle de un run concreto
-/workflow-status:agent <id|label>  # deep-dive del journal de UN agente
-/workflow-status:web               # monitor web local (ver más abajo)
+/bg-monitor:active            # SOLO lo activo en vivo (o "nada activo")
+/bg-monitor:list              # índice de todos los runs (dedup por runId)
+/bg-monitor:all               # informe completo de todos los runs (histórico)
+/bg-monitor:run <id|nombre>   # detalle de un run concreto
+/bg-monitor:agent <id|label>  # deep-dive del journal de UN agente
+/bg-monitor:web               # monitor web local (ver más abajo)
 ```
 
 **`:agent` busca en todos los runs, vivos e históricos**, y el id puede ir
@@ -69,12 +69,12 @@ elegir uno te lista los candidatos con su run y su estado.
 Los parámetros van **después** del subcomando, p.ej.:
 
 ```text
-/workflow-status:active --full                # no truncar previews largos
-/workflow-status:active --active-window 3600  # segundos desde la última ESCRITURA
-                                              # del run para seguir contándolo
-                                              # como activo (def: 1800)
-/workflow-status:run wf_91ca6e12 --full
-/workflow-status:agent verify --run wf_91ca6e12
+/bg-monitor:active --full                # no truncar previews largos
+/bg-monitor:active --active-window 3600  # segundos desde la última ESCRITURA
+                                          # del run para seguir contándolo
+                                          # como activo (def: 1800)
+/bg-monitor:run wf_91ca6e12 --full
+/bg-monitor:agent verify --run wf_91ca6e12
 ```
 
 **Qué mide la ventana de `--active-window`:** la última vez que el run
@@ -91,20 +91,20 @@ El script subyacente también es ejecutable directamente (acepta los flags
 `--active`/`--list`/`--all`/`--run`/`--agent`/`--full`/`--json`):
 
 ```bash
-python3 scripts/workflow-status.py --markdown --list
-python3 scripts/workflow-status.py --json --run <id>      # salida machine-readable
+python3 scripts/bg-monitor.py --markdown --list
+python3 scripts/bg-monitor.py --json --run <id>      # salida machine-readable
 ```
 
-### `/workflow-status:web` — monitor en el navegador
+### `/bg-monitor:web` — monitor en el navegador
 
 Servidor web local (stdlib, sin dependencias) con dashboard en vivo:
 runs activos e históricos, fases, agentes y el transcript completo de cada
 agente (tools, argumentos, resultados y textos), refrescado cada 2 s.
 
-- `/workflow-status:web` — arranca (o reutiliza) el servidor y da la URL
-  (por defecto `http://127.0.0.1:8377`).
-- `/workflow-status:web stop` — lo para.
-- `/workflow-status:web --port 9000 --root /otro/projects` — puerto/datos
+- `/bg-monitor:web` — arranca (o reutiliza) el servidor y da la URL
+  (por defecto `http://127.0.0.1:8378`).
+- `/bg-monitor:web stop` — lo para.
+- `/bg-monitor:web --port 9000 --root /otro/projects` — puerto/datos
   alternativos.
 
 Cuatro vistas, cada una con su URL (el hash es navegable y compartible):
@@ -128,7 +128,7 @@ o por uid) y un desplegable de estados; filtran en el cliente, sin recargar, y e
 contador dice cuántos runs quedan a la vista («7 de 18»).
 
 También se puede lanzar a mano:
-`python3 scripts/workflow-web.py` (foreground) o `--ensure` (background).
+`python3 scripts/bg-web.py` (foreground) o `--ensure` (background).
 
 ## Cómo funciona (origen de datos)
 
@@ -149,7 +149,7 @@ es el contenido (`runId` + `workflowProgress`), no el nombre del fichero.
 
 ## Modos de salida
 
-- `--markdown` (el que usan los comandos `/workflow-status:*`): tablas y
+- `--markdown` (el que usan los comandos `/bg-monitor:*`): tablas y
   cabeceras que la UI de Claude Code renderiza.
 - por defecto: salida de terminal con cajas/colores ANSI.
 - `--json`: estructura completa para consumo programático.

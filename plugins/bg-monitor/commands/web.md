@@ -11,7 +11,7 @@ Con `stop` lo para.
 
 Argumentos recibidos: `$ARGUMENTS`
 
-!`py -X utf8 "${CLAUDE_PLUGIN_ROOT}/scripts/workflow-web.py" --ensure $ARGUMENTS 2>/dev/null || python3 "${CLAUDE_PLUGIN_ROOT}/scripts/workflow-web.py" --ensure $ARGUMENTS 2>/dev/null || python "${CLAUDE_PLUGIN_ROOT}/scripts/workflow-web.py" --ensure $ARGUMENTS`
+!`py -X utf8 "${CLAUDE_PLUGIN_ROOT}/scripts/bg-web.py" --ensure $ARGUMENTS 2>/dev/null || python3 "${CLAUDE_PLUGIN_ROOT}/scripts/bg-web.py" --ensure $ARGUMENTS 2>/dev/null || python "${CLAUDE_PLUGIN_ROOT}/scripts/bg-web.py" --ensure $ARGUMENTS`
 
 ## Tu tarea
 

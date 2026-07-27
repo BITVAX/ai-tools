@@ -1,4 +1,4 @@
-"""Tests de los endpoints HTTP de workflow-web.
+"""Tests de los endpoints HTTP de bg-web.
 
 Aparte del contrato de cada ruta, aquí se fija lo que la API NO puede fingir:
 el prompt y el reloj de un run vivo salen del transcript (única fuente mientras
@@ -644,7 +644,7 @@ class TestPage(ApiTestCase):
             self.assertIn("text/html", r.headers.get("Content-Type", ""))
             body = r.read().decode("utf-8")
         self.assertIn('id="app"', body)
-        self.assertIn("workflow-web", body)
+        self.assertIn("bg-web", body)
 
 
 class TestHostCheck(ApiTestCase):

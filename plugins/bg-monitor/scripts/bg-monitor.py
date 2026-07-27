@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-workflow-status.py — Inspecciona el estado de los workflows del Workflow tool
+bg-monitor.py — Inspecciona el estado de los workflows del Workflow tool
 de Claude Code (los que se lanzan con la herramienta `Workflow`).
 
 Lee los journals que el CLI persiste en disco y produce, para cada run:
@@ -21,17 +21,17 @@ Origen de datos (descubierto empíricamente, no documentado):
       subagents/workflows/<runId>/agent-<agentId>.meta.json
 
 Uso:
-  workflow-status.py                  # workflow activo si lo hay, si no el más reciente
-  workflow-status.py --list           # índice de todos los runs encontrados
-  workflow-status.py --all            # informe completo de todos los runs
-  workflow-status.py --run <id|substr># un run concreto (por runId o nombre)
-  workflow-status.py --active         # sólo lo que corre AHORA (vista viva)
-  workflow-status.py --agent <id|lbl> # traza de UN agente, buscado en TODOS los
+  bg-monitor.py                  # workflow activo si lo hay, si no el más reciente
+  bg-monitor.py --list           # índice de todos los runs encontrados
+  bg-monitor.py --all            # informe completo de todos los runs
+  bg-monitor.py --run <id|substr># un run concreto (por runId o nombre)
+  bg-monitor.py --active         # sólo lo que corre AHORA (vista viva)
+  bg-monitor.py --agent <id|lbl> # traza de UN agente, buscado en TODOS los
                                       # runs (vivos e históricos); el id puede ir
                                       # abreviado. --run sólo acota la búsqueda
-  workflow-status.py --full           # no truncar previews largos
-  workflow-status.py --json           # salida estructurada (machine-readable)
-  workflow-status.py --root <dir>     # override de ~/.claude/projects
+  bg-monitor.py --full           # no truncar previews largos
+  bg-monitor.py --json           # salida estructurada (machine-readable)
+  bg-monitor.py --root <dir>     # override de ~/.claude/projects
 """
 
 import argparse

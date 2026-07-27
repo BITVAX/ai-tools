@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
-"""workflow-web.py — monitor web local de los workflows del Workflow tool.
+"""bg-web.py — monitor web local de los workflows del Workflow tool.
 
 Sirve en 127.0.0.1 una SPA + API JSON sobre los mismos datos que
-workflow-status.py (que importa como módulo — ahí vive todo el parsing).
+bg-monitor.py (que importa como módulo — ahí vive todo el parsing).
 
 Uso:
-  workflow-web.py                    # sirve en foreground (Ctrl-C para parar)
-  workflow-web.py --ensure           # arranca en background si no corre ya
-  workflow-web.py --stop | stop      # para el servidor
-  workflow-web.py --port N --root D  # puerto / raíz de datos alternativos
+  bg-web.py                    # sirve en foreground (Ctrl-C para parar)
+  bg-web.py --ensure           # arranca en background si no corre ya
+  bg-web.py --stop | stop      # para el servidor
+  bg-web.py --port N --root D  # puerto / raíz de datos alternativos
 """
 import argparse
 import importlib.util
@@ -535,7 +535,7 @@ def api_script(root, window, run_id):
 PAGE = r"""<!doctype html>
 <html lang="es"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>workflow-web</title>
+<title>bg-web</title>
 <style>
 :root{--bg:#0b0e14;--panel:#141a26;--panel2:#1b2333;--line:#232d42;
 --text:#d8dee9;--dim:#8b94a7;--green:#4ade80;--blue:#60a5fa;--red:#f87171;
@@ -657,7 +657,7 @@ white-space:pre;color:var(--text)}
 .empty{background:var(--panel);border:1px solid var(--line);border-radius:10px;
 padding:18px;color:var(--dim)}
 </style></head><body>
-<header><a class="logo" href="#/">⚙ workflow-web</a>
+<header><a class="logo" href="#/">⚙ bg-web</a>
 <span class="crumb" id="crumb"></span></header>
 <main id="app"><p class="dim">cargando…</p></main>
 <script>
@@ -978,7 +978,7 @@ tick();
 class ApiHandler(BaseHTTPRequestHandler):
     root = ws.DEFAULT_ROOT
     window = ws.ACTIVE_WINDOW_SEC
-    server_version = "workflow-web/" + VERSION
+    server_version = "bg-web/" + VERSION
 
     def log_message(self, fmt, *args):  # sin ruido en stdout
         pass
@@ -1143,21 +1143,21 @@ def main():
 
     if args.stop or args.action == "stop":
         if _health(args.port) is None:
-            print("workflow-web: no hay servidor en %s" % url)
+            print("bg-web: no hay servidor en %s" % url)
             return
         try:
             req = urllib.request.Request(url + "/api/shutdown",
                                          data=b"", method="POST")
             urllib.request.urlopen(req, timeout=2).read()
         except Exception as exc:
-            print("workflow-web: no se pudo parar (%s): %s" % (url, exc))
+            print("bg-web: no se pudo parar (%s): %s" % (url, exc))
             sys.exit(1)
-        print("workflow-web: servidor parado (%s)" % url)
+        print("bg-web: servidor parado (%s)" % url)
         return
 
     if args.ensure:
         if _health(args.port):
-            print("workflow-web ya está corriendo: %s" % url)
+            print("bg-web ya está corriendo: %s" % url)
             return
         # -X utf8: el servidor hereda el modo UTF-8 que los comandos ya se
         # aplican en su línea `!`. Sin él, el hijo arranca con la codificación
@@ -1178,15 +1178,15 @@ def main():
         subprocess.Popen(cmd, **kw)
         for _ in range(args.ensure_tries):
             if _health(args.port):
-                print("workflow-web arrancado: %s" % url)
+                print("bg-web arrancado: %s" % url)
                 return
             time.sleep(0.1)
-        print("workflow-web: ERROR — el servidor no respondió en %s "
+        print("bg-web: ERROR — el servidor no respondió en %s "
               "(¿puerto ocupado? ¿python sin permisos?)" % url)
         sys.exit(1)
 
     srv = make_server(args.root, args.port, args.active_window)
-    print("workflow-web escuchando en %s" % url)
+    print("bg-web escuchando en %s" % url)
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
