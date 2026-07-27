@@ -30,7 +30,8 @@ the census is always the **transcripts on disk**, never a journal's mtime.
   and exit code come from the session's `task-notification` events.
 
 An agent/task is **silent** when it has a transcript but has neither written recently nor
-recorded a result — reported as "sin noticias", never silently as done.
+recorded a result — reported as silent (the output reads "sin noticias"), never silently
+as done.
 
 ## How to use it — prefer the commands
 
@@ -51,14 +52,15 @@ matches the question and print its output verbatim:
 | Deep-dive one agent's tool-by-tool journal | `/bg-monitor:agent <id-prefix\|label>` |
 | Open the live web dashboard | `/bg-monitor:web` |
 
-The web dashboard (`/bg-monitor:web`, `http://127.0.0.1:8378`) shows all three sources
-with per-agent transcripts, refreshing every 2 s.
+The web dashboard (`/bg-monitor:web`) serves the same data at `http://127.0.0.1:8378`,
+with drill-down into per-agent transcripts, refreshing every 2 s.
 
 ## Running the inspector script directly
 
 When a command is not the right fit (scripting, a custom flag, parsing JSON), call the
 inspector directly. It is **pure Python 3 stdlib** — no install. Use the portable
-interpreter chain (`py -X utf8` on Windows, else `python3`, else `python`):
+interpreter chain (`py -X utf8` on Windows, else `python3`, else `python`; the examples
+below use `python3` for brevity):
 
 ```bash
 python3 ${CLAUDE_PLUGIN_ROOT}/scripts/bg-monitor.py --markdown --all
