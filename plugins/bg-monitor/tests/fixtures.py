@@ -59,6 +59,77 @@ SUB_SILENT_TOOLUSEID = "tu-sub-silent"
 SUB_WF_RUN_ID = "wf_nested01"
 SUB_WF_AGENT_ID = "awfnested1"
 
+# --- tareas BACKGROUND (Bash run_in_background=true), tarea 11 -------------
+# Una tarea background vive en DOS sitios (ver README-task-format.md, tarea
+# 10): el .output bajo /tmp/claude-<uid>/<cwd-encoded>/<session>/tasks/ — aquí
+# un tmp_root que el TEST controla, nunca /tmp/claude-1000 hardcodeado, que es
+# uid-specific — y el estado/comando en el .jsonl de la sesión PADRE (aquí,
+# root/CWD_ENC/TASK_SESSION.jsonl), como un <task-notification> (content str
+# del record) + el tool_use de Bash que la lanzó, cruzados por tool-use-id.
+# "TMP_ROOT" no es una constante fija: build_tree(root, tmp_root) recibe el
+# tempdir que cada test crea (tempfile.TemporaryDirectory) y task_output_path()
+# construye rutas bajo él; así el discovery real (tarea 12) puede tomar el
+# mismo parámetro vía --tmp-root en vez de asumir un uid.
+TASK_SESSION = "sess-tasks"
+TASK_DONE_ID = "taskdone1"
+TASK_FAILED_ID = "taskfail1"
+TASK_RUNNING_ID = "taskrun1"
+TASK_DONE_TOOLUSEID = "tu-task-done"
+TASK_FAILED_TOOLUSEID = "tu-task-failed"
+TASK_DONE_CMD = "echo hecho"
+TASK_FAILED_CMD = "false"
+
+
+def task_output_path(tmp_root, task_id, cwd_encoded=CWD_ENC, session=TASK_SESSION):
+    """<tmp_root>/<cwd_encoded>/<session>/tasks/<task_id>.output — mismo layout
+    que /tmp/claude-<uid>/<cwd-encoded>/<session-id>/tasks/ de
+    README-task-format.md. tmp_root SIEMPRE lo aporta quien llama."""
+    return os.path.join(tmp_root, cwd_encoded, session, "tasks",
+                        task_id + ".output")
+
+
+def _build_tasks(root, tmp_root):
+    """Tres tareas background bajo TASK_SESSION: TASK_DONE_ID (completed,
+    exit 0), TASK_FAILED_ID (failed with exit code 1 -- el OTRO fraseo del
+    exit code, ver README-task-format.md), TASK_RUNNING_ID (.output en disco
+    pero SIN notificación -> sigue corriendo, invisible para session_task_info
+    a propósito, igual que session_tool_results no lista un toolUseId sin
+    resolver)."""
+    proj = os.path.join(root, CWD_ENC)
+    _w(task_output_path(tmp_root, TASK_DONE_ID), "hecho\n")
+    _w(task_output_path(tmp_root, TASK_FAILED_ID), "boom\n")
+    _w(task_output_path(tmp_root, TASK_RUNNING_ID), "todavia...\n")
+
+    def bash_tool_use(tool_use_id, command, description):
+        return {"type": "assistant", "message": {"content": [
+            {"type": "tool_use", "id": tool_use_id, "name": "Bash",
+             "input": {"command": command, "run_in_background": True,
+                       "description": description}}]}}
+
+    def notif(task_id, tool_use_id, status, summary):
+        return {"type": "queue-operation", "operation": "task-notification",
+                "sessionId": TASK_SESSION,
+                "content": (
+                    "<task-notification>\n"
+                    "<task-id>%s</task-id>\n"
+                    "<tool-use-id>%s</tool-use-id>\n"
+                    "<output-file>%s</output-file>\n"
+                    "<status>%s</status>\n"
+                    "<summary>%s</summary>\n"
+                    "</task-notification>" % (
+                        task_id, tool_use_id,
+                        task_output_path(tmp_root, task_id), status, summary))}
+
+    _w(os.path.join(proj, TASK_SESSION + ".jsonl"), jl(
+        bash_tool_use(TASK_DONE_TOOLUSEID, TASK_DONE_CMD, "Done task"),
+        bash_tool_use(TASK_FAILED_TOOLUSEID, TASK_FAILED_CMD, "Failed task"),
+        notif(TASK_DONE_ID, TASK_DONE_TOOLUSEID, "completed",
+              'Background command "Done task" completed (exit code 0)'),
+        notif(TASK_FAILED_ID, TASK_FAILED_TOOLUSEID, "failed",
+              'Background command "Failed task" failed with exit code 1'),
+        # TASK_RUNNING_ID a propósito SIN notificación en el jsonl.
+    ))
+
 
 def transcript_lines(agent_id, n_tools=2, big_output=False):
     """Transcript .jsonl realista: prompt, tool_use/tool_result x n, texto final."""
@@ -89,9 +160,14 @@ def transcript_lines(agent_id, n_tools=2, big_output=False):
     return jl(*recs)
 
 
-def build_tree(root):
+def build_tree(root, tmp_root=None):
     """Crea bajo root: run TERMINADO (wf_final01), run VIVO (wf_live01),
     transcript corrupto (agent-abroken) y agente sin transcript (afinal2).
+
+    `tmp_root` es opcional (compat con todos los llamantes existentes, que
+    pasan un único arg): cuando se da (un tempdir que el TEST controla, nunca
+    /tmp/claude-1000 hardcodeado), añade además el escenario de tareas
+    BACKGROUND de la tarea 11 (ver _build_tasks) bajo TASK_SESSION.
 
     Ojo con 'abroken': su transcript está en disco y NO tiene evento 'started'
     en el journal vivo, así que es el TERCER agente del censo de wf_live01 (el
@@ -217,6 +293,9 @@ def build_tree(root):
         {"type": "user", "message": {"content": [
             {"type": "tool_result", "tool_use_id": SUB_DONE_TOOLUSEID,
              "content": [{"type": "text", "text": "listo"}]}]}}))
+
+    if tmp_root is not None:
+        _build_tasks(root, tmp_root)
     return root
 
 

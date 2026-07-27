@@ -423,6 +423,149 @@ def session_tool_results(path):
                           lambda: _scan_tool_results(path))
 
 
+# --- tareas BACKGROUND (Bash run_in_background=true) -----------------------
+# Formato descubierto empíricamente en la tarea 10, verificado sobre 1313
+# notificaciones reales — ver plugins/bg-monitor/tests/data/README-task-format.md.
+# Un record de la sesión padre con 'content' de tipo STR conteniendo un bloque
+# <task-notification> (el discriminante fiable; el 'type' observado es
+# "queue-operation" pero NO es parte del contrato). Dentro, por regex sobre
+# texto (no es JSON): <task-id>, <tool-use-id> (puede faltar), <status>,
+# <summary> (trae el exit code en DOS fraseos: "completed (exit code N)" y
+# "failed with exit code N" -- un único regex "exit code (-?\d+)" cubre
+# ambos). El comando se cruza por <tool-use-id> contra el tool_use de Bash
+# que lanzó la tarea, en la MISMA sesión.
+_TASK_NOTIF_RE = re.compile(r"<task-notification>(.*?)</task-notification>",
+                            re.S)
+_TASK_ID_RE = re.compile(r"<task-id>(.*?)</task-id>", re.S)
+_TASK_TOOL_USE_ID_RE = re.compile(r"<tool-use-id>(.*?)</tool-use-id>", re.S)
+_TASK_STATUS_RE = re.compile(r"<status>(.*?)</status>", re.S)
+_TASK_SUMMARY_RE = re.compile(r"<summary>(.*?)</summary>", re.S)
+_TASK_EXIT_CODE_RE = re.compile(r"exit code (-?\d+)")
+
+# completed/failed/killed/stopped -> done/failed (killed y stopped son fallos
+# desde el punto de vista de "¿terminó bien?"; su texto de detalle sigue en
+# 'summary' si hiciera falta distinguirlos más adelante). Un status fuera de
+# este vocabulario NO se descarta ni se inventa -- se deja tal cual llegó,
+# defensivo ante un status nuevo que el CLI empiece a emitir mañana.
+_TASK_STATUS_MAP = {
+    "completed": "done",
+    "failed": "failed",
+    "killed": "failed",
+    "stopped": "failed",
+}
+
+
+def _parse_task_notification(block):
+    """Un bloque <task-notification>...</task-notification> (SIN las
+    etiquetas exteriores, ya extraído) -> dict task_id/tool_use_id/status/exit,
+    o None si no trae <task-id> (nada que indexar). Nunca lanza."""
+    m = _TASK_ID_RE.search(block)
+    if not m:
+        return None
+    task_id = m.group(1).strip()
+    tm = _TASK_TOOL_USE_ID_RE.search(block)
+    tool_use_id = tm.group(1).strip() if tm else None
+    sm = _TASK_STATUS_RE.search(block)
+    raw_status = sm.group(1).strip() if sm else None
+    status = _TASK_STATUS_MAP.get(raw_status, raw_status) if raw_status \
+        else None
+    um = _TASK_SUMMARY_RE.search(block)
+    summary = um.group(1) if um else ""
+    em = _TASK_EXIT_CODE_RE.search(summary)
+    exit_code = int(em.group(1)) if em else None
+    return {"task_id": task_id, "tool_use_id": tool_use_id,
+            "status": status, "exit": exit_code}
+
+
+def _scan_task_notifications_and_bash(path):
+    """Un pase por la sesión padre `path`: notificaciones <task-notification>
+    (taskid -> status/exit/tool_use_id) + mapa tool_use_id -> input del
+    tool_use de Bash que lanzó cada tarea. Nunca lanza: un record raro cuesta
+    ESE record, nunca el fichero entero."""
+    notifications = {}
+    bash_inputs = {}
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                try:
+                    d = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(d, dict):
+                    continue
+                content = d.get("content")
+                if isinstance(content, str) \
+                        and "<task-notification>" in content:
+                    for block in _TASK_NOTIF_RE.findall(content):
+                        try:
+                            parsed = _parse_task_notification(block)
+                        except (AttributeError, TypeError, ValueError):
+                            parsed = None
+                        if parsed is not None:
+                            notifications[parsed["task_id"]] = parsed
+                msg = d.get("message")
+                mcontent = msg.get("content") if isinstance(msg, dict) \
+                    else None
+                if not isinstance(mcontent, list):
+                    continue
+                for c in mcontent:
+                    try:
+                        if not (isinstance(c, dict)
+                                and c.get("type") == "tool_use"
+                                and c.get("name") == "Bash"):
+                            continue
+                        tid = c.get("id")
+                        inp = c.get("input")
+                        if isinstance(tid, str) and isinstance(inp, dict):
+                            bash_inputs[tid] = inp
+                    except (AttributeError, TypeError):
+                        continue
+    except (OSError, ValueError):
+        return {}, {}
+    return notifications, bash_inputs
+
+
+def _build_task_info(path):
+    notifications, bash_inputs = _scan_task_notifications_and_bash(path)
+    out = {}
+    for task_id, notif in notifications.items():
+        tool_use_id = notif.get("tool_use_id")
+        inp = bash_inputs.get(tool_use_id) \
+            if isinstance(tool_use_id, str) else None
+        command = inp.get("command") if isinstance(inp, dict) else None
+        rib = inp.get("run_in_background") if isinstance(inp, dict) \
+            else None
+        out[task_id] = {
+            "command": command if isinstance(command, str) else None,
+            "run_in_background": rib if isinstance(rib, bool) else None,
+            "status": notif.get("status"),
+            "exit": notif.get("exit"),
+        }
+    return out
+
+
+def session_task_info(path):
+    """dict (COMPARTIDO, sólo lectura) taskid -> {command, run_in_background,
+    status, exit} indexando la sesión padre `path`: cruza cada
+    <task-notification> con el tool_use de Bash que lanzó la tarea (por
+    tool-use-id). Cada campo es None cuando falta (notificación sin
+    tool-use-id, tool_use no encontrado, killed/stopped sin exit code).
+
+    Una tarea SIN notificación (sigue corriendo, o quedó huérfana) NO
+    aparece en el dict devuelto -- igual que session_tool_results() no lista
+    un toolUseId sin resolver; "ausente" es la respuesta honesta a "no sé si
+    terminó", no un {status: None} que invitaría a tratarla como un estado
+    más. Distinguir "corriendo" de "huérfana" es trabajo de quien liste los
+    .output en disco, no de este índice.
+
+    Cacheado por (mtime, size) vía FileCache — mismo patrón que
+    read_json_retry / session_tool_results, variant distinto porque indexa
+    el mismo jsonl de otra forma (notificaciones + tool_use de Bash en vez de
+    tool_result de Agent/Task). {} si no se puede leer."""
+    return JSON_CACHE.get(path, "taskinfo",
+                          lambda: _build_task_info(path))
+
+
 def subagent_agent_files(session_dir):
     """Transcripts agent-*.jsonl de los subagentes PUROS de una sesión.
 
