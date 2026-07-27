@@ -23,7 +23,7 @@ import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 DEFAULT_PORT = 8378
 MAX_BLOB = 8192  # caracteres máx. de un input/output de tool en la API (spec: 8 KB)
 # Tope del script .js que sirve /api/run/<id>/script. El mayor del árbol real
@@ -264,9 +264,32 @@ def _live_elapsed_s(m, now=None):
     return max(0, int((now if now is not None else time.time()) - min(starts)))
 
 
+def _session_index_card(s, now):
+    """Card ligera de una sesión de subagentes PUROS para /api/index — mismo
+    nivel de detalle que una card de run activo (agregados, no el listado de
+    agentes: eso vive en /api/run/<session>). 'id'/'label' siguen el mismo
+    patrón que runId/name en las cards de workflow: 'id' es lo que hay que
+    pasarle a /api/run/<id>, 'label' es lo pintable (el cwd de la sesión —
+    una sesión de subagentes puros nunca tiene un nombre de workflow que
+    ofrecer, así que no hay hasName que fingir aquí)."""
+    return {"kind": "subagent-session", "id": s.get("session"),
+            "label": s.get("cwd"), "session": s.get("session"),
+            "cwd": s.get("cwd"),
+            "agentCount": len(s.get("agents") or []),
+            "running": len(s.get("running") or []),
+            "silent": len(s.get("silent") or []),
+            "done": len(s.get("done") or {}),
+            "lastActivityS": ws.live_activity_age_s(s, now),
+            "elapsedS": s.get("elapsedS")}
+
+
 def api_index(root, window):
     """Runs activos (journal vivo) + histórico (journal final), sin duplicar:
-    si un runId está vivo, gana el vivo y no aparece en history."""
+    si un runId está vivo, gana el vivo y no aparece en history. Además, las
+    dos fuentes de agentes VIVOS que no son un run de Workflow: las sesiones
+    de subagentes PUROS (Agent/Task tool) y la lista plana que las cruza con
+    los runs — ninguna de las dos se reparsea aquí, ambas ya las calculó el
+    inspector (discover_subagent_sessions/flat_agents)."""
     active = ws.discover_active(root, window)
     active_ids = set()
     act = []
@@ -301,7 +324,12 @@ def api_index(root, window):
                      "durationMs": j.get("durationMs"),
                      "startTime": j.get("startTime"),
                      "totalTokens": j.get("totalTokens")})
-    return {"active": act, "history": hist}
+    subs = [_session_index_card(s, now)
+            for s in ws.discover_subagent_sessions(root, window)]
+    flat = [ws.flat_agent_to_dict(e, now)
+            for e in ws.flat_agents(root, window)]
+    return {"active": act, "history": hist,
+            "subagentSessions": subs, "flatAgents": flat}
 
 
 def _find_live(root, window, run_id):
@@ -316,6 +344,18 @@ def _find_final(root, run_id):
         if j.get("runId") == run_id:
             return j, p
     return None, None
+
+
+def _find_subagent_session(root, window, session_id):
+    """La sesión de discover_subagent_sessions() cuyo id es 'session_id', o
+    None. Igual que _find_live: sólo hay censo VIVO — un subagente puro no
+    tiene journal final del que reconstruir historia, así que fuera de la
+    ventana activa la sesión deja de existir para la API, exactamente como
+    deja de existir para el CLI."""
+    for s in ws.discover_subagent_sessions(root, window):
+        if s.get("session") == session_id:
+            return s
+    return None
 
 
 def _live_run_payload(m):
@@ -421,6 +461,53 @@ def _final_run_payload(j, path):
             "result": d["result"]}
 
 
+def _session_run_payload(s):
+    """Payload de una sesión de subagentes PUROS con la MISMA forma que un
+    run de Workflow (kind:"subagent-session" es la única marca distinta), así
+    que vRun() la renderiza sin una vista aparte — 'reuse the run layout' del
+    encargo. Dos cosas que NO son un dato ausente sino un hecho de esta
+    unidad: 'phases' siempre vacío (ningún subagente puro declara fases) y
+    'hasScript' siempre False (el .js persistido es cosa del Workflow tool;
+    aquí no hay sesión de script que buscar, así que ni se glob-ea).
+
+    ws.subagent_session_to_dict() ya deja los agentes con la forma final
+    (index/agentId/state/bucket/label/agentType/...); esto sólo renombra
+    campos al vocabulario que vRun ya conoce (type/calls/lastTool/...), igual
+    que _live_run_payload/_final_run_payload hacen con SUS fuentes."""
+    now = time.time()
+    d = ws.subagent_session_to_dict(s, now)
+    agents = [{
+        "agentId": a["agentId"], "index": a["index"],
+        "label": _agent_label(a.get("label"), a["agentId"]),
+        "phase": "", "state": a["state"], "bucket": a["bucket"],
+        "type": a.get("agentType"), "tokens": a.get("tokens") or 0,
+        "calls": a.get("toolCalls") or 0,
+        "lastTool": a.get("lastToolName"),
+        "lastToolSummary": a.get("lastToolSummary"),
+        # un subagente puro no tiene journal -> no hay 'result' de texto
+        # que enseñar aquí (a diferencia de un agente de run de Workflow)
+        "result": None,
+        "promptPreview": a.get("promptPreview"),
+        "activeForS": a.get("activeForS"),
+        "silentForS": a.get("silentForS")}
+        for a in (d.get("agents") or [])]
+    label = d.get("cwd")
+    return {"live": True, "kind": "subagent-session",
+            "runId": d["session"], "name": label or d["session"],
+            "hasName": bool(label),
+            "hasScript": False,
+            "status": "running", "startTime": None, "durationMs": None,
+            "elapsedS": d.get("elapsedS"),
+            "agentCount": d.get("agentCount") or 0,
+            "totalTokens": sum(a["tokens"] for a in agents),
+            "totalToolCalls": sum(a["calls"] for a in agents),
+            "model": None, "taskId": None,
+            "lastActivityS": d.get("lastActivityS"),
+            "phases": [],
+            "error": None,
+            "logs": [], "agents": agents, "result": None}
+
+
 def api_run(root, window, run_id):
     m = _find_live(root, window, run_id)
     if m:
@@ -428,6 +515,9 @@ def api_run(root, window, run_id):
     j, p = _find_final(root, run_id)
     if j:
         return _final_run_payload(j, p)
+    s = _find_subagent_session(root, window, run_id)
+    if s:
+        return _session_run_payload(s)
     return None
 
 
@@ -437,7 +527,12 @@ def api_agent(root, window, run_id, agent_id, full=False):
 
     'live' es m['running'], que ya excluye a los agentes callados: la cabecera
     de la vista no puede poner «▶ en curso» sobre un transcript cuya última
-    línea es de hace hora y media."""
+    línea es de hace hora y media.
+
+    Busca en TRES sitios, mismo orden que find_agent_hits() del inspector: un
+    run de Workflow vivo, un journal final, y —si ninguno de los dos conoce
+    'run_id'— una sesión de subagentes PUROS con ese id, cuyo transcript vive
+    en <session>/subagents/agent-<id>.jsonl (subagent_agent_files())."""
     if "\\" in agent_id:
         return None  # separador de path en Windows -> 404, no filename
     m = _find_live(root, window, run_id)
@@ -451,16 +546,29 @@ def api_agent(root, window, run_id, agent_id, full=False):
         base.update(parsed)
         return base
     j, p = _find_final(root, run_id)
-    if j is None:
+    if j is not None:
+        entry = next((a for a in ws.agents_of(j)
+                      if a.get("agentId") == agent_id), None)
+        tpath = ws.agent_transcript_path(p, run_id, agent_id)
+        parsed = CACHE.get(tpath, full) if tpath else \
+            parse_transcript_full(None)  # -> error "sin transcript en disco"
+        base = {"runId": run_id, "agentId": agent_id,
+                "label": _agent_label((entry or {}).get("label"), agent_id),
+                "live": False}
+        base.update(parsed)
+        if base["prompt"] is None and entry:
+            base["prompt"] = entry.get("promptPreview")
+        return base
+    s = _find_subagent_session(root, window, run_id)
+    if s is None:
         return None
-    entry = next((a for a in ws.agents_of(j)
+    entry = next((a for a in (s.get("agents") or [])
                   if a.get("agentId") == agent_id), None)
-    tpath = ws.agent_transcript_path(p, run_id, agent_id)
-    parsed = CACHE.get(tpath, full) if tpath else \
-        parse_transcript_full(None)  # -> error "sin transcript en disco"
+    tpath = os.path.join(s.get("path") or "", "agent-%s.jsonl" % agent_id)
+    parsed = CACHE.get(tpath, full)
     base = {"runId": run_id, "agentId": agent_id,
             "label": _agent_label((entry or {}).get("label"), agent_id),
-            "live": False}
+            "live": True}
     base.update(parsed)
     if base["prompt"] is None and entry:
         base["prompt"] = entry.get("promptPreview")
@@ -816,9 +924,42 @@ function vDash(d){
  const opts='<option value="">todos los estados</option>'+
   sts.map(s=>'<option value="'+esc(s)+'"'+(s===histStatus?" selected":"")+
    '>'+esc(s)+'</option>').join("");
+ // Sesiones de subagentes PUROS (Agent/Task tool, sin Workflow tool): mismo
+ // molde de card que un run activo, pero sin nombre de workflow que fingir
+ // (el cwd de la sesión es lo único pintable) y sin fases.
+ const subs=(d.subagentSessions||[]).map(s=>'<a class="card live" href="#/run/'+
+  esc(s.id)+'"><div class="cardhead"><span class="dot dot-run pulse">'+
+  '</span><strong class="ctitle mono" title="'+esc(s.label||s.id)+'">'+
+  esc(s.label||s.id)+'</strong></div><div class="uid">'+esc(s.id)+'</div>'+
+  '<div class="cardmeta">'+s.agentCount+' agentes · ✅ '+s.done+' · ▶ '+
+  s.running+' en curso'+(s.silent?' · 💤 '+s.silent+' sin noticias':"")+
+  '</div><div class="cardmeta dim">'+
+  (s.elapsedS!=null?'⏱ '+fmtSec(s.elapsedS)+' · ':"")+
+  (s.lastActivityS!=null?'última actividad hace '+ago(s.lastActivityS):
+   'sin actividad legible')+'</div></a>').join("");
+ // Vista plana: un agente por fila, cruzando runs de Workflow y sesiones de
+ // subagentes puros — mismo censo que --agents del CLI, en tabla.
+ const flatRows=(d.flatAgents||[]).map(e=>{
+  const tail=e.role||e.promptPreview||"";
+  return '<tr><td>'+(e.kind==="workflow"?"▶ workflow":"🧩 subagent")+
+  '</td><td class="uid">'+esc(e.unit)+'</td><td class="mono">'+
+  esc(e.agentId)+'</td><td>'+esc(e.agentType||"?")+'</td><td>'+
+  esc(e.state||"?")+'</td><td class="num">'+fmtTok(e.tokens)+
+  '</td><td class="num">'+(e.toolCalls??"?")+'</td><td class="dim" title="'+
+  esc(tail)+'">'+esc(tail)+'</td><td class="dim">'+
+  (e.lastActivityS!=null?ago(e.lastActivityS):"—")+'</td></tr>'}).join("");
  return '<h2>▶ Activos ('+d.active.length+')</h2>'+
   (d.active.length?'<div class="cards">'+act+'</div>':
    '<p class="dim">ninguno ahora mismo</p>')+
+  '<h2>Subagentes ('+(d.subagentSessions||[]).length+')</h2>'+
+  ((d.subagentSessions||[]).length?'<div class="cards">'+subs+'</div>':
+   '<p class="dim">ninguna sesión de subagentes puros ahora mismo</p>')+
+  '<h2>Agentes (plano) ('+(d.flatAgents||[]).length+')</h2>'+
+  ((d.flatAgents||[]).length?
+   '<table><thead><tr><th>origen</th><th>unidad</th><th>agente</th>'+
+   '<th>tipo</th><th>estado</th><th>tok</th><th>calls</th><th>rol/tarea</th>'+
+   '<th>actividad</th></tr></thead><tbody>'+flatRows+'</tbody></table>':
+   '<p class="dim">sin agentes vivos</p>')+
   '<h2>Histórico ('+d.history.length+')</h2>'+
   (d.history.length?'<div class="filters"><input id="hq" type="search" '+
    'placeholder="filtrar por nombre o uid…" value="'+esc(histQuery)+

@@ -161,6 +161,17 @@ class TestPageContract(unittest.TestCase):
         self.assertIn("details[open][data-id]", PAGE)
         self.assertIn("nearBottom", PAGE)
 
+    def test_dash_has_a_subagent_sessions_section(self):
+        self.assertIn("Subagentes", PAGE)
+        self.assertIn("d.subagentSessions", PAGE)
+        # cada card de sesión enlaza a la MISMA ruta de run (#/run/<id>):
+        # vRun ya sabe pintar kind:"subagent-session"
+        self.assertIn('href="#/run/', PAGE)
+
+    def test_dash_has_a_flat_agents_section(self):
+        self.assertIn("Agentes (plano)", PAGE)
+        self.assertIn("d.flatAgents", PAGE)
+
 
 @unittest.skipUnless(NODE, "node no está en el PATH")
 class TestPageJs(unittest.TestCase):
@@ -241,6 +252,10 @@ class TestPageRender(unittest.TestCase):
             "agent-broken": ["vAgent", cls.web.api_agent(cls.root, w,
                                                          "wf_live01",
                                                          "abroken")],
+            "run-subsession": ["vRun", cls.web.api_run(
+                cls.root, w, fixtures.SUB_SESSION)],
+            "agent-sub": ["vAgent", cls.web.api_agent(
+                cls.root, w, fixtures.SUB_SESSION, fixtures.SUB_DONE_AGENT)],
         }
         # alive2 sin 'ROLE:' en el prompt -> label null (el caso normal de los
         # workflows reales, cuyos prompts empiezan por 'PROJECT:')
@@ -369,6 +384,34 @@ class TestPageRender(unittest.TestCase):
 
     def test_agent_view_survives_a_corrupt_transcript(self):
         self.assertIn("ilegible", self.html("agent-broken"))
+
+    def test_dash_paints_subagent_sessions_and_flat_agents(self):
+        h = self.html("dash")
+        self.assertIn(">Subagentes", h)
+        self.assertIn(">Agentes (plano)", h)
+        self.assertIn(fixtures.SUB_SESSION, h)
+        self.assertIn('href="#/run/%s"' % fixtures.SUB_SESSION, h)
+        # los tres subagentes puros de la sesión fixture aparecen en la
+        # tabla plana, cruzados con al menos un agente de workflow
+        self.assertIn(fixtures.SUB_DONE_AGENT, h)
+        self.assertIn("alive1", h)
+
+    def test_subagent_session_renders_through_the_run_view(self):
+        # vRun no necesita saber de sesiones: la misma vista pinta un run de
+        # Workflow y una sesión de subagentes puros porque el backend ya
+        # entrega la MISMA forma de payload
+        h = self.html("run-subsession")
+        self.assertIn(fixtures.SUB_SESSION, h)
+        self.assertIn(fixtures.SUB_DONE_AGENT, h)
+        self.assertIn(fixtures.SUB_RUNNING_AGENT, h)
+        self.assertIn(fixtures.SUB_SILENT_AGENT, h)
+        self.assertIn(">sin script</span>", h)   # nunca hay .js de subagentes
+        self.assertIn('<div class="bar">', h)    # sin fases -> agentProgress
+
+    def test_subagent_transcript_renders_through_the_agent_view(self):
+        h = self.html("agent-sub")
+        self.assertIn("busca campos", h)
+        self.assertNotIn("class=\"err\"", h)
 
 
 @unittest.skipUnless(NODE, "node no está en el PATH")

@@ -69,7 +69,7 @@ class TestHealth(ApiTestCase):
     def test_health(self):
         h = self.get("/api/health")
         self.assertTrue(h["ok"])
-        self.assertEqual(h["version"], "0.1.0")
+        self.assertEqual(h["version"], "0.2.0")
         self.assertEqual(h["root"], self.root)
 
 
@@ -96,6 +96,36 @@ class TestIndex(ApiTestCase):
         self.assertEqual(h["status"], "completed")
         self.assertEqual(h["name"], "review-changes")
         self.assertEqual(h["agentCount"], 2)
+
+    def test_index_carries_the_subagent_session(self):
+        d = self.get("/api/index")
+        sess = next(s for s in d["subagentSessions"]
+                    if s["id"] == fixtures.SUB_SESSION)
+        self.assertEqual(sess["kind"], "subagent-session")
+        self.assertEqual(sess["label"], fixtures.CWD_ENC)
+        self.assertEqual(sess["agentCount"], 3)
+        # done=1 (asubdone1), running=1 (asubrun1), silent=1 (asubsilent1,
+        # envejecido más allá de AGENT_SILENT_SEC por la fixture)
+        self.assertEqual(sess["done"], 1)
+        self.assertEqual(sess["running"], 1)
+        self.assertEqual(sess["silent"], 1)
+        self.assertIsNotNone(sess["lastActivityS"])
+        # el índice no publica hasScript de un run (glob por run cada 2s):
+        # una sesión de subagentes puros nunca tiene .js, así que el campo
+        # ni se ofrece aquí
+        self.assertNotIn("hasScript", sess)
+
+    def test_index_carries_flat_agents_from_both_sources(self):
+        d = self.get("/api/index")
+        kinds = {e["kind"] for e in d["flatAgents"]}
+        self.assertIn("workflow", kinds)
+        self.assertIn("subagent", kinds)
+        sub_units = {e["unit"] for e in d["flatAgents"]
+                     if e["kind"] == "subagent"}
+        self.assertIn(fixtures.SUB_SESSION, sub_units)
+        wf_units = {e["unit"] for e in d["flatAgents"]
+                    if e["kind"] == "workflow"}
+        self.assertIn("wf_live01", wf_units)
 
 
 class TestRun(ApiTestCase):
@@ -134,6 +164,64 @@ class TestRun(ApiTestCase):
         import urllib.error
         with self.assertRaises(urllib.error.HTTPError) as cm:
             self.get("/api/run/wf_nope")
+        self.assertEqual(cm.exception.code, 404)
+
+
+class TestSubagentSessionRun(ApiTestCase):
+    """/api/run/<id> resuelve <id> como runId de workflow O como session id
+    de una sesión de subagentes PUROS — la misma ruta sirve las dos cosas."""
+
+    def test_run_serves_the_subagent_session(self):
+        d = self.get("/api/run/%s" % fixtures.SUB_SESSION)
+        self.assertEqual(d["kind"], "subagent-session")
+        self.assertTrue(d["live"])
+        self.assertEqual(d["runId"], fixtures.SUB_SESSION)
+        self.assertEqual(d["status"], "running")
+        self.assertIsNone(d["durationMs"])
+        self.assertEqual(d["agentCount"], 3)
+        # nunca hay .js de un subagente puro: hecho, no dato ausente
+        self.assertFalse(d["hasScript"])
+        self.assertEqual(d["phases"], [])
+        by_id = {a["agentId"]: a for a in d["agents"]}
+        self.assertEqual(by_id[fixtures.SUB_DONE_AGENT]["bucket"], "done")
+        self.assertEqual(by_id[fixtures.SUB_RUNNING_AGENT]["bucket"], "running")
+        self.assertEqual(by_id[fixtures.SUB_SILENT_AGENT]["bucket"], "silent")
+        self.assertIsNotNone(
+            by_id[fixtures.SUB_RUNNING_AGENT]["activeForS"])
+        self.assertIsNotNone(
+            by_id[fixtures.SUB_SILENT_AGENT]["silentForS"])
+
+    def test_run_404_for_a_session_out_of_the_active_window(self):
+        import urllib.error
+        with self.assertRaises(urllib.error.HTTPError) as cm:
+            self.get("/api/run/no-such-session")
+        self.assertEqual(cm.exception.code, 404)
+
+
+class TestSubagentSessionAgent(ApiTestCase):
+    """/api/run/<session>/agent/<aid> — mismo endpoint que un agente de
+    workflow, extendido para encontrar el transcript de un subagente puro."""
+
+    def test_agent_transcript_of_a_subagent_is_served(self):
+        d = self.get("/api/run/%s/agent/%s"
+                     % (fixtures.SUB_SESSION, fixtures.SUB_DONE_AGENT))
+        self.assertIsNone(d["error"])
+        self.assertTrue(d["live"])
+        self.assertEqual(d["label"], "busca campos")
+        kinds = [e["kind"] for e in d["events"]]
+        self.assertIn("tool_use", kinds)
+        self.assertIn("tool_result", kinds)
+
+    def test_agent_of_unknown_id_in_a_known_session_is_an_error_field(self):
+        # sesión real, agentId que no existe: 200 con error, no 404 — la API
+        # no puede distinguir "nunca existió" de "aún no ha escrito"
+        d = self.get("/api/run/%s/agent/no-such-agent" % fixtures.SUB_SESSION)
+        self.assertIn("sin transcript", d["error"])
+
+    def test_agent_404_for_unknown_session(self):
+        import urllib.error
+        with self.assertRaises(urllib.error.HTTPError) as cm:
+            self.get("/api/run/no-such-session/agent/x")
         self.assertEqual(cm.exception.code, 404)
 
 
