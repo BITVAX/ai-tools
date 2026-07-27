@@ -1,0 +1,1197 @@
+#!/usr/bin/env python3
+"""workflow-web.py — monitor web local de los workflows del Workflow tool.
+
+Sirve en 127.0.0.1 una SPA + API JSON sobre los mismos datos que
+workflow-status.py (que importa como módulo — ahí vive todo el parsing).
+
+Uso:
+  workflow-web.py                    # sirve en foreground (Ctrl-C para parar)
+  workflow-web.py --ensure           # arranca en background si no corre ya
+  workflow-web.py --stop | stop      # para el servidor
+  workflow-web.py --port N --root D  # puerto / raíz de datos alternativos
+"""
+import argparse
+import importlib.util
+import json
+import os
+import re
+import subprocess
+import sys
+import threading
+import time
+import urllib.parse
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+VERSION = "0.1.0"
+DEFAULT_PORT = 8378
+MAX_BLOB = 8192  # caracteres máx. de un input/output de tool en la API (spec: 8 KB)
+# Tope del script .js que sirve /api/run/<id>/script. El mayor del árbol real
+# ronda los 61 KB, así que 512 KB es holgado y a la vez impide que un fichero
+# absurdo se cargue entero en memoria y se meta en una respuesta JSON.
+MAX_SCRIPT = 512 * 1024
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+
+def _load_ws():
+    spec = importlib.util.spec_from_file_location(
+        "bg_monitor", os.path.join(HERE, "bg-monitor.py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+ws = _load_ws()
+
+
+def _clip(s):
+    """(texto, truncated) — recorta a MAX_BLOB caracteres."""
+    if s is None:
+        return None, False
+    if len(s) > MAX_BLOB:
+        return s[:MAX_BLOB], True
+    return s, False
+
+
+def _result_text(block):
+    """Texto plano del content de un tool_result (str o lista de blocks)."""
+    c = block.get("content")
+    if isinstance(c, str):
+        return c
+    if isinstance(c, list):
+        return "\n".join(b.get("text", "") for b in c
+                         if isinstance(b, dict) and b.get("type") == "text")
+    return ""
+
+
+def parse_transcript_full(path, full=False):
+    """Transcript completo, mensaje a mensaje. Nunca lanza: error va en campo.
+
+    Eventos (orden de aparición): prompt | tool_use | tool_result |
+    assistant_text. inputs/outputs se recortan a MAX_BLOB salvo full=True.
+    """
+    out = {"agentType": None, "prompt": None, "outTokens": 0,
+           "firstTs": None, "lastTs": None, "events": [], "error": None}
+    if not path or not os.path.exists(path):
+        out["error"] = "sin transcript en disco"
+        return out
+    meta = path[:-6] + ".meta.json" if path.endswith(".jsonl") else None
+    if meta and os.path.exists(meta):
+        m = ws.read_json_retry(meta)
+        if isinstance(m, dict):
+            out["agentType"] = m.get("agentType")
+    tool_names = {}  # tool_use_id -> nombre, para etiquetar tool_results
+    valid = 0
+
+    def ev(**kw):
+        base = {"i": len(out["events"]), "ts": None, "kind": None,
+                "tool": None, "inputSummary": None, "inputJson": None,
+                "output": None, "text": None, "truncated": False}
+        base.update(kw)
+        out["events"].append(base)
+
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    rec = json.loads(line)
+                except ValueError:
+                    continue
+                valid += 1
+                try:
+                    ts = rec.get("timestamp")
+                    tse = ws.parse_ts(ts)
+                    if tse is not None:
+                        if out["firstTs"] is None:
+                            out["firstTs"] = tse
+                        out["lastTs"] = tse
+                    rtype = rec.get("type")
+                    msg = rec.get("message") or {}
+                    if not isinstance(msg, dict):
+                        msg = {}
+                    content = msg.get("content")
+                    if rtype == "user":
+                        if isinstance(content, str):
+                            if out["prompt"] is None:
+                                out["prompt"] = content
+                                txt, tr = (content, False) if full else _clip(content)
+                                ev(ts=ts, kind="prompt", text=txt, truncated=tr)
+                        elif isinstance(content, list):
+                            for b in content:
+                                if (isinstance(b, dict)
+                                        and b.get("type") == "tool_result"):
+                                    txt = _result_text(b)
+                                    txt, tr = (txt, False) if full else _clip(txt)
+                                    ev(ts=ts, kind="tool_result",
+                                       tool=tool_names.get(b.get("tool_use_id")),
+                                       output=txt, truncated=tr)
+                    elif rtype == "assistant":
+                        usage = msg.get("usage") or {}
+                        if not isinstance(usage, dict):
+                            usage = {}
+                        out["outTokens"] += usage.get("output_tokens", 0) or 0
+                        for b in (content if isinstance(content, list) else []):
+                            if not isinstance(b, dict):
+                                continue
+                            if b.get("type") == "tool_use":
+                                name = b.get("name", "?")
+                                tool_names[b.get("id")] = name
+                                ij = json.dumps(b.get("input"),
+                                                ensure_ascii=False, indent=2)
+                                ij, tr = (ij, False) if full else _clip(ij)
+                                ev(ts=ts, kind="tool_use", tool=name,
+                                   inputSummary=ws._tool_arg_summary(
+                                       b.get("input")),
+                                   inputJson=ij, truncated=tr)
+                            elif (b.get("type") == "text"
+                                    and (b.get("text") or "").strip()):
+                                txt, tr = ((b["text"], False) if full
+                                           else _clip(b["text"]))
+                                ev(ts=ts, kind="assistant_text", text=txt,
+                                   truncated=tr)
+                except (AttributeError, TypeError, KeyError):
+                    continue
+    # ValueError además de OSError: un transcript pillado a medio escribir
+    # puede cortar un carácter multibyte y UnicodeDecodeError es ValueError.
+    # 'errors=replace' ya lo evita hoy, pero la promesa del docstring ("nunca
+    # lanza") tiene que estar en el except, no en un kwarg del open.
+    except (OSError, ValueError) as exc:
+        out["error"] = str(exc)
+        return out
+    if valid == 0:
+        out["error"] = "transcript ilegible o vacío"
+    return out
+
+
+class TranscriptCache(object):
+    """Cache de parse_transcript_full por (mtime, size, full) — un poll cada
+    2 s no debe re-parsear transcripts de MB que no cambiaron.
+
+    Delega en ws.FileCache, el mismo mecanismo que cachea el parser del
+    inspector: sello (mtime_ns, size), LRU ACOTADA (esto antes era un dict sin
+    tope en un proceso que vive días: una entrada por cada agente que alguien
+    abriera, para siempre) y thread-safe. Cuando el fichero no se puede sellar
+    —ruta con un NUL, que sube `stat: embedded null character`, un ValueError
+    que NO es OSError— FileCache cae directamente al parser, que sí lo aguanta
+    (os.path.exists() devuelve False y el error va en su campo). Sin ese
+    camino, la excepción subía por do_GET, el hilo del handler moría y el
+    cliente se quedaba sin respuesta: conexión cortada, ni siquiera un 500.
+    """
+
+    def __init__(self, maxsize=ws.TRANSCRIPT_CACHE_MAX):
+        self._c = ws.FileCache(maxsize)
+
+    def get(self, path, full=False):
+        return self._c.get(path, ("full", bool(full)),
+                           lambda: parse_transcript_full(path, full))
+
+    def stats(self):
+        return self._c.stats()
+
+
+CACHE = TranscriptCache()
+
+
+def _name_fields(name, run_id):
+    """(name, hasName) — nombre pintable + si es un título de verdad.
+
+    El nombre de un run sale del script .js persistido (runs vivos) o de
+    `workflowName` (journal final); cuando no hay ninguno de los dos, el
+    inspector rellena con el propio runId. 'name' siempre trae algo que se
+    puede pintar, y 'hasName' dice si eso es un título real o el uid de
+    relleno, para que la UI degrade con honestidad («sin nombre») en vez de
+    disfrazar un uid de nombre de workflow.
+
+    **hasName NO es hasScript**, y confundirlos fue una mentira real de la UI
+    (pintaba «sin script» leyendo esta bandera). Los dos hechos divergen en los
+    dos sentidos, con casos en el árbol real: un run terminado sin
+    `workflowName` cuya sesión SÍ conservó el .js, y un run vivo cuyo .js
+    existe pero no declara `name`. Si lo que quieres saber es si hay fuente que
+    enseñar, pregunta por _has_script().
+    """
+    real = bool(name) and name != run_id
+    return (name if real else run_id), real
+
+
+def _has_script(session, run_id):
+    """¿Conserva este run su .js persistido? Hecho INDEPENDIENTE de hasName.
+
+    Cuesta un glob por llamada, así que va en los payloads de UN run
+    (/api/run/<id>, que la vista abierta refresca cada 2 s: un glob) y no en
+    /api/index, donde serían tantos globs como runs en disco cada 2 s para
+    pintar algo que el dashboard no enseña. El dashboard sólo afirma lo que
+    sabe sin tocar disco: si hay nombre o no.
+    """
+    return ws.script_path_of(session, run_id) is not None
+
+
+def _agent_label(label, agent_id):
+    """Etiqueta pintable de un agente, o None si no dice nada que el uid no diga.
+
+    Misma honestidad que con el nombre del run: cuando no hay label —o el label
+    ES el propio agentId— devolvemos None para que la vista pinte el uid UNA
+    vez, en vez de repetirlo a los dos lados como si fuera un nombre. Se aplica
+    en los cuatro sitios que publican una etiqueta (run vivo, run final y sus
+    dos vistas de agente) para que las dos vistas del MISMO agente no
+    discrepen.
+    """
+    if not label or label == agent_id:
+        return None
+    return label
+
+
+def _live_session_dir(m):
+    """<sesión> de un run vivo: m['dir'] es <sesión>/subagents/workflows/<runId>."""
+    return os.path.dirname(os.path.dirname(os.path.dirname(m["dir"])))
+
+
+def _live_elapsed_s(m, now=None):
+    """Segundos transcurridos de un run vivo, o None si no hay ni un timestamp.
+
+    El journal vivo NO lleva timestamps (los eventos started/result van sin
+    fecha), así que el único reloj del run son los transcripts de sus agentes:
+    tomamos el arranque más temprano de todos ellos. Si ningún agente tiene
+    fecha (transcript ausente o corrupto) devolvemos None — el run lleva
+    corriendo un rato, pero no sabemos cuánto y no lo inventamos.
+    """
+    starts = [d.get("start_ts") for d in (m.get("details") or {}).values()
+              if isinstance(d, dict) and d.get("start_ts")]
+    if not starts:
+        return None
+    return max(0, int((now if now is not None else time.time()) - min(starts)))
+
+
+def api_index(root, window):
+    """Runs activos (journal vivo) + histórico (journal final), sin duplicar:
+    si un runId está vivo, gana el vivo y no aparece en history."""
+    active = ws.discover_active(root, window)
+    active_ids = set()
+    act = []
+    now = time.time()
+    for m in active:
+        active_ids.add(m["runId"])
+        name, has_name = _name_fields(m["name"], m["runId"])
+        act.append({"runId": m["runId"], "name": name, "hasName": has_name,
+                    # 'agents' = censo por transcripts en disco, no líneas del
+                    # journal vivo: un journal congelado no puede seguir
+                    # decidiendo cuántos agentes tiene el run (ver _live_model)
+                    "agents": len(m["order"]), "done": len(m["done"]),
+                    "running": len(m["running"]),
+                    # los que ni escriben ni han dado 'result': se cuentan
+                    # aparte porque decir que están "en curso" es mentira
+                    "silent": len(m.get("silent") or []),
+                    # actividad REAL (journal + transcripts), por el accesor
+                    # del inspector: aquí no se vuelve a mirar el disco, y
+                    # m["mtime"] —el último hand-off— no se publica jamás.
+                    "lastActivityS": ws.live_activity_age_s(m, now),
+                    "elapsedS": _live_elapsed_s(m, now),
+                    "phases": m["phases"]})
+    hist = []
+    for j, _p in ws.discover(root):
+        rid = j.get("runId")
+        if rid in active_ids:
+            continue
+        name, has_name = _name_fields(j.get("workflowName"), rid)
+        hist.append({"runId": rid, "name": name, "hasName": has_name,
+                     "status": j.get("status"),
+                     "agentCount": j.get("agentCount"),
+                     "durationMs": j.get("durationMs"),
+                     "startTime": j.get("startTime"),
+                     "totalTokens": j.get("totalTokens")})
+    return {"active": act, "history": hist}
+
+
+def _find_live(root, window, run_id):
+    for m in ws.discover_active(root, window):
+        if m["runId"] == run_id:
+            return m
+    return None
+
+
+def _find_final(root, run_id):
+    for j, p in ws.discover(root):
+        if j.get("runId") == run_id:
+            return j, p
+    return None, None
+
+
+def _live_run_payload(m):
+    """Payload de un run EN MARCHA, reconstruido del journal vivo.
+
+    Dos honestidades que la vista necesita: 'label' se queda en None cuando el
+    prompt del agente no declara rol (repetir el agentId como si fuera nombre
+    sólo pinta el uid dos veces), y 'durationMs' sigue siendo None porque un
+    run vivo no tiene duración final — el tiempo que lleva va en 'elapsedS'.
+
+    Y una tercera: los agentes son TRES estados, no dos. 'done' lo dice el
+    journal vivo; el resto se parte entre 'running' (escribió hace poco) y
+    'silent' (tiene transcript, no ha escrito desde hace >= AGENT_SILENT_SEC y
+    nadie ha registrado su 'result'). Pintar a un agente callado como si
+    estuviera trabajando es lo que hacía que cuatro agentes terminados a las
+    10:04 saliesen «activos desde hace 1h41m».
+    """
+    now = time.time()
+    agents = []
+    quiet = set(m.get("silent") or [])
+    for i, aid in enumerate(m["order"], 1):
+        det = m["details"].get(aid, {})
+        running = aid in m["running"]
+        silent = aid in quiet
+        state = "running" if running else "silent" if silent else "done"
+        lt = det.get("last_tool")
+        agents.append({
+            "agentId": aid, "index": i,
+            "label": _agent_label(det.get("role"), aid),
+            "phase": "", "state": state, "bucket": state,
+            "type": det.get("type"), "tokens": det.get("tokens") or 0,
+            "calls": det.get("calls") or 0,
+            "lastTool": lt[0] if lt else None,
+            "lastToolSummary": lt[1] if lt else None,
+            "result": None if running or silent else det.get("result"),
+            "promptPreview": det.get("prompt"),
+            "activeForS": (int(now - det["start_ts"])
+                           if running and det.get("start_ts") else None),
+            # cuánto lleva callado; None si no está callado o no hay reloj
+            "silentForS": det.get("silence_s") if silent else None})
+    name, has_name = _name_fields(m["name"], m["runId"])
+    return {"live": True, "runId": m["runId"], "name": name,
+            "hasName": has_name,
+            # el .js de un run vivo se busca en su sesión VIVA, no en la del
+            # journal final obsoleto que pueda arrastrar de un resume
+            "hasScript": _has_script(_live_session_dir(m), m["runId"]),
+            "status": "running", "startTime": None, "durationMs": None,
+            "elapsedS": _live_elapsed_s(m, now),
+            "agentCount": len(agents),
+            "totalTokens": sum(a["tokens"] for a in agents),
+            "totalToolCalls": sum(a["calls"] for a in agents),
+            "model": None, "taskId": None,
+            # misma fuente que el índice: la actividad real del run, no el
+            # mtime del journal (que sólo se mueve en los hand-off)
+            "lastActivityS": ws.live_activity_age_s(m, now),
+            "phases": [{"index": i + 1, "title": t, "detail": "",
+                        "total": None, "counts": None}
+                       for i, t in enumerate(m["phases"])],
+            # misma FORMA que el payload final: un run vivo no tiene
+            # workflowProgress que leer, así que aquí nunca hay nada que
+            # explicar, pero la vista no debe preguntarse de qué payload viene
+            "error": None,
+            "logs": [], "agents": agents, "result": None}
+
+
+def _final_run_payload(j, path):
+    d = ws.run_to_dict(j, path)
+    agents = [{"agentId": a["agentId"], "index": a["index"],
+               "label": _agent_label(a["label"], a["agentId"]),
+               "phase": a["phase"] or "",
+               "state": a["state"], "bucket": a["bucket"],
+               "type": a.get("model"), "tokens": a.get("tokens") or 0,
+               "calls": a.get("toolCalls") or 0,
+               "lastTool": a.get("lastToolName"),
+               "lastToolSummary": a.get("lastToolSummary"),
+               "result": a.get("resultPreview"),
+               "promptPreview": a.get("promptPreview"), "activeForS": None,
+               # un run terminado no tiene agentes "callados": su journal
+               # final ya dice el estado de cada uno. Campo presente para que
+               # la vista no tenga que saber de qué payload viene.
+               "silentForS": None}
+              for a in d["agents"]]
+    phases = [{"index": ph["index"], "title": ph["title"],
+               "detail": ph["detail"], "total": ph["total"],
+               "counts": ph["counts"]} for ph in d["phaseProgress"]]
+    name, has_name = _name_fields(d["workflowName"], d["runId"])
+    return {"live": False, "runId": d["runId"], "name": name,
+            "hasName": has_name,
+            "hasScript": _has_script(ws.session_dir_of(path), d["runId"]),
+            "status": d["status"], "startTime": d["startTime"],
+            "durationMs": d["durationMs"], "elapsedS": None,
+            "agentCount": d["agentCount"],
+            "totalTokens": d["totalTokens"],
+            "totalToolCalls": d["totalToolCalls"],
+            "model": j.get("defaultModel"), "taskId": j.get("taskId"),
+            "lastActivityS": None, "phases": phases,
+            # error de DATOS = campo, no status (misma regla que /api/.../agent
+            # y /script): el journal está ahí y se sirve entero, pero si su
+            # workflowProgress no se puede recorrer la vista tiene que decirlo
+            # en vez de pintar un run de cero agentes como si fuera un hecho.
+            "error": d.get("progressError"),
+            "logs": d["logs"] or [], "agents": agents,
+            "result": d["result"]}
+
+
+def api_run(root, window, run_id):
+    m = _find_live(root, window, run_id)
+    if m:
+        return _live_run_payload(m)
+    j, p = _find_final(root, run_id)
+    if j:
+        return _final_run_payload(j, p)
+    return None
+
+
+def api_agent(root, window, run_id, agent_id, full=False):
+    """Transcript de un agente. 'label' es None cuando no hay más nombre que el
+    propio agentId (que el cliente ya tiene): no lo repetimos disfrazado.
+
+    'live' es m['running'], que ya excluye a los agentes callados: la cabecera
+    de la vista no puede poner «▶ en curso» sobre un transcript cuya última
+    línea es de hace hora y media."""
+    if "\\" in agent_id:
+        return None  # separador de path en Windows -> 404, no filename
+    m = _find_live(root, window, run_id)
+    if m:
+        tpath = os.path.join(m["dir"], "agent-%s.jsonl" % agent_id)
+        det = m["details"].get(agent_id, {})
+        parsed = CACHE.get(tpath, full)
+        base = {"runId": run_id, "agentId": agent_id,
+                "label": _agent_label(det.get("role"), agent_id),
+                "live": agent_id in m["running"]}
+        base.update(parsed)
+        return base
+    j, p = _find_final(root, run_id)
+    if j is None:
+        return None
+    entry = next((a for a in ws.agents_of(j)
+                  if a.get("agentId") == agent_id), None)
+    tpath = ws.agent_transcript_path(p, run_id, agent_id)
+    parsed = CACHE.get(tpath, full) if tpath else \
+        parse_transcript_full(None)  # -> error "sin transcript en disco"
+    base = {"runId": run_id, "agentId": agent_id,
+            "label": _agent_label((entry or {}).get("label"), agent_id),
+            "live": False}
+    base.update(parsed)
+    if base["prompt"] is None and entry:
+        base["prompt"] = entry.get("promptPreview")
+    return base
+
+
+def _read_script(path):
+    """(source, bytes, truncated, error) del .js de un workflow. Nunca lanza.
+
+    'bytes' es el tamaño real en disco aunque el texto venga recortado a
+    MAX_SCRIPT, para que el cliente sepa cuánto se dejó fuera.
+
+    Se capturan OSError **y ValueError**, no sólo OSError: un
+    UnicodeDecodeError ES un ValueError, y también lo son las rutas con un NUL
+    (`stat: embedded null character`). Hoy el decode no salta porque el open
+    lleva errors='replace', pero una promesa que depende de un kwarg que
+    cualquiera puede quitar en una limpieza no es una promesa: sin este except
+    la excepción sube por el handler y el cliente se queda sin respuesta (la
+    conexión se corta) en vez de ver el error en su campo.
+    """
+    try:
+        size = os.path.getsize(path)
+    except (OSError, ValueError) as exc:
+        return None, None, False, str(exc)
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            src = fh.read(MAX_SCRIPT + 1)
+    except (OSError, ValueError) as exc:
+        return None, size, False, str(exc)
+    if len(src) > MAX_SCRIPT:
+        return src[:MAX_SCRIPT], size, True, None
+    return src, size, False, None
+
+
+def api_script(root, window, run_id):
+    """Script .js persistido del run — vivo o terminado —, o None si el run no
+    existe en disco (el handler lo traduce a 404).
+
+    Que el run NO conservara su script es un caso NORMAL (en el árbol real sólo
+    la mitad lo tienen), así que eso no es un 404: se responde 200 con
+    source=None y el motivo en 'error', como el resto de errores de datos de
+    esta API. Va en su propio endpoint a propósito: /api/run/<id> se refresca
+    cada 2 s y no puede cargar con decenas de KB de fuente.
+    """
+    m = _find_live(root, window, run_id)
+    if m:
+        session = _live_session_dir(m)
+        name, has_name = _name_fields(m["name"], run_id)
+    else:
+        j, p = _find_final(root, run_id)
+        if j is None:
+            return None
+        session = ws.session_dir_of(p)
+        name, has_name = _name_fields(j.get("workflowName"), run_id)
+    out = {"runId": run_id, "name": name, "hasName": has_name,
+           "hasScript": False, "path": None, "source": None, "bytes": None,
+           "truncated": False, "error": None}
+    path = ws.script_path_of(session, run_id)
+    if not path:
+        out["error"] = ("este run no conservó su script: no hay "
+                        "workflows/scripts/*%s.js en su sesión" % run_id)
+        return out
+    # aquí hasScript se sabe de primera mano (ya tenemos la ruta); en
+    # /api/run/<id> lo calcula _has_script() y las dos vistas deben coincidir
+    out["hasScript"] = True
+    out["path"] = path
+    (out["source"], out["bytes"],
+     out["truncated"], out["error"]) = _read_script(path)
+    return out
+
+
+PAGE = r"""<!doctype html>
+<html lang="es"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>workflow-web</title>
+<style>
+:root{--bg:#0b0e14;--panel:#141a26;--panel2:#1b2333;--line:#232d42;
+--text:#d8dee9;--dim:#8b94a7;--green:#4ade80;--blue:#60a5fa;--red:#f87171;
+--amber:#fbbf24;--purple:#c084fc;
+--mono:ui-monospace,'Cascadia Code',Consolas,monospace}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);
+font:14px/1.5 system-ui,'Segoe UI',sans-serif}
+a{color:var(--blue);text-decoration:none}a:hover{text-decoration:underline}
+header{position:sticky;top:0;z-index:9;display:flex;align-items:center;gap:12px;
+padding:10px 18px;background:var(--panel);border-bottom:1px solid var(--line)}
+header .logo{font-weight:700;color:var(--text)}
+header .crumb{color:var(--dim);font-family:var(--mono);font-size:12px;
+overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+main{max-width:1200px;margin:0 auto;padding:18px}
+h2{font-size:16px;margin:18px 0 10px}h3{font-size:13px;color:var(--dim);
+margin:16px 0 6px;text-transform:uppercase;letter-spacing:.06em}
+.dim{color:var(--dim)}.mono{font-family:var(--mono);font-size:12px}
+.err{color:var(--red)}
+.dot{display:inline-block;width:9px;height:9px;border-radius:50%;
+background:var(--dim);flex:none}
+.dot-run{background:var(--green)}.dot-ok{background:var(--blue)}
+.dot-err{background:var(--red)}.dot-dim{background:var(--dim)}
+.pulse{animation:pu 1.2s ease-in-out infinite}
+@keyframes pu{50%{opacity:.25}}
+.cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));
+gap:12px}
+.card{display:block;background:var(--panel);border:1px solid var(--line);
+border-radius:10px;padding:14px;color:var(--text)}
+.card:hover{border-color:var(--blue);text-decoration:none}
+.card.live{border-left:3px solid var(--green)}
+.cardhead{display:flex;align-items:center;gap:8px;margin-bottom:2px}
+.cardhead .ctitle{font-size:15px;overflow:hidden;text-overflow:ellipsis;
+white-space:nowrap}
+.cardmeta{font-size:13px}
+/* el uid es dato menor: mono, dim y pequeño — el título manda */
+.uid{color:var(--dim);font-family:var(--mono);font-size:11px}
+td.uid{font-size:11px}
+.tag{background:var(--panel2);color:var(--amber);border-radius:5px;
+padding:0 6px;font-size:10px;flex:none;white-space:nowrap}
+.filters{display:flex;gap:8px;align-items:center;margin:0 0 8px;flex-wrap:wrap}
+.filters input,.filters select{background:var(--panel2);color:var(--text);
+border:1px solid var(--line);border-radius:6px;padding:5px 9px;font:inherit;
+font-size:13px}
+.filters input{flex:1;min-width:180px;max-width:340px}
+.filters input:focus,.filters select:focus{outline:1px solid var(--blue)}
+.phasechips{margin-top:8px;display:flex;flex-wrap:wrap;gap:6px}
+.phasechips span{background:var(--panel2);border-radius:99px;padding:1px 10px;
+font-size:11px;color:var(--dim)}
+table{width:100%;border-collapse:collapse;background:var(--panel);
+border:1px solid var(--line);border-radius:10px;overflow:hidden}
+th,td{padding:7px 10px;text-align:left;border-bottom:1px solid var(--line);
+font-size:13px}
+th{color:var(--dim);font-weight:600;font-size:11px;text-transform:uppercase;
+letter-spacing:.05em}
+tbody tr{cursor:pointer}tbody tr:hover{background:var(--panel2)}
+td.num{text-align:right;font-family:var(--mono);font-size:12px}
+.runhead h2{display:flex;align-items:center;gap:10px;margin:6px 0}
+.stats{display:flex;gap:14px;color:var(--dim);font-size:13px;flex-wrap:wrap}
+.subhead{display:flex;gap:12px;align-items:center;flex-wrap:wrap;font-size:12px;
+margin:2px 0 6px}
+.stepper{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:14px 0;
+padding:10px;background:var(--panel);border:1px solid var(--line);
+border-radius:10px}
+.bar{flex:1;min-width:140px;height:8px;background:var(--panel2);
+border-radius:99px;overflow:hidden}
+.bar i{display:block;height:100%;background:var(--green);transition:width .3s}
+.phase{display:flex;align-items:center;gap:7px;padding:4px 12px;
+border-radius:99px;background:var(--panel2);font-size:13px}
+.phase .phnum{color:var(--dim);font-family:var(--mono);font-size:11px}
+.ph-run{outline:1px solid var(--green)}.ph-done{outline:1px solid var(--blue)}
+.ph-part{outline:1px dashed var(--blue)}
+.arrow{color:var(--dim)}
+.arow{display:flex;flex-direction:column;gap:3px;padding:8px 12px;margin:4px 0;
+background:var(--panel);border:1px solid var(--line);border-radius:8px;
+color:var(--text);font-size:13px}
+.arow:hover{border-color:var(--blue);text-decoration:none}
+.aline{display:flex;align-items:center;gap:10px;min-width:0}
+.arow .aid{color:var(--dim)}.arow .grow{flex:1;min-width:0;overflow:hidden;
+text-overflow:ellipsis;white-space:nowrap}
+.aprompt{color:var(--dim);font-size:12px;padding-left:19px;overflow:hidden;
+text-overflow:ellipsis;white-space:nowrap}
+.badge{background:var(--panel2);border-radius:5px;padding:0 7px;font-size:11px;
+color:var(--dim);font-family:var(--mono)}
+.logs li{color:var(--dim);font-size:13px}
+details{background:var(--panel);border:1px solid var(--line);border-radius:8px;
+padding:6px 10px;margin:6px 0}
+details summary{cursor:pointer;color:var(--dim);font-size:12px}
+details pre{margin:8px 0 2px;white-space:pre-wrap;word-break:break-word;
+font-family:var(--mono);font-size:12px;color:var(--text);max-height:480px;
+overflow:auto}
+.agenthead{display:flex;align-items:center;gap:10px;flex-wrap:wrap;
+padding:10px 0;border-bottom:1px solid var(--line);margin-bottom:10px}
+.events{display:flex;flex-direction:column;gap:2px}
+.ev{padding:5px 8px;border-radius:6px;font-size:13px}
+.ev .ts{color:var(--dim);font-family:var(--mono);font-size:11px;
+margin-right:8px}
+.ev .delta{color:var(--dim);font-size:10px;margin-right:8px}
+.ev-tool code.tool{color:var(--amber);font-family:var(--mono)}
+.ev-res{margin-left:22px}.ev-res details{margin:2px 0}
+.ev-text .bubble{background:var(--panel);border:1px solid var(--line);
+border-left:3px solid var(--blue);border-radius:8px;padding:8px 12px;
+margin:4px 0;white-space:pre-wrap;word-break:break-word}
+label.chk{display:flex;gap:5px;align-items:center;font-size:12px;
+color:var(--dim);margin-left:auto}
+.code{display:flex;background:var(--panel);border:1px solid var(--line);
+border-radius:8px;overflow:hidden;margin:10px 0}
+.code pre{margin:0;padding:10px 0;font-family:var(--mono);font-size:12px;
+line-height:1.55}
+.code .gutter{flex:none;padding:10px 10px 10px 12px;text-align:right;
+color:var(--dim);background:var(--panel2);user-select:none}
+.code .src{flex:1;min-width:0;padding:10px 14px;overflow-x:auto;
+white-space:pre;color:var(--text)}
+.c-com{color:var(--dim);font-style:italic}
+.c-str{color:var(--green)}
+.c-num{color:var(--amber)}
+.c-kw{color:var(--blue)}
+.c-dsl{color:var(--purple);font-weight:600}
+.empty{background:var(--panel);border:1px solid var(--line);border-radius:10px;
+padding:18px;color:var(--dim)}
+</style></head><body>
+<header><a class="logo" href="#/">⚙ workflow-web</a>
+<span class="crumb" id="crumb"></span></header>
+<main id="app"><p class="dim">cargando…</p></main>
+<script>
+const POLL=2000;
+let lastBody=null,timer=null,ascChecked=true,histQuery="",histStatus="";
+const $=s=>document.querySelector(s);
+const esc=s=>(s==null?"":String(s)).replace(/[&<>"']/g,
+ c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+// tokens: un run real llega a millones — 3539.6k no se lee
+const fmtTok=n=>{if(!n)return"0";
+ for(const[d,s]of[[1e9,"G"],[1e6,"M"],[1e3,"k"]])
+  if(n>=d)return(n/d).toFixed(1)+s;
+ return String(n)};
+const fmtDur=ms=>{if(ms==null)return"—";let s=Math.floor(ms/1000),
+ h=Math.floor(s/3600),m=Math.floor(s%3600/60),x=s%60;
+ return h?h+"h"+String(m).padStart(2,"0")+"m":m?m+"m"+
+ String(x).padStart(2,"0")+"s":x+"s"};
+const fmtSec=s=>s==null?"—":fmtDur(s*1000);
+const fmtB=n=>n==null?"—":(n>=1024?(n/1024).toFixed(1)+" KB":n+" B");
+const fmtTs=iso=>iso?new Date(iso).toLocaleTimeString():"—";
+const ago=s=>s==null?"—":(s<90?s+"s":Math.floor(s/60)+"m"+
+ String(s%60).padStart(2,"0")+"s");
+const dotOf=st=>st==="running"?"dot-run":(st==="completed"?"dot-ok":
+ (["aborted","failed","cancelled","error","killed"].includes(st)?
+  "dot-err":"dot-dim"));
+// --- resaltado de sintaxis a mano (sin librerías) -------------------------
+// Se escapa PRIMERO y se resalta sobre el texto ya escapado: por eso aquí NO
+// se tocan las comillas (si " fuese &quot; el lexer de strings no las vería).
+// Las únicas entidades que quedan son &amp; &lt; &gt;, sin dígitos ni palabras
+// clave dentro, así que ningún patrón puede partirlas por la mitad.
+const escCode=s=>(s==null?"":String(s)).replace(/[&<>]/g,
+ c=>({"&":"&amp;","<":"&lt;",">":"&gt;"}[c]));
+const JS_KW=/^(?:const|let|var|function|return|async|await|if|else|for|while|do|of|in|new|class|extends|export|import|from|default|try|catch|finally|throw|typeof|instanceof|this|null|true|false|undefined|break|continue|switch|case|yield|delete|void)$/;
+const DSL=/^(?:agent|parallel|pipeline|phase|log|workflow)$/;
+const RX=/(\/\*[\s\S]*?\*\/|\/\/[^\n]*)|('(?:[^'\\\n]|\\.)*'|"(?:[^"\\\n]|\\.)*"|`(?:[^`\\]|\\.)*`)|(\b\d+(?:\.\d+)?\b)|([A-Za-z_$][\w$]*)/g;
+const hi=src=>escCode(src).replace(RX,(m,com,str,num,id)=>
+ com!=null?'<span class="c-com">'+m+'</span>':
+ str!=null?'<span class="c-str">'+m+'</span>':
+ num!=null?'<span class="c-num">'+m+'</span>':
+ DSL.test(id)?'<span class="c-dsl">'+m+'</span>':
+ JS_KW.test(id)?'<span class="c-kw">'+m+'</span>':m);
+function route(){const h=location.hash||"#/";let m;
+ if(m=h.match(/^#\/run\/([^/]+)\/agent\/(.+)$/))
+  return{v:"agent",run:m[1],agent:m[2]};
+ if(m=h.match(/^#\/run\/([^/]+)\/script$/))return{v:"script",run:m[1]};
+ if(m=h.match(/^#\/run\/(.+)$/))return{v:"run",run:m[1]};
+ return{v:"dash"}}
+function apiFor(r){return r.v==="agent"?
+ "/api/run/"+r.run+"/agent/"+r.agent:
+ r.v==="script"?"/api/run/"+r.run+"/script":
+ r.v==="run"?"/api/run/"+r.run:"/api/index"}
+async function tick(){clearTimeout(timer);const r=route();let data,body;
+ try{const resp=await fetch(apiFor(r),{cache:"no-store"});
+  body=await resp.text();
+  if(!resp.ok)throw new Error("HTTP "+resp.status);
+  data=JSON.parse(body)}
+ catch(e){$("#app").innerHTML='<p class="err">⚠ '+esc(e.message)+
+  ' — ¿servidor parado?</p>';timer=setTimeout(tick,POLL);return}
+ if(body!==lastBody){lastBody=body;render(r,data)}
+ // el script NO entra en el poll: se carga una vez al entrar en la vista
+ if(r.v==="dash"||(r.v!=="script"&&data.live))timer=setTimeout(tick,POLL)}
+addEventListener("hashchange",()=>{lastBody=null;scrollTo(0,0);tick()});
+document.addEventListener("click",e=>{
+ const tr=e.target.closest("tr[data-run]");
+ if(tr)location.hash="#/run/"+tr.dataset.run});
+// filtro del histórico: delegado en document para sobrevivir al innerHTML
+document.addEventListener("input",e=>{
+ if(e.target.id==="hq"){histQuery=e.target.value;applyHistFilter()}});
+document.addEventListener("change",e=>{
+ if(e.target.id==="hs"){histStatus=e.target.value;applyHistFilter()}});
+function applyHistFilter(){
+ const q=histQuery.trim().toLowerCase();let vis=0,tot=0;
+ document.querySelectorAll("tr[data-run]").forEach(tr=>{tot++;
+  const ok=(!q||(tr.dataset.hay||"").includes(q))&&
+   (!histStatus||tr.dataset.status===histStatus);
+  tr.style.display=ok?"":"none";if(ok)vis++});
+ const c=$("#hcount");
+ if(c)c.textContent=(vis===tot?tot+" runs":vis+" de "+tot);
+ const e=$("#hempty");if(e)e.style.display=(tot&&!vis)?"":"none"}
+function render(r,data){
+ const open=new Set(Array.from(
+  document.querySelectorAll("details[open][data-id]"),d=>d.dataset.id));
+ const cb=$("#autoscroll");if(cb)ascChecked=cb.checked;
+ const nearBottom=innerHeight+scrollY>=document.body.scrollHeight-80;
+ // si el poll repinta mientras se teclea el filtro, devolvemos foco y caret
+ const af=document.activeElement,afId=af&&af.id;let selS=null,selE=null;
+ if(afId){try{selS=af.selectionStart;selE=af.selectionEnd}catch(e){}}
+ $("#app").innerHTML=r.v==="dash"?vDash(data):
+  r.v==="run"?vRun(data):r.v==="script"?vScript(data):vAgent(data);
+ document.querySelectorAll("details[data-id]").forEach(d=>{
+  if(open.has(d.dataset.id))d.open=true});
+ if(r.v==="dash")applyHistFilter();
+ if(afId){const n=document.getElementById(afId);
+  if(n){n.focus();
+   if(selS!=null){try{n.setSelectionRange(selS,selE)}catch(e){}}}}
+ const cr=$("#crumb");
+ cr.textContent=r.v==="dash"?"":
+  r.v==="run"?(data.name||r.run):
+  r.v==="script"?(data.name||r.run)+" · script":
+  r.run+" · "+(data.label||r.agent);
+ cr.title=cr.textContent;
+ if(r.v==="agent"&&data.live&&ascChecked&&nearBottom)
+  scrollTo(0,document.body.scrollHeight)}
+// DOS hechos distintos, no uno: que no sepamos el nombre (hasName) no dice
+// nada de si el .js está en disco (hasScript). Divergen en los dos sentidos:
+// hay runs terminados sin workflowName cuya sesión sí guardó el script, y .js
+// guardados que no declaran name. Cada etiqueta afirma sólo lo suyo.
+const NO_NAME="no sabemos cómo se llama este workflow: su journal no trae "+
+ "workflowName y su script, si lo conservó, no declara name; sólo queda el "+
+ "identificador";
+const NO_SCRIPT="este run no conservó su script: no hay ningún .js suyo en "+
+ "workflows/scripts de su sesión, así que no hay fuente que enseñar";
+// Lo que el monitor SABE de un agente callado, ni una palabra más: cuándo
+// escribió por última vez y que su run no ha registrado su 'result'. Puede
+// llevar 20 min dentro de una sola tool o haber terminado sin que nadie lo
+// apuntase — el journal vivo se congela si su sesión cambia de cwd.
+const SILENT_HINT="tiene transcript en disco pero no escribe desde entonces "+
+ "y su run no ha registrado su 'result': puede seguir dentro de una tool "+
+ "larga o haber terminado sin que nadie lo apuntase";
+function vDash(d){
+ // manda el título; el uid baja a dato menor. En vivo puede no haber título
+ // (sin .js persistido): entonces el uid ES el título, en mono y marcado.
+ const act=d.active.map(a=>'<a class="card live" href="#/run/'+esc(a.runId)+
+  '"><div class="cardhead"><span class="dot dot-run pulse"></span>'+
+  (a.hasName?'<strong class="ctitle" title="'+esc(a.name)+'">'+esc(a.name)+
+    '</strong>':'<strong class="ctitle mono" title="'+esc(a.runId)+'">'+
+    esc(a.runId)+'</strong><span class="tag" title="'+esc(NO_NAME)+
+    '">sin nombre</span>')+'</div>'+
+  (a.hasName?'<div class="uid">'+esc(a.runId)+'</div>':"")+
+  '<div class="cardmeta">'+a.agents+' agentes · ✅ '+a.done+' · ▶ '+
+  a.running+' en curso'+(a.silent?' · 💤 '+a.silent+' sin noticias':"")+
+  '</div>'+
+  '<div class="cardmeta dim">'+
+  (a.elapsedS!=null?'⏱ '+fmtSec(a.elapsedS)+' · ':"")+
+  // null = ningún reloj legible; no se pinta "hace —" como si fuese una edad
+  (a.lastActivityS!=null?'última actividad hace '+ago(a.lastActivityS):
+   'sin actividad legible')+
+  '</div>'+(a.phases.length?'<div class="phasechips">'+
+  a.phases.map(t=>'<span>'+esc(t)+'</span>').join("")+'</div>':
+  '<div class="phasechips"><span>sin fases declaradas</span></div>')+
+  '</a>').join("");
+ const rows=d.history.map(h=>'<tr data-run="'+esc(h.runId)+
+  '" data-status="'+esc(h.status||"?")+'" data-hay="'+
+  esc(((h.hasName?h.name:"")+" "+h.runId).toLowerCase())+
+  '"><td><span class="dot '+dotOf(h.status)+'"></span> '+
+  esc(h.status)+'</td><td title="'+esc(h.hasName?h.name:h.runId)+'">'+
+  (h.hasName?esc(h.name):'<span class="mono">'+esc(h.runId)+
+   '</span> <span class="tag" title="'+esc(NO_NAME)+'">sin nombre</span>')+
+  '</td><td class="uid">'+esc(h.runId)+'</td><td class="num">'+
+  (h.agentCount??"?")+'</td><td class="num">'+fmtTok(h.totalTokens)+
+  '</td><td class="num">'+fmtDur(h.durationMs)+'</td><td class="dim">'+
+  (h.startTime?new Date(h.startTime).toLocaleString():"—")+
+  '</td></tr>').join("");
+ const sts=Array.from(new Set(d.history.map(h=>h.status||"?"))).sort();
+ if(histStatus&&sts.indexOf(histStatus)<0)histStatus="";
+ const opts='<option value="">todos los estados</option>'+
+  sts.map(s=>'<option value="'+esc(s)+'"'+(s===histStatus?" selected":"")+
+   '>'+esc(s)+'</option>').join("");
+ return '<h2>▶ Activos ('+d.active.length+')</h2>'+
+  (d.active.length?'<div class="cards">'+act+'</div>':
+   '<p class="dim">ninguno ahora mismo</p>')+
+  '<h2>Histórico ('+d.history.length+')</h2>'+
+  (d.history.length?'<div class="filters"><input id="hq" type="search" '+
+   'placeholder="filtrar por nombre o uid…" value="'+esc(histQuery)+
+   '"><select id="hs">'+opts+'</select>'+
+   '<span class="dim" id="hcount"></span></div>'+
+   '<table><thead><tr><th>estado</th><th>nombre</th><th>run</th>'+
+   '<th>ag.</th><th>tok</th><th>duración</th>'+
+   '<th>inicio</th></tr></thead><tbody>'+rows+'</tbody></table>'+
+   '<p class="dim" id="hempty" style="display:none">ningún run casa con '+
+   'el filtro</p>':
+   '<p class="dim">sin runs en disco</p>')}
+// sin fases declaradas el run se quedaba mudo: progreso por AGENTES
+function agentProgress(d){
+ const tot=d.agents.length;if(!tot)return"";
+ const n=b=>d.agents.filter(a=>a.bucket===b).length;
+ const done=n("done"),err=n("error"),run=n("running"),sil=n("silent");
+ const pct=Math.round((done+err)*100/tot);
+ return '<div class="stepper"><span>'+(done+err)+'/'+tot+' agentes</span>'+
+  '<div class="bar"><i style="width:'+pct+'%"></i></div>'+
+  '<span class="dim">'+pct+'%'+(run?' · ▶ '+run+' en curso':"")+
+  // los callados NO engordan la barra: no consta que hayan terminado
+  (sil?' · 💤 '+sil+' sin noticias':"")+
+  (err?' · ✖ '+err:"")+' · sin fases declaradas</span></div>'}
+function vRun(d){
+ const stepper=d.phases.length?'<div class="stepper">'+d.phases.map(p=>{
+  const c=p.counts;let cls="",txt="";
+  if(c){const tot=p.total||0;
+   if(c.running)cls="ph-run";
+   else if(tot&&c.done+c.error+c.skipped>=tot)cls="ph-done";
+   else if(c.done||c.error)cls="ph-part";
+   txt=c.done+"/"+tot+(c.error?" ✖"+c.error:"")}
+  return '<div class="phase '+cls+'"><span class="phnum">'+p.index+
+   '</span>'+esc(p.title)+' <span class="dim">'+txt+'</span></div>'})
+  .join('<span class="arrow">→</span>')+'</div>':agentProgress(d);
+ const groups={};
+ d.agents.forEach(a=>{const k=a.phase||"—";
+  (groups[k]=groups[k]||[]).push(a)});
+ const agentRows=Object.entries(groups).map(([ph,list])=>
+  (ph!=="—"||Object.keys(groups).length>1?'<h3>'+esc(ph)+'</h3>':"")+
+  list.map(a=>{
+   // un agente callado NO enseña "→ tool" como si la estuviera ejecutando:
+   // enseña la última que se le vio, que es lo que consta
+   const tail=a.bucket==="running"?
+    "→ "+(a.lastTool||"—")+" · "+(a.lastToolSummary||""):
+    a.bucket==="silent"?
+    "última: "+(a.lastTool||"—")+" · "+(a.lastToolSummary||""):
+    (a.result||a.lastToolSummary||"");
+   return '<a class="arow" href="#/run/'+esc(d.runId)+'/agent/'+
+   esc(a.agentId)+'"><span class="aline"><span class="dot '+
+   (a.bucket==="running"?"dot-run pulse":a.bucket==="done"?"dot-ok":
+    a.bucket==="error"?"dot-err":"dot-dim")+'"></span>'+
+   // sin label no repetimos el id: se pinta una vez y con más peso
+   (a.label?'<span class="mono aid">'+esc(a.agentId)+'</span><strong>'+
+    esc(a.label)+'</strong>':'<strong class="mono">'+esc(a.agentId)+
+    '</strong>')+'<span class="badge">'+esc(a.type||"?")+
+   '</span><span class="dim">'+(a.calls??"?")+' calls · '+
+   fmtTok(a.tokens)+' tok</span><span class="dim grow" title="'+
+   esc(tail)+'">'+esc(tail)+'</span>'+
+   (a.activeForS!=null?'<span class="dim">'+ago(a.activeForS)+'</span>':
+    a.bucket==="silent"?'<span class="dim" title="'+esc(SILENT_HINT)+
+     '">💤 sin noticias'+(a.silentForS!=null?" hace "+ago(a.silentForS):"")+
+     '</span>':"")+'</span>'+
+   (a.promptPreview?'<span class="aprompt" title="'+esc(a.promptPreview)+
+    '">📋 '+esc(a.promptPreview)+'</span>':"")+'</a>'}).join("")).join("");
+ const elapsed=d.live?(d.elapsedS!=null?'⏱ '+fmtSec(d.elapsedS)+' en curso':
+  'en curso'):fmtDur(d.durationMs);
+ return '<div class="runhead"><a href="#/">← workflows</a>'+
+  '<h2><span class="dot '+dotOf(d.status)+(d.live?" pulse":"")+
+  '"></span> '+(d.hasName?esc(d.name):'<span class="mono">'+esc(d.runId)+
+   '</span> <span class="tag" title="'+esc(NO_NAME)+'">sin nombre</span>')+
+  ' <span class="dim">'+esc(d.status)+
+  '</span></h2><div class="subhead">'+
+  (d.hasName?'<span class="uid">'+esc(d.runId)+'</span>':"")+
+  // sin .js en disco no se ofrece un enlace a una vista vacía: se dice que no
+  // lo hay (===false: un payload viejo sin el campo mantiene el enlace)
+  (d.hasScript===false?'<span class="tag" title="'+esc(NO_SCRIPT)+
+   '">sin script</span>':
+   '<a href="#/run/'+esc(d.runId)+'/script">📜 ver script</a>')+'</div>'+
+  '<div class="stats"><span>'+(d.agentCount??"?")+
+  ' agentes</span><span>'+fmtTok(d.totalTokens)+' tok</span><span>'+
+  (d.totalToolCalls??"?")+' tool-calls</span><span>'+elapsed+'</span>'+
+  (d.model?'<span class="mono">'+esc(d.model)+'</span>':"")+
+  (d.lastActivityS!=null?'<span>últ. act. hace '+
+   ago(d.lastActivityS)+'</span>':"")+'</div></div>'+
+  // un error de DATOS se pinta, no se traduce a "cero agentes": si el
+  // workflowProgress del journal no se puede recorrer, la lista de abajo sale
+  // vacía y sin esta línea eso se leería como "este run no tuvo agentes"
+  (d.error?'<p class="err">⚠ '+esc(d.error)+'</p>':"")+stepper+agentRows+
+  (d.logs&&d.logs.length?'<h3>Narrador</h3><ul class="logs">'+
+   d.logs.map(l=>'<li>'+esc(l)+'</li>').join("")+'</ul>':"")+
+  (d.result!=null?'<details data-id="result"><summary>🎯 Resultado '+
+   'final</summary><pre>'+esc(JSON.stringify(d.result,null,2))+
+   '</pre></details>':"")}
+function vScript(d){
+ const head='<div class="agenthead"><a href="#/run/'+esc(d.runId)+
+  '">← run</a>'+(d.hasName?'<strong>'+esc(d.name)+'</strong>'+
+   '<span class="uid">'+esc(d.runId)+'</span>':
+   '<strong class="mono">'+esc(d.runId)+'</strong>')+
+  '<span class="badge">script</span>'+
+  (d.source?'<span class="dim">'+fmtB(d.bytes)+
+   (d.truncated?' · recortado':"")+'</span>':"")+
+  '</div>';
+ if(!d.source)return head+'<div class="empty"><p>📄 '+
+  esc(d.error||(d.path?"el .js está en disco pero vacío":
+   "este run no conservó su script"))+'</p>'+
+  '<p>No todos los runs guardan su <span class="mono">.js</span>: cuando la '+
+  'sesión no lo persistió no hay nada que enseñar — y no se inventa.</p>'+
+  '</div>';
+ const gut=d.source.split("\n").map((_,i)=>i+1).join("\n");
+ return head+(d.path?'<p class="uid">'+esc(d.path)+'</p>':"")+
+  '<div class="code"><pre class="gutter">'+gut+'</pre>'+
+  '<pre class="src">'+hi(d.source)+'</pre></div>'+
+  (d.truncated?'<p class="dim">… fichero recortado: sólo se sirven los '+
+   'primeros '+d.source.length+' caracteres de '+fmtB(d.bytes)+'</p>':"")}
+function vAgent(d){
+ const head='<div class="agenthead"><a href="#/run/'+esc(d.runId)+
+  '">← run</a>'+(d.label?'<strong>'+esc(d.label)+'</strong>'+
+   '<span class="uid">'+esc(d.agentId)+'</span>':
+   '<strong class="mono">'+esc(d.agentId)+'</strong>')+
+  '<span class="badge">'+esc(d.agentType||"?")+'</span>'+
+  (d.live?'<span class="dot dot-run pulse"></span> en curso':"")+
+  '<span class="dim">'+fmtTok(d.outTokens)+' tok out · '+
+  d.events.filter(e=>e.kind==="tool_use").length+' tool calls</span>'+
+  '<label class="chk"><input type="checkbox" id="autoscroll"'+
+  (ascChecked?" checked":"")+'> auto-scroll</label></div>';
+ if(d.error)return head+'<p class="err">⚠ '+esc(d.error)+'</p>'+
+  (d.prompt?'<details data-id="prompt" open><summary>📋 tarea '+
+   'asignada</summary><pre>'+esc(d.prompt)+'</pre></details>':"");
+ const ev=d.events.map((e,i)=>{
+  const prev=d.events[i-1];
+  const delta=prev&&e.ts&&prev.ts?
+   "+"+((new Date(e.ts)-new Date(prev.ts))/1000).toFixed(1)+"s":"";
+  if(e.kind==="prompt")return '<details class="ev" data-id="p'+e.i+
+   '"><summary>📋 tarea asignada'+(e.truncated?" (truncada)":"")+
+   '</summary><pre>'+esc(e.text)+'</pre></details>';
+  if(e.kind==="tool_use")return '<div class="ev ev-tool">'+
+   '<span class="ts">'+fmtTs(e.ts)+'</span><span class="delta">'+delta+
+   '</span><code class="tool">'+esc(e.tool)+'</code> <span class="dim">'+
+   esc(e.inputSummary||"")+'</span>'+
+   (e.inputJson?'<details data-id="in'+e.i+'"><summary>args'+
+    (e.truncated?" (truncados)":"")+'</summary><pre>'+esc(e.inputJson)+
+    '</pre></details>':"")+'</div>';
+  if(e.kind==="tool_result")return '<div class="ev ev-res">'+
+   '<details data-id="out'+e.i+'"><summary>↳ resultado'+
+   (e.tool?" de "+esc(e.tool):"")+(e.truncated?
+    ' (truncado — <a href="'+esc(apiFor(route()))+'?full=1" target='+
+    '"_blank">JSON completo</a>)':"")+'</summary><pre>'+esc(e.output)+
+   '</pre></details></div>';
+  return '<div class="ev ev-text"><span class="ts">'+fmtTs(e.ts)+
+   '</span><span class="delta">'+delta+'</span>'+
+   '<div class="bubble">'+esc(e.text)+'</div></div>'}).join("");
+ return head+'<div class="events">'+ev+'</div>'}
+tick();
+</script></body></html>"""
+
+
+class ApiHandler(BaseHTTPRequestHandler):
+    root = ws.DEFAULT_ROOT
+    window = ws.ACTIVE_WINDOW_SEC
+    server_version = "workflow-web/" + VERSION
+
+    def log_message(self, fmt, *args):  # sin ruido en stdout
+        pass
+
+    # ¿se ha empezado ya a escribir una respuesta en esta conexión? Lo mira
+    # _fail: meter un segundo status line detrás de uno ya enviado no arregla
+    # nada, sólo convierte una respuesta rota en un flujo HTTP corrupto.
+    _responded = False
+
+    def _json(self, obj, code=200):
+        body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        self._responded = True
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _host_ok(self):
+        host = (self.headers.get("Host") or "").split(":")[0].lower()
+        return host in ("127.0.0.1", "localhost")
+
+    def do_GET(self):
+        """Red de seguridad: NINGUNA petición puede matar el hilo del handler.
+
+        Los datos los escribe otro proceso y su forma no es un contrato, así
+        que cada parser se blinda por su cuenta; esto es lo que hay debajo
+        cuando aun así se cuela algo. Sin ello, una excepción sube hasta
+        socketserver, que la imprime y CIERRA la conexión: el navegador no
+        recibe ni un 500, sólo una petición que muere, y el dashboard —que
+        repregunta cada 2 s— se queda en blanco sin decir por qué. Un 500 con
+        el error dentro es peor que un 200, pero infinitamente mejor que el
+        silencio, y además es lo que hace que el fallo se VEA.
+
+        El flag se REARMA en cada petición y no sólo al crear el handler: hoy
+        el servidor habla HTTP/1.0 (una petición por conexión, instancia
+        nueva cada vez), pero en cuanto alguien ponga
+        `protocol_version = "HTTP/1.1"` la misma instancia atenderá varias
+        seguidas y un flag pegado dejaría sin 500 a todas menos la primera.
+        """
+        self._responded = False
+        try:
+            self._dispatch_get()
+        except Exception as exc:              # noqa: BLE001 — es la red, ver ^
+            self._fail(exc)
+
+    def _fail(self, exc):
+        """500 con el error dentro — o cierre limpio si ya no cabe uno.
+
+        El caso "ya se había empezado a responder" es real y tiene nombre: el
+        cliente que corta la conexión a media escritura (ConnectionResetError
+        / BrokenPipeError en wfile.write). Eso NO es un fallo del servidor y
+        no merece ni un traceback ni un segundo intento de responder: se cierra
+        la conexión y se acabó.
+        """
+        if self._responded:
+            self.close_connection = True
+            return
+        try:
+            self._json({"error": "fallo interno: %s: %s"
+                                 % (type(exc).__name__, exc)}, 500)
+        except Exception:
+            self.close_connection = True
+
+    def _dispatch_get(self):
+        if not self._host_ok():
+            return self._json({"error": "host no permitido"}, 403)
+        path, _, query = self.path.partition("?")
+        qs = urllib.parse.parse_qs(query)
+        full = qs.get("full", ["0"])[0] in ("1", "true")
+        if path == "/" or path == "/index.html":
+            body = PAGE.encode("utf-8")
+            self._responded = True
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        if path == "/api/health":
+            return self._json({"ok": True, "version": VERSION,
+                               "root": self.root})
+        if path == "/api/index":
+            return self._json(api_index(self.root, self.window))
+        m = re.match(r"^/api/run/([^/]+)/agent/([^/]+)$", path)
+        if m:
+            payload = api_agent(self.root, self.window,
+                                m.group(1), m.group(2), full)
+            if payload is None:
+                return self._json({"error": "run desconocido"}, 404)
+            return self._json(payload)
+        m = re.match(r"^/api/run/([^/]+)/script$", path)
+        if m:
+            payload = api_script(self.root, self.window, m.group(1))
+            if payload is None:
+                return self._json({"error": "run desconocido"}, 404)
+            return self._json(payload)
+        m = re.match(r"^/api/run/([^/]+)$", path)
+        if m:
+            payload = api_run(self.root, self.window, m.group(1))
+            if payload is None:
+                return self._json({"error": "run desconocido"}, 404)
+            return self._json(payload)
+        return self._json({"error": "ruta desconocida: %s" % path}, 404)
+
+    def do_POST(self):
+        self._responded = False
+        try:
+            self._dispatch_post()
+        except Exception as exc:              # noqa: BLE001 — ver do_GET
+            self._fail(exc)
+
+    def _dispatch_post(self):
+        if not self._host_ok():
+            return self._json({"error": "host no permitido"}, 403)
+        if self.path == "/api/shutdown":
+            self._json({"ok": True})
+            threading.Thread(target=self.server.shutdown,
+                             daemon=True).start()
+            return
+        return self._json({"error": "ruta desconocida"}, 404)
+
+
+def _health_at(base):
+    """dict del /api/health o None si no responde."""
+    try:
+        with urllib.request.urlopen(base + "/api/health", timeout=1) as r:
+            return json.loads(r.read().decode("utf-8"))
+    except Exception:
+        return None
+
+
+def _health(port):
+    return _health_at("http://127.0.0.1:%d" % port)
+
+
+def make_server(root, port=DEFAULT_PORT, window=ws.ACTIVE_WINDOW_SEC):
+    handler = type("Handler", (ApiHandler,),
+                   {"root": root, "window": window})
+    return ThreadingHTTPServer(("127.0.0.1", port), handler)
+
+
+def main():
+    ap = argparse.ArgumentParser(
+        description="Monitor web de los workflows de Claude Code.")
+    ap.add_argument("action", nargs="?", choices=["stop"],
+                    help="'stop' = parar el servidor")
+    ap.add_argument("--port", type=int, default=DEFAULT_PORT)
+    ap.add_argument("--root", default=ws.DEFAULT_ROOT,
+                    help="dir de proyectos (def: ~/.claude/projects)")
+    ap.add_argument("--active-window", type=int,
+                    default=ws.ACTIVE_WINDOW_SEC, dest="active_window")
+    ap.add_argument("--ensure", action="store_true",
+                    help="arranca en background si no corre ya; imprime URL")
+    ap.add_argument("--stop", action="store_true")
+    ap.add_argument("--ensure-tries", type=int, default=50,
+                    help=argparse.SUPPRESS)
+    args = ap.parse_args()
+    url = "http://127.0.0.1:%d" % args.port
+
+    if args.stop or args.action == "stop":
+        if _health(args.port) is None:
+            print("workflow-web: no hay servidor en %s" % url)
+            return
+        try:
+            req = urllib.request.Request(url + "/api/shutdown",
+                                         data=b"", method="POST")
+            urllib.request.urlopen(req, timeout=2).read()
+        except Exception as exc:
+            print("workflow-web: no se pudo parar (%s): %s" % (url, exc))
+            sys.exit(1)
+        print("workflow-web: servidor parado (%s)" % url)
+        return
+
+    if args.ensure:
+        if _health(args.port):
+            print("workflow-web ya está corriendo: %s" % url)
+            return
+        # -X utf8: el servidor hereda el modo UTF-8 que los comandos ya se
+        # aplican en su línea `!`. Sin él, el hijo arranca con la codificación
+        # local (cp1252 en Windows) y cualquier lectura de fichero que no fije
+        # encoding explícito trata los journals —que el CLI escribe en UTF-8—
+        # como cp1252. Es defensa en profundidad: read_json_retry ya fija el
+        # suyo, pero el servidor no puede depender de que nadie lo olvide.
+        cmd = [sys.executable, "-X", "utf8", os.path.abspath(__file__),
+               "--port", str(args.port), "--root", args.root,
+               "--active-window", str(args.active_window)]
+        kw = {"stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL,
+              "stdin": subprocess.DEVNULL, "close_fds": True}
+        if os.name == "nt":
+            # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
+            kw["creationflags"] = 0x00000008 | 0x00000200
+        else:
+            kw["start_new_session"] = True
+        subprocess.Popen(cmd, **kw)
+        for _ in range(args.ensure_tries):
+            if _health(args.port):
+                print("workflow-web arrancado: %s" % url)
+                return
+            time.sleep(0.1)
+        print("workflow-web: ERROR — el servidor no respondió en %s "
+              "(¿puerto ocupado? ¿python sin permisos?)" % url)
+        sys.exit(1)
+
+    srv = make_server(args.root, args.port, args.active_window)
+    print("workflow-web escuchando en %s" % url)
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == "__main__":
+    main()
