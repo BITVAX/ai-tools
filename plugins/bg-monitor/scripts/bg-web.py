@@ -529,10 +529,15 @@ def api_agent(root, window, run_id, agent_id, full=False):
     de la vista no puede poner «▶ en curso» sobre un transcript cuya última
     línea es de hace hora y media.
 
-    Busca en TRES sitios, mismo orden que find_agent_hits() del inspector: un
-    run de Workflow vivo, un journal final, y —si ninguno de los dos conoce
-    'run_id'— una sesión de subagentes PUROS con ese id, cuyo transcript vive
-    en <session>/subagents/agent-<id>.jsonl (subagent_agent_files())."""
+    Busca en TRES sitios, en este orden: un run de Workflow vivo, un journal
+    final, y —si ninguno de los dos conoce 'run_id'— una sesión de
+    subagentes PUROS con ese id, cuyo transcript vive en
+    <session>/subagents/agent-<id>.jsonl (subagent_agent_files()). Orden
+    DISTINTO del de find_agent_hits() del inspector (vivo → sesiones de
+    subagentes → journals finales): no hay colisión posible de 'run_id'
+    entre las tres fuentes, así que el orden no cambia el resultado — pero
+    no des por hecho que coincide con el otro sitio que hace esta misma
+    búsqueda."""
     if "\\" in agent_id:
         return None  # separador de path en Windows -> 404, no filename
     m = _find_live(root, window, run_id)
@@ -566,9 +571,14 @@ def api_agent(root, window, run_id, agent_id, full=False):
                   if a.get("agentId") == agent_id), None)
     tpath = os.path.join(s.get("path") or "", "agent-%s.jsonl" % agent_id)
     parsed = CACHE.get(tpath, full)
+    # 'live' = de verdad en marcha, no "pertenece a una sesión viva": un
+    # subagente puro puede estar done/silent igual que uno de un run de
+    # Workflow, y su 'bucket' ya lo dice (mismo campo que pinta la vista de
+    # la sesión) — hardcodear True aquí pintaba «▶ en curso» sobre un agente
+    # ya terminado.
     base = {"runId": run_id, "agentId": agent_id,
             "label": _agent_label((entry or {}).get("label"), agent_id),
-            "live": True}
+            "live": bool(entry) and entry.get("bucket") == "running"}
     base.update(parsed)
     if base["prompt"] is None and entry:
         base["prompt"] = entry.get("promptPreview")

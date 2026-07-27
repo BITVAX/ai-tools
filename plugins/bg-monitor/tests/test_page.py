@@ -254,8 +254,14 @@ class TestPageRender(unittest.TestCase):
                                                          "abroken")],
             "run-subsession": ["vRun", cls.web.api_run(
                 cls.root, w, fixtures.SUB_SESSION)],
+            # DONE y RUNNING a propósito, no sólo uno: pinnean las dos
+            # direcciones de 'live' (F1 del review de la tarea 9 — el done
+            # se pintaba como "en curso" por un 'live: True' hardcodeado).
             "agent-sub": ["vAgent", cls.web.api_agent(
                 cls.root, w, fixtures.SUB_SESSION, fixtures.SUB_DONE_AGENT)],
+            "agent-sub-running": ["vAgent", cls.web.api_agent(
+                cls.root, w, fixtures.SUB_SESSION,
+                fixtures.SUB_RUNNING_AGENT)],
         }
         # alive2 sin 'ROLE:' en el prompt -> label null (el caso normal de los
         # workflows reales, cuyos prompts empiezan por 'PROJECT:')
@@ -412,6 +418,18 @@ class TestPageRender(unittest.TestCase):
         h = self.html("agent-sub")
         self.assertIn("busca campos", h)
         self.assertNotIn("class=\"err\"", h)
+
+    def test_agent_view_never_lies_about_a_done_subagent_being_live(self):
+        # F1 del review de la tarea 9: 'live' venía hardcodeado a True en el
+        # payload -> vAgent pintaba "en curso" con dot-run pulse sobre un
+        # subagente que ya había terminado. Con el fix, sólo el que SIGUE en
+        # marcha lleva ese marcador.
+        done = self.html("agent-sub")
+        running = self.html("agent-sub-running")
+        self.assertNotIn("en curso", done)
+        self.assertNotIn('dot dot-run pulse', done)
+        self.assertIn("en curso", running)
+        self.assertIn('dot dot-run pulse', running)
 
 
 @unittest.skipUnless(NODE, "node no está en el PATH")

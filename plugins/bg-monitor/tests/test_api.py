@@ -203,14 +203,35 @@ class TestSubagentSessionAgent(ApiTestCase):
     workflow, extendido para encontrar el transcript de un subagente puro."""
 
     def test_agent_transcript_of_a_subagent_is_served(self):
+        # el subagente YA terminó (toolUseId con tool_result en la sesión
+        # padre) -> 'live' tiene que decir False, no fingir "en curso"
         d = self.get("/api/run/%s/agent/%s"
                      % (fixtures.SUB_SESSION, fixtures.SUB_DONE_AGENT))
         self.assertIsNone(d["error"])
-        self.assertTrue(d["live"])
+        self.assertFalse(d["live"])
         self.assertEqual(d["label"], "busca campos")
         kinds = [e["kind"] for e in d["events"]]
         self.assertIn("tool_use", kinds)
         self.assertIn("tool_result", kinds)
+
+    def test_agent_transcript_of_a_running_subagent_is_live(self):
+        # el mismo endpoint, pero para el subagente que SÍ sigue en marcha:
+        # 'live' tiene que decir True. Las dos direcciones pinnean la misma
+        # regla (live = bucket=="running", nunca "pertenece a una sesión
+        # viva").
+        d = self.get("/api/run/%s/agent/%s"
+                     % (fixtures.SUB_SESSION, fixtures.SUB_RUNNING_AGENT))
+        self.assertIsNone(d["error"])
+        self.assertTrue(d["live"])
+        self.assertEqual(d["label"], "en marcha")
+
+    def test_agent_transcript_of_a_silent_subagent_is_not_live(self):
+        # y el callado tampoco es "en curso": tiene transcript pero no ha
+        # escrito hace rato y nadie ha visto su resultado
+        d = self.get("/api/run/%s/agent/%s"
+                     % (fixtures.SUB_SESSION, fixtures.SUB_SILENT_AGENT))
+        self.assertIsNone(d["error"])
+        self.assertFalse(d["live"])
 
     def test_agent_of_unknown_id_in_a_known_session_is_an_error_field(self):
         # sesión real, agentId que no existe: 200 con error, no 404 — la API
