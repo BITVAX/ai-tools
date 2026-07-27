@@ -244,12 +244,24 @@ class TestPrecedenceMainActiveWindow(TmpCwdCase):
     main() invoca en la vista por defecto -- así el test falla si algún día
     se rompe la resolución del argparse (el centinela default=None), no sólo
     si se rompe el parser de frontmatter.
+
+    _window_used() drivea main() por la vista por defecto SIN --tasks/
+    --active/--json, así que desde la tarea 13 esa misma llamada también
+    pasa por discover_bg_tasks(). Con tmp_root=None eso autodescubriría la
+    base 'claude-*' REAL del sistema (ver _bg_tmp_bases) -- en la máquina de
+    desarrollo, tareas de sesiones en curso de verdad. No rompía ESTE test
+    porque sólo espía discover_active(), nunca mira contenido de tareas, pero
+    seguía siendo una dependencia latente del estado del host (mismo fallo
+    que TestLiveViewIncludesSubagentSessions en test_activity.py, mismo
+    arreglo: un --tmp-root propio y vacío).
     """
 
     def setUp(self):
         super().setUp()
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
+        self.tmproot = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmproot.cleanup)
         self.root = fixtures.build_tree(self.tmp.name)
 
     def _window_used(self, *argv):
@@ -269,7 +281,8 @@ class TestPrecedenceMainActiveWindow(TmpCwdCase):
         os.chdir(self.cwd)
         try:
             with unittest.mock.patch.object(ws, "discover_active", spy):
-                run_cli("--root", self.root, "--markdown", *argv)
+                run_cli("--root", self.root, "--tmp-root", self.tmproot.name,
+                        "--markdown", *argv)
         finally:
             os.chdir(old_cwd)
         return seen.get("window_sec")

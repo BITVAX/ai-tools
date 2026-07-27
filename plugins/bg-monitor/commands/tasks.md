@@ -1,6 +1,6 @@
 ---
 description: Índice de todas las tareas BACKGROUND (Bash run_in_background=true) encontradas en disco — comando, estado, exit code, actividad y tamaño, cualquier estado
-argument-hint: "[--tmp-root <dir>] [--active-window <seg>]"
+argument-hint: "[--tmp-root <dir>]"
 allowed-tools: Bash(python3:*), Bash(py:*), Bash(python:*)
 ---
 
