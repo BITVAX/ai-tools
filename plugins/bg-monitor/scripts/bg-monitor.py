@@ -1409,6 +1409,202 @@ def print_active_text(models):
         print()
 
 
+def _fmt_active(secs):
+    """activeForS -> duración plana '3m20s' (NO 'hace X': un agente en curso
+    lleva activo X, no dejó de escribir hace X — misma distinción de
+    vocabulario que ya separa fmt_span() de _fmt_ago() en print_active_md/
+    text, aquí sobre el 'activeForS' ya calculado de una sesión de
+    subagentes en vez de un start_ts+now sueltos)."""
+    return fmt_dur(secs * 1000) if secs is not None else "—"
+
+
+def _sess_role_or_prompt(a, width):
+    """Igual que _role_or_prompt() pero sobre una entrada 'agents' de
+    discover_subagent_sessions(), que lleva 'promptPreview' en vez de
+    'prompt' (ese dict ya sale aplanado a nombres de campo JSON)."""
+    if not isinstance(a, dict):
+        return "—"
+    for key in ("label", "promptPreview"):
+        v = a.get(key)
+        if v:
+            return _td_clean(v, width)
+    return "—"
+
+
+SESSION_SILENT_NOTE = ("_Tienen transcript en disco pero no han escrito nada "
+                       "desde entonces y su sesión padre no ha visto el "
+                       "`tool_result` que los cierra. Puede que sigan dentro "
+                       "de una tool larga o que el resultado no se haya "
+                       "registrado: el monitor no lo sabe y no lo afirma._")
+
+
+def print_subagent_sessions_md(sessions):
+    if not sessions:
+        print("_No hay ninguna sesión con subagentes activa ahora mismo._  \n"
+              "(usa `/bg-monitor:agents` para el listado plano cruzando "
+              "fuentes)")
+        return
+    now = time.time()
+    for s in sessions:
+        agents = s.get("agents") or []
+        running = [a for a in agents if a.get("state") == "running"]
+        silent = [a for a in agents if a.get("state") == "silent"]
+        done = [a for a in agents if a.get("state") == "done"]
+        print(f"## 🧵 Sesión con subagentes — `{s.get('session')}`\n")
+        print(f"- **cwd**: `{s.get('cwd')}`")
+        print(f"- **agentes**: {len(agents)} en la sesión · "
+              f"✅ {len(done)} hechos · ▶ {len(running)} en curso"
+              + (f" · 💤 {len(silent)} sin noticias" if silent else ""))
+        print(f"- **última actividad**: "
+              f"{_fmt_ago(live_activity_age_s(s, now))}")
+
+        if running:
+            print(f"\n### ▶ En curso ahora ({len(running)})\n")
+            print("| # | agentId | tipo | rol / prompt | activo | "
+                  "carga | acción ahora |")
+            print("|--:|---|---|---|--:|---|---|")
+            for a in running:
+                lt = a.get("lastToolName")
+                accion = (f"{lt} · {a.get('lastToolSummary')}" if lt else "—")
+                print(f"| {a.get('index','?')} | `{(a.get('agentId') or '')[:15]}` | "
+                      f"{a.get('agentType') or '—'} | "
+                      f"{_sess_role_or_prompt(a, ROLE_COL_MD)} | "
+                      f"{_fmt_active(a.get('activeForS'))} | "
+                      f"{a.get('toolCalls', 0)} calls · "
+                      f"{fmt_tokens(a.get('tokens', 0))} tok | "
+                      f"{_td_clean(accion, 80)} |")
+
+        if silent:
+            print(f"\n### 💤 Sin noticias ({len(silent)})\n")
+            print("| # | agentId | tipo | rol / prompt | sin escribir | "
+                  "carga | última acción |")
+            print("|--:|---|---|---|--:|---|---|")
+            for a in silent:
+                lt = a.get("lastToolName")
+                accion = (f"{lt} · {a.get('lastToolSummary')}" if lt else "—")
+                print(f"| {a.get('index','?')} | `{(a.get('agentId') or '')[:15]}` | "
+                      f"{a.get('agentType') or '—'} | "
+                      f"{_sess_role_or_prompt(a, ROLE_COL_MD)} | "
+                      f"{_fmt_ago(a.get('silentForS'))} | "
+                      f"{a.get('toolCalls', 0)} calls · "
+                      f"{fmt_tokens(a.get('tokens', 0))} tok | "
+                      f"{_td_clean(accion, 80)} |")
+            print("\n" + SESSION_SILENT_NOTE)
+
+        if done:
+            print(f"\n### ✅ Ya terminados en esta sesión ({len(done)})\n")
+            print("| # | agentId | tipo | carga | última tool |")
+            print("|--:|---|---|---|---|")
+            for a in done:
+                lt = a.get("lastToolName")
+                print(f"| {a.get('index','?')} | `{(a.get('agentId') or '')[:15]}` | "
+                      f"{a.get('agentType') or '—'} | "
+                      f"{a.get('toolCalls', 0)} calls · "
+                      f"{fmt_tokens(a.get('tokens', 0))} tok | {lt or '—'} |")
+        print()
+
+
+def print_subagent_sessions_text(sessions):
+    if not sessions:
+        print("No hay ninguna sesión con subagentes activa ahora mismo. "
+              "(usa --agents para el listado plano cruzando fuentes)")
+        return
+    now = time.time()
+    for s in sessions:
+        agents = s.get("agents") or []
+        running = [a for a in agents if a.get("state") == "running"]
+        silent = [a for a in agents if a.get("state") == "silent"]
+        done = [a for a in agents if a.get("state") == "done"]
+        print(f"🧵 SESIÓN  {s.get('session')}  ({s.get('cwd')})")
+        print(f"  agentes: {len(agents)} en la sesión, {len(done)} hechos, "
+              f"{len(running)} en curso"
+              + (f", {len(silent)} sin noticias" if silent else "")
+              + f"  ·  últ. act. {_fmt_ago(live_activity_age_s(s, now))}")
+        if running:
+            print("  ▶ EN CURSO:")
+            for a in running:
+                lt = a.get("lastToolName")
+                accion = (f"{lt} · {trunc(a.get('lastToolSummary'), 50)}"
+                          if lt else "—")
+                print(f"    ▶ {(a.get('agentId') or '')[:15]}  "
+                      f"[{a.get('agentType', '—')}]  "
+                      f"activo {_fmt_active(a.get('activeForS'))}  ·  "
+                      f"{a.get('toolCalls', 0)} calls · "
+                      f"{fmt_tokens(a.get('tokens', 0))} tok  ·  "
+                      f"{_sess_role_or_prompt(a, ROLE_COL_TXT)}  ·  "
+                      f"→ {accion}")
+        if silent:
+            print("  💤 SIN NOTICIAS:")
+            for a in silent:
+                lt = a.get("lastToolName")
+                accion = (f"{lt} · {trunc(a.get('lastToolSummary'), 50)}"
+                          if lt else "—")
+                print(f"    💤 {(a.get('agentId') or '')[:15]}  "
+                      f"[{a.get('agentType', '—')}]  "
+                      f"sin escribir {_fmt_ago(a.get('silentForS'))}  ·  "
+                      f"{a.get('toolCalls', 0)} calls · "
+                      f"{fmt_tokens(a.get('tokens', 0))} tok  ·  "
+                      f"{_sess_role_or_prompt(a, ROLE_COL_TXT)}  ·  "
+                      f"→ {accion}")
+        if done:
+            print("  ✅ TERMINADOS:")
+            for a in done:
+                lt = a.get("lastToolName")
+                print(f"    ✓ {(a.get('agentId') or '')[:15]}  "
+                      f"[{a.get('agentType', '—')}]  ·  "
+                      f"{a.get('toolCalls', 0)} calls · "
+                      f"{fmt_tokens(a.get('tokens', 0))} tok  ·  "
+                      f"última tool: {lt or '—'}")
+        print()
+
+
+def print_agents_md(flat):
+    if not flat:
+        print("_No hay ningún agente activo ahora mismo (ni de workflow ni "
+              "de subagente puro)._  \n"
+              "(usa `/bg-monitor:subagents` o `/bg-monitor:active` para las "
+              "vistas agrupadas)")
+        return
+    now = time.time()
+    print(f"## 🧬 {len(flat)} agente(s) en marcha — workflows + subagentes\n")
+    print("| # | fuente | unidad | agentId | estado | tipo | rol / prompt | "
+          "actividad | carga | última acción |")
+    print("|--:|---|---|---|---|---|---|--:|---|---|")
+    for i, e in enumerate(flat, 1):
+        lt = e.get("last_tool")
+        accion = f"{lt[0]} · {lt[1]}" if lt else "—"
+        estado = {"running": "▶", "silent": "💤",
+                  "done": "✅"}.get(e.get("state"), e.get("state") or "—")
+        print(f"| {i} | {e.get('kind')} | `{_td_clean(str(e.get('unit')), 30)}` "
+              f"| `{(e.get('agentId') or '')[:15]}` | {estado} | "
+              f"{e.get('type') or '—'} | "
+              f"{_role_or_prompt(e, ROLE_COL_MD)} | "
+              f"{_fmt_ago(live_activity_age_s(e, now))} | "
+              f"{e.get('calls', 0)} calls · {fmt_tokens(e.get('tokens', 0))} tok | "
+              f"{_td_clean(accion, 80)} |")
+    print()
+
+
+def print_agents_text(flat):
+    if not flat:
+        print("No hay ningún agente activo ahora mismo (ni de workflow ni "
+              "de subagente puro).")
+        return
+    now = time.time()
+    print(f"🧬 {len(flat)} agente(s) en marcha (workflows + subagentes puros)")
+    for e in flat:
+        lt = e.get("last_tool")
+        accion = f"{lt[0]} · {trunc(lt[1], 50)}" if lt else "—"
+        icon = {"running": "▶", "silent": "💤",
+                "done": "✅"}.get(e.get("state"), "•")
+        print(f"  {icon} [{e.get('kind')}] {e.get('unit')}  "
+              f"{(e.get('agentId') or '')[:15]}  [{e.get('type', '—')}]  "
+              f"{_role_or_prompt(e, ROLE_COL_TXT)}  ·  "
+              f"{e.get('calls', 0)} calls · {fmt_tokens(e.get('tokens', 0))} tok  ·  "
+              f"{_fmt_ago(live_activity_age_s(e, now))}  ·  → {accion}")
+    print()
+
+
 # --- modelo derivado de un run ---------------------------------------------
 def progress_entries(journal):
     """`workflowProgress` como LISTA, siempre.
@@ -2062,6 +2258,50 @@ def live_model_to_dict(m, now=None):
     }
 
 
+def subagent_session_to_dict(s, now=None):
+    """Una sesión de discover_subagent_sessions() en JSON: PARIDAD con
+    live_model_to_dict — mismo criterio de campos explícitos, actividad leída
+    SIEMPRE vía live_activity_age_s (nunca s['activity'] a pelo desde fuera).
+
+    's["agents"]' ya sale de discover_subagent_sessions() con la forma final
+    (index/agentId/state/label/... , sin tuplas ni objetos internos), así que
+    aquí no hace falta reconstruir nada por agente — sólo envolverlo con el
+    resumen de la sesión."""
+    now = time.time() if now is None else now
+    done = s.get("done") or {}
+    return {
+        "kind": "subagent-session", "cwd": s.get("cwd"),
+        "session": s.get("session"), "path": s.get("path"),
+        "agentCount": len(s.get("agents") or []),
+        "counts": {"running": len(s.get("running") or []),
+                   "silent": len(s.get("silent") or []),
+                   "done": len(done)},
+        "elapsedS": s.get("elapsedS"),
+        "lastActivityS": live_activity_age_s(s, now),
+        "agents": s.get("agents") or [],
+    }
+
+
+def flat_agent_to_dict(e, now=None):
+    """Una entrada de flat_agents() en JSON: mismo criterio que
+    live_model_to_dict/agent_hit_to_dict — nombres de campo explícitos, nunca
+    la tupla interna 'last_tool' ni un m['activity'] leído a pelo."""
+    now = time.time() if now is None else now
+    lt = e.get("last_tool")
+    act = live_activity_of(e)
+    return {
+        "kind": e.get("kind"), "unitKind": e.get("unitKind"),
+        "unit": e.get("unit"), "agentId": e.get("agentId"),
+        "state": e.get("state"), "agentType": e.get("type"),
+        "role": e.get("role"), "promptPreview": e.get("prompt"),
+        "tokens": e.get("tokens") or 0, "toolCalls": e.get("calls") or 0,
+        "lastToolName": lt[0] if lt else None,
+        "lastToolSummary": lt[1] if lt else None,
+        "startTs": e.get("start_ts"), "endTs": e.get("end_ts"),
+        "lastActivityS": (max(0, int(now - act)) if act else None),
+    }
+
+
 # --- render Markdown (para mostrar bonito en la UI de Claude Code) ----------
 def cell(text, n, full=False):
     """Celda de tabla: trunca y escapa pipes/saltos."""
@@ -2327,16 +2567,47 @@ def _final_hits(journal, path, query):
     return hits
 
 
+def _subagent_hits(s, query):
+    """Agentes de UNA sesión de discover_subagent_sessions() que casan con
+    'query' — extiende --agent a subagentes PUROS (Agent/Task tool, sin
+    Workflow). Nunca tienen journal ni journal final: siempre 'live', y su
+    'runId'/'runName' pasan a ser el session-id y el cwd de la sesión (mismo
+    truco que _run_label ya hace honesto: sin journal no hay 'resultado' de
+    texto que enseñar, así que 'result' se deja en None en vez de inventarlo
+    con el marcador booleano de done_map)."""
+    hits = []
+    for a in (s.get("agents") or []):
+        aid = a.get("agentId")
+        label = a.get("label")
+        if not _agent_matches(query, aid, label):
+            continue
+        tpath = os.path.join(s.get("path") or "", "agent-%s.jsonl" % aid)
+        hits.append(_hit(
+            runId=s.get("session"), runName=s.get("cwd"), runStatus="running",
+            live=True, agentId=aid, label=label, index=a.get("index"),
+            state=a.get("state"), type=a.get("agentType"),
+            tokens=a.get("tokens") or 0, calls=a.get("toolCalls") or 0,
+            result=None, prompt=a.get("promptPreview"),
+            transcript=tpath if os.path.exists(tpath) else None))
+    return hits
+
+
 def find_agent_hits(root, query, runs=None, run_filter=None,
                     window_sec=ACTIVE_WINDOW_SEC):
     """Todos los agentes que casan con 'query', vivos primero.
 
-    Busca en los dos sitios porque el agente que a uno le interesa mirar suele
-    ser justamente el que está corriendo, y ése NO está en ningún journal final
-    todavía. `run_filter` (el --run del usuario) sólo acota: no es obligatorio.
+    Busca en TRES sitios porque el agente que a uno le interesa mirar suele
+    ser justamente el que está corriendo, y ése no está en ningún journal
+    final todavía: (1) el censo vivo de runs del Workflow tool, (2) el censo
+    vivo de sesiones con subagentes PUROS (Agent/Task tool, sin Workflow) —
+    antes invisibles para --agent, que sólo miraba journals de workflow — y
+    (3) los journals finales. `run_filter` (el --run del usuario) sólo acota:
+    no es obligatorio, y para una sesión de subagentes se compara contra su
+    session-id/cwd con el mismo criterio que un runId/nombre.
 
     Dedup por runId igual que /api/index: si un runId está vivo, su journal
     final —que puede ser el obsoleto de un resume— no vuelve a aportar agentes.
+    Las sesiones de subagentes no tienen journal final del que dedupar.
     """
     live = [m for m in discover_active(root, window_sec)
             if _run_matches(run_filter, m.get("runId"), m.get("name"))]
@@ -2345,6 +2616,10 @@ def find_agent_hits(root, query, runs=None, run_filter=None,
     for m in live:
         live_ids.add(m.get("runId"))
         hits.extend(_live_hits(m, query))
+    for s in discover_subagent_sessions(root, window_sec):
+        if not _run_matches(run_filter, s.get("session"), s.get("cwd")):
+            continue
+        hits.extend(_subagent_hits(s, query))
     for j, p in (discover(root) if runs is None else runs):
         if j.get("runId") in live_ids:
             continue
@@ -2595,6 +2870,25 @@ def pick_runs(runs, args):
     return runs[:1]
 
 
+def pick_subagent_sessions(sessions, query):
+    """Sesiones de discover_subagent_sessions() que casan con 'query' — el
+    análogo de pick_runs()/--run para --session: prefijo del session-id
+    (mismo criterio que --agent, donde lo que se ve en pantalla puede ir
+    truncado) o substring del cwd."""
+    if not query:
+        return sessions
+    q = query.strip().lower()
+    if not q:
+        return sessions
+    out = []
+    for s in sessions:
+        sid = (s.get("session") or "").lower()
+        cwd = (s.get("cwd") or "").lower()
+        if sid.startswith(q) or q in cwd:
+            out.append(s)
+    return out
+
+
 def main():
     ap = argparse.ArgumentParser(
         description="Estado de los workflows del Workflow tool de Claude Code.")
@@ -2607,8 +2901,18 @@ def main():
     ap.add_argument("--run", help="runId o substring de nombre")
     ap.add_argument("--agent",
                     help="traza de UN agente: agentId (basta el principio) o "
-                         "substring de su label. Lo busca en los runs vivos y "
-                         "en los históricos; --run sólo acota la búsqueda")
+                         "substring de su label. Lo busca en los runs vivos, "
+                         "en las sesiones con subagentes puros y en los "
+                         "históricos; --run sólo acota la búsqueda")
+    ap.add_argument("--subagents", action="store_true",
+                    help="sesiones con subagentes PUROS (Agent/Task tool, sin "
+                         "Workflow) activas ahora, agrupadas por sesión")
+    ap.add_argument("--session",
+                    help="detalle de UNA sesión con subagentes puros: "
+                         "prefijo del session-id o substring de su cwd")
+    ap.add_argument("--agents", action="store_true",
+                    help="lista plana de agentes activos ahora, cruzando "
+                         "runs de workflow y sesiones de subagentes puros")
     ap.add_argument("--full", action="store_true", help="no truncar previews")
     ap.add_argument("--json", action="store_true", help="salida JSON")
     ap.add_argument("--markdown", "--md", action="store_true", dest="markdown",
@@ -2658,6 +2962,50 @@ def main():
                                                                 args.full)
         return
 
+    # --subagents / --session / --agents son MODOS propios, igual que --agent
+    # arriba: van antes que cualquier otra vista para que no puedan caer en
+    # silencio a la vista viva de workflows si el `if` de más abajo no los
+    # nombrase (la MISMA clase de bug que --agent, documentada arriba).
+    if args.subagents:
+        sessions = discover_subagent_sessions(args.root, args.active_window)
+        if args.json:
+            print(json.dumps(
+                [subagent_session_to_dict(s) for s in sessions],
+                ensure_ascii=False, indent=2))
+            return
+        (print_subagent_sessions_md if args.markdown
+         else print_subagent_sessions_text)(sessions)
+        return
+
+    if args.session:
+        sessions = discover_subagent_sessions(args.root, args.active_window)
+        selected = pick_subagent_sessions(sessions, args.session)
+        if args.json:
+            print(json.dumps(
+                [subagent_session_to_dict(s) for s in selected],
+                ensure_ascii=False, indent=2))
+            return
+        if not selected:
+            msg = ("_Ninguna sesión con subagentes coincide con el filtro._"
+                   if args.markdown else
+                   "Ninguna sesión con subagentes coincide con el filtro.")
+            print(msg + "\n")
+            (print_subagent_sessions_md if args.markdown
+             else print_subagent_sessions_text)(sessions)
+            return
+        (print_subagent_sessions_md if args.markdown
+         else print_subagent_sessions_text)(selected)
+        return
+
+    if args.agents:
+        flat = flat_agents(args.root, args.active_window)
+        if args.json:
+            print(json.dumps([flat_agent_to_dict(e) for e in flat],
+                             ensure_ascii=False, indent=2))
+            return
+        (print_agents_md if args.markdown else print_agents_text)(flat)
+        return
+
     if args.json and args.active:
         # PARIDAD: --active significa lo mismo en las tres salidas — lo que
         # corre AHORA, censado por los transcripts de cada run vivo. Antes
@@ -2678,10 +3026,12 @@ def main():
     # Por defecto (y con --active): SOLO lo que corre AHORA mismo, en vivo
     # (reconstruido desde journal.jsonl). El histórico de runs terminados
     # queda detrás de --all / --list / --run. Sin run activo -> una línea.
-    # args.agent está en la lista aunque su rama de arriba siempre haga return:
-    # el fallo que esto arregla fue justo un modo que no aparecía aquí y caía
-    # sin ruido en la vista viva.
-    if not (args.all or args.list or args.run or args.json or args.agent):
+    # args.agent/args.subagents/args.session/args.agents están en la lista
+    # aunque sus ramas de arriba siempre hagan return: el fallo que esto
+    # arregla fue justo un modo que no aparecía aquí y caía sin ruido en la
+    # vista viva de workflows (la misma clase de bug para cada flag nueva).
+    if not (args.all or args.list or args.run or args.json or args.agent
+            or args.subagents or args.session or args.agents):
         active = discover_active(args.root, args.active_window)
         (print_active_md if args.markdown else print_active_text)(active)
         return
