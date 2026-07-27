@@ -348,12 +348,21 @@ class TestLiveViewIncludesSubagentSessions(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.root = fixtures.build_tree(self.tmp.name)
+        # tarea 13: la vista viva por defecto ahora también censa tareas
+        # BACKGROUND, y con tmp_root=None discover_bg_tasks() AUTODESCUBRE la
+        # base 'claude-*' real del sistema (ver _bg_tmp_bases) -- en la
+        # máquina de desarrollo eso son tareas REALES de sesiones en curso.
+        # Un --tmp-root propio y vacío aísla esta clase de esa ambigüedad,
+        # igual que --root ya aísla de ~/.claude/projects real.
+        self.tmproot = tempfile.TemporaryDirectory()
 
     def tearDown(self):
         self.tmp.cleanup()
+        self.tmproot.cleanup()
 
     def cli(self, *argv):
-        return run_cli("--root", self.root, *argv)
+        return run_cli("--root", self.root, "--tmp-root", self.tmproot.name,
+                       *argv)
 
     def sub_transcripts(self):
         sub = os.path.join(self.root, PROJ, fixtures.SUB_SESSION, "subagents")

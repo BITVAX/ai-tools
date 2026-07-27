@@ -183,6 +183,23 @@ def fmt_tokens(n):
     return str(n)
 
 
+def fmt_size(n):
+    """Bytes -> '1.2 KB' / '340 B'. '—' cuando no es legible.
+
+    Mismo criterio que fmt_tokens/fmt_dur: as_number() antes de comparar o
+    dividir, para que un sizeBytes con el tipo equivocado pinte un guion en
+    vez de tumbar el render con TypeError.
+    """
+    if n is None:
+        return "—"
+    n = as_number(n, None)
+    if n is None:
+        return "—"
+    if n >= 1024:
+        return f"{n / 1024:.1f} KB"
+    return f"{int(n)} B"
+
+
 def trunc(text, n, full=False):
     if text is None:
         return ""
@@ -1390,6 +1407,207 @@ def discover_bg_tasks(tmp_root=None, projects_root=None,
     return out
 
 
+def live_bg_tasks(tasks, window_sec=ACTIVE_WINDOW_SEC, now=None):
+    """Tareas 'running' de discover_bg_tasks() cuya actividad cae dentro de la
+    ventana viva -- el filtro que discover_bg_tasks() deliberadamente NO
+    aplica (su contrato es censar TODO lo que hay en disco, ver su
+    docstring: 'HOY no filtra nada'). Esto es lo que la tarea 13 añade para
+    la vista viva (`--active`/default): mismo criterio de ventana que
+    discover_active()/discover_subagent_sessions(), leído SIEMPRE vía
+    live_activity_age_s() -- nunca t['activity'] a pelo.
+
+    'done'/'failed' quedan fuera aquí a propósito: esas viven bajo --tasks
+    (el histórico de tareas), no en la foto de "qué corre ahora mismo" --
+    igual que un run terminado no aparece en discover_active().
+    """
+    now = time.time() if now is None else now
+    out = []
+    for t in tasks:
+        if t.get("state") != "running":
+            continue
+        age = live_activity_age_s(t, now)
+        if age is None or age > window_sec:
+            continue
+        out.append(t)
+    return out
+
+
+_BG_TASK_STATE_LABEL = {
+    "running": "▶ en curso",
+    "done": "✅ terminada",
+    "failed": "✖ fallida",
+}
+
+
+def _bg_task_state_label(state):
+    return _BG_TASK_STATE_LABEL.get(state, state or "—")
+
+
+# Topes de la cola del .output que lee --task (tarea 13). Es la PRIMERA vez
+# que este módulo lee el CONTENIDO de un .output -- discover_bg_tasks() sólo
+# lo statea (tamaño + mtime), a propósito, para que listar tareas (--tasks)
+# nunca pague el coste de leer ficheros potencialmente grandes. La lectura de
+# contenido es LAZY: sólo ocurre aquí, sólo cuando --task pide detalle de UNA
+# tarea concreta.
+TASK_TAIL_MAX_LINES = 200
+TASK_TAIL_MAX_CHARS = 8000
+
+
+def read_task_output_tail(path, max_lines=TASK_TAIL_MAX_LINES,
+                          max_chars=TASK_TAIL_MAX_CHARS):
+    """Cola clipeada del `.output` de una tarea -> (texto, truncated).
+
+    (None, False) cuando el fichero no se puede leer (ausente, permisos, una
+    ruta con NUL) -- 'no sé' nunca es una excepción que tumbe --task, ver la
+    convención del repo (errors='replace' + except (OSError, ValueError)).
+
+    Recorta por LÍNEAS primero (últimas `max_lines`) y por CARACTERES después
+    (últimos `max_chars`) -- nunca con un seek negativo desde el final del
+    fichero en bytes: ese approach corta a mitad de un carácter multibyte al
+    borde exacto del corte y es idéntico en Windows/Linux sólo si se hace
+    sobre texto ya decodificado, no sobre bytes crudos. Para los .output de
+    este repo (comandos de shell, no vídeos) leer entero y recortar en
+    memoria es barato y portable.
+    """
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            data = fh.read()
+    except (OSError, ValueError):
+        return None, False
+    truncated = False
+    lines = data.splitlines()
+    if len(lines) > max_lines:
+        lines = lines[-max_lines:]
+        truncated = True
+    text = "\n".join(lines)
+    if len(text) > max_chars:
+        text = text[-max_chars:]
+        truncated = True
+    return text, truncated
+
+
+def print_bg_tasks_md(tasks, title="🗒️ Tareas background"):
+    """Listado plano de tareas -- PARIDAD con print_subagent_sessions_md en
+    estructura (tabla + estado), pero sin agrupar: una tarea no pertenece a
+    ninguna jerarquía, así que una sola tabla basta. Usado por `--tasks`
+    (todas, cualquier estado) y por la vista viva (sólo las 'running', via
+    live_bg_tasks()) con un título distinto."""
+    if not tasks:
+        print("_No hay ninguna tarea background en disco ahora mismo._  \n"
+              "(lanzadas con `Bash(run_in_background=true)`)")
+        return
+    now = time.time()
+    print(f"## {title} ({len(tasks)})\n")
+    print("| taskid | estado | comando | exit | actividad | tamaño |")
+    print("|---|---|---|--:|---|--:|")
+    for t in tasks:
+        exit_code = t.get("exit")
+        print(f"| `{t.get('taskid')}` | {_bg_task_state_label(t.get('state'))} | "
+              f"{_td_clean(t.get('command') or '—', 60)} | "
+              f"{exit_code if exit_code is not None else '—'} | "
+              f"{_fmt_ago(live_activity_age_s(t, now))} | "
+              f"{fmt_size(t.get('sizeBytes'))} |")
+    print()
+
+
+def print_bg_tasks_text(tasks, title="TAREAS BACKGROUND"):
+    if not tasks:
+        print("No hay ninguna tarea background en disco ahora mismo. "
+              "(lanzadas con Bash(run_in_background=true))")
+        return
+    now = time.time()
+    print(f"🗒️ {title} ({len(tasks)})")
+    for t in tasks:
+        exit_code = t.get("exit")
+        print(f"    {_bg_task_state_label(t.get('state'))}  "
+              f"{t.get('taskid')}  "
+              f"exit={exit_code if exit_code is not None else '—'}  ·  "
+              f"act. {_fmt_ago(live_activity_age_s(t, now))}  ·  "
+              f"{fmt_size(t.get('sizeBytes'))}  ·  "
+              f"{trunc(t.get('command') or '—', 60)}")
+    print()
+
+
+def print_bg_task_md(t, tail, truncated):
+    print(f"## 📄 Tarea `{t.get('taskid')}` — "
+          f"{_bg_task_state_label(t.get('state'))}\n")
+    print(f"- **cwd**: `{t.get('cwd')}`")
+    print(f"- **sesión**: `{t.get('session')}`")
+    print(f"- **comando**: `{t.get('command') or '—'}`")
+    exit_code = t.get("exit")
+    print(f"- **exit**: {exit_code if exit_code is not None else '—'}")
+    print(f"- **actividad**: {_fmt_ago(live_activity_age_s(t))}")
+    print(f"- **tamaño**: {fmt_size(t.get('sizeBytes'))}")
+    print(f"- **output**: `{t.get('path')}`")
+    print()
+    if tail is None:
+        print("_No se pudo leer el `.output` de esta tarea._")
+        return
+    if not tail:
+        print("_El `.output` está vacío por ahora._")
+        return
+    print("**Cola del output" + (" (recortada)" if truncated else "") + ":**\n")
+    print("```")
+    print(tail)
+    print("```")
+
+
+def print_bg_task_text(t, tail, truncated):
+    print(f"📄 TAREA  {t.get('taskid')}  "
+          f"[{_bg_task_state_label(t.get('state'))}]")
+    print(f"  cwd          {t.get('cwd')}")
+    print(f"  sesión       {t.get('session')}")
+    print(f"  comando      {t.get('command') or '—'}")
+    exit_code = t.get("exit")
+    print(f"  exit         {exit_code if exit_code is not None else '—'}")
+    print(f"  actividad    {_fmt_ago(live_activity_age_s(t))}")
+    print(f"  tamaño       {fmt_size(t.get('sizeBytes'))}")
+    print(f"  output       {t.get('path')}")
+    print()
+    if tail is None:
+        print("  (no se pudo leer el .output de esta tarea)")
+        return
+    if not tail:
+        print("  (el .output está vacío por ahora)")
+        return
+    print("  cola del output" + (" (recortada):" if truncated else ":"))
+    for ln in tail.split("\n"):
+        print(f"    {ln}")
+
+
+def bg_task_to_dict(t, now=None):
+    """Una tarea de discover_bg_tasks() en JSON: PARIDAD con
+    subagent_session_to_dict/live_model_to_dict -- actividad SIEMPRE vía
+    live_activity_age_s() (nunca t['activity'] crudo), el resto de campos ya
+    salen explícitos de discover_bg_tasks() así que se copian tal cual."""
+    return {
+        "kind": "task",
+        "taskid": t.get("taskid"),
+        "cwd": t.get("cwd"),
+        "session": t.get("session"),
+        "path": t.get("path"),
+        "sizeBytes": t.get("sizeBytes"),
+        "command": t.get("command"),
+        "status": t.get("status"),
+        "exit": t.get("exit"),
+        "state": t.get("state"),
+        "lastActivityS": live_activity_age_s(t, now),
+    }
+
+
+def pick_bg_task(tasks, query):
+    """Tareas de discover_bg_tasks() cuyo taskid empieza por `query`
+    (case-insensitive) -- mismo criterio de PREFIJO que --agent/--session:
+    lo que se ve en pantalla puede ir truncado, así que basta el principio.
+    Lista vacía si `query` es None/vacío o no casa nada; nunca lanza."""
+    if not query:
+        return []
+    q = query.strip().lower()
+    if not q:
+        return []
+    return [t for t in tasks if (t.get("taskid") or "").lower().startswith(q)]
+
+
 def agent_silence_s(det, now=None):
     """Segundos desde la última escritura del transcript de un agente, o None.
 
@@ -2009,36 +2227,46 @@ def print_subagent_sessions_text(sessions):
         print()
 
 
-def print_active_all_md(models, sessions):
+def print_active_all_md(models, sessions, bg_tasks=None):
     """Vista viva por defecto: runs de workflow + sesiones de subagentes
-    puros, cada censo por su propio discover_*() pero unificados en UNA sola
-    vista — sección de workflows y, debajo, sección de sesiones. Sin
-    especial-casear el mezclado por-agente: cada renderer ya sabe pintar su
-    censo (print_active_md / print_subagent_sessions_md), así que esto es
-    sólo orquestación.
+    puros + (tarea 13) tareas BACKGROUND 'running', cada censo por su propio
+    discover_*()/live_bg_tasks() pero unificados en UNA sola vista — sección
+    de workflows, debajo sesiones, debajo tareas. Sin especial-casear el
+    mezclado por-agente: cada renderer ya sabe pintar su censo (print_active_md
+    / print_subagent_sessions_md / print_bg_tasks_md), así que esto es sólo
+    orquestación.
+
+    'bg_tasks' es opcional (default None -> []) para no romper una llamada
+    directa existente con sólo dos argumentos.
 
     El mensaje de "nada activo" es el MISMO texto de siempre
-    (print_active_md con models=[]): si NINGUNO de los dos censos tiene nada,
-    delegar en él en vez de escribir un mensaje nuevo es lo que garantiza que
-    el caso "nada vivo" no cambia de una palabra."""
-    if not models and not sessions:
+    (print_active_md con models=[]): sólo si NINGUNO de los tres censos tiene
+    nada se delega en él, en vez de escribir un mensaje nuevo — así el caso
+    "nada vivo" no cambia de una palabra."""
+    bg_tasks = bg_tasks or []
+    if not models and not sessions and not bg_tasks:
         print_active_md(models)
         return
     if models:
         print_active_md(models)
     if sessions:
         print_subagent_sessions_md(sessions)
+    if bg_tasks:
+        print_bg_tasks_md(bg_tasks, title="▶ Tareas en curso (background)")
 
 
-def print_active_all_text(models, sessions):
+def print_active_all_text(models, sessions, bg_tasks=None):
     """Igual que print_active_all_md pero en texto plano — ver ahí."""
-    if not models and not sessions:
+    bg_tasks = bg_tasks or []
+    if not models and not sessions and not bg_tasks:
         print_active_text(models)
         return
     if models:
         print_active_text(models)
     if sessions:
         print_subagent_sessions_text(sessions)
+    if bg_tasks:
+        print_bg_tasks_text(bg_tasks, title="TAREAS EN CURSO (background)")
 
 
 def print_agents_md(flat):
@@ -3398,6 +3626,18 @@ def main():
     ap.add_argument("--agents", action="store_true",
                     help="lista plana de agentes activos ahora, cruzando "
                          "runs de workflow y sesiones de subagentes puros")
+    ap.add_argument("--tasks", action="store_true",
+                    help="índice de todas las tareas BACKGROUND "
+                         "(Bash run_in_background=true) encontradas en disco, "
+                         "cualquier estado")
+    ap.add_argument("--task",
+                    help="detalle de UNA tarea background: prefijo de su "
+                         "taskid. Incluye comando, estado, exit code y la "
+                         "cola de su .output")
+    ap.add_argument("--tmp-root", default=None, dest="tmp_root",
+                    help="base bajo la que buscar tareas background (def: "
+                         "autodetectar 'claude-*' bajo el tmp del sistema, o "
+                         "tmp_root de .claude/bg-monitor.local.md si existe)")
     ap.add_argument("--full", action="store_true", help="no truncar previews")
     ap.add_argument("--json", action="store_true", help="salida JSON")
     ap.add_argument("--markdown", "--md", action="store_true", dest="markdown",
@@ -3419,6 +3659,14 @@ def main():
     settings = load_settings()
     if args.active_window is None:
         args.active_window = settings["active_window_sec"]
+
+    # MISMO patrón de centinela para --tmp-root (tarea 13, cierra el hueco
+    # de la tarea 12: discover_bg_tasks() ya aceptaba tmp_root, pero nada en
+    # el CLI lo exponía). Precedencia idéntica a --active-window: flag
+    # explícito > settings file > None (que ya significa "autodetectar" para
+    # _bg_tmp_bases()).
+    if args.tmp_root is None:
+        args.tmp_root = settings["tmp_root"]
 
     # 'agent_silent_sec' (tarea 16, F1) no tiene flag de CLI propio -- no hace
     # falta el baile del centinela default=None: siempre es settings file >
@@ -3511,6 +3759,60 @@ def main():
         (print_agents_md if args.markdown else print_agents_text)(flat)
         return
 
+    # --tasks / --task son MODOS propios, igual que --agent/--subagents/
+    # --session/--agents arriba: van antes que cualquier otra vista para que
+    # no puedan caer en silencio a la vista viva de workflows (la MISMA clase
+    # de bug documentada arriba). --task NUNCA sale con código != 0 en "no
+    # encontrado": el comando encadena los tres lanzadores de Python con
+    # `||`, y un exit != 0 re-ejecutaría el script entero con el siguiente
+    # intérprete.
+    if args.tasks:
+        tasks = discover_bg_tasks(tmp_root=args.tmp_root,
+                                  projects_root=args.root,
+                                  window_sec=args.active_window)
+        if args.json:
+            print(json.dumps([bg_task_to_dict(t) for t in tasks],
+                             ensure_ascii=False, indent=2))
+            return
+        (print_bg_tasks_md if args.markdown else print_bg_tasks_text)(tasks)
+        return
+
+    if args.task:
+        tasks = discover_bg_tasks(tmp_root=args.tmp_root,
+                                  projects_root=args.root,
+                                  window_sec=args.active_window)
+        hits = pick_bg_task(tasks, args.task)
+        if not hits:
+            msg = (f"_No hay ninguna tarea que case con `{args.task}`._"
+                   if args.markdown else
+                   f"No hay ninguna tarea que case con '{args.task}'.")
+            if args.json:
+                print(json.dumps([], ensure_ascii=False, indent=2))
+            else:
+                print(msg)
+            return
+        if len(hits) > 1:
+            if args.json:
+                print(json.dumps([bg_task_to_dict(t) for t in hits],
+                                 ensure_ascii=False, indent=2))
+                return
+            title = f"🔎 {len(hits)} tareas casan con `{args.task}`" \
+                if args.markdown else f"{len(hits)} tareas casan con '{args.task}'"
+            (print_bg_tasks_md if args.markdown
+             else print_bg_tasks_text)(hits, title=title)
+            return
+        t = hits[0]
+        tail, truncated = read_task_output_tail(t.get("path"))
+        if args.json:
+            d = bg_task_to_dict(t)
+            d["outputTail"] = tail
+            d["outputTruncated"] = truncated
+            print(json.dumps([d], ensure_ascii=False, indent=2))
+            return
+        (print_bg_task_md if args.markdown
+         else print_bg_task_text)(t, tail, truncated)
+        return
+
     if args.json and args.active:
         # PARIDAD: --active significa lo mismo en las tres salidas — lo que
         # corre AHORA, censado por los transcripts de cada run vivo. Antes
@@ -3519,7 +3821,10 @@ def main():
         # Y desde la tarea 8, "lo que corre ahora" también incluye las
         # sesiones de subagentes puros — el mismo censo que ya se pinta en
         # markdown/texto, ahora también aquí. 'kind' distingue cada entrada
-        # ('workflow-run' vs 'subagent-session') en la lista plana.
+        # ('workflow-run' vs 'subagent-session' vs 'task') en la lista plana.
+        # Tarea 13: también las tareas BACKGROUND 'running' dentro de la
+        # ventana viva (live_bg_tasks()) — done/failed quedan fuera, igual
+        # que en la vista markdown/texto.
         print(json.dumps(
             [live_model_to_dict(m)
              for m in discover_active(args.root, args.active_window,
@@ -3527,7 +3832,13 @@ def main():
             + [subagent_session_to_dict(s)
                for s in discover_subagent_sessions(args.root,
                                                     args.active_window,
-                                                    silent_sec=silent_sec)],
+                                                    silent_sec=silent_sec)]
+            + [bg_task_to_dict(t)
+               for t in live_bg_tasks(
+                   discover_bg_tasks(tmp_root=args.tmp_root,
+                                     projects_root=args.root,
+                                     window_sec=args.active_window),
+                   args.active_window)],
             ensure_ascii=False, indent=2))
         return
 
@@ -3542,18 +3853,27 @@ def main():
     # las sesiones de subagentes puros — el mismo censo que --subagents).
     # El histórico de runs terminados queda detrás de --all / --list / --run.
     # Sin nada activo -> una línea.
-    # args.agent/args.subagents/args.session/args.agents están en la lista
-    # aunque sus ramas de arriba siempre hagan return: el fallo que esto
-    # arregla fue justo un modo que no aparecía aquí y caía sin ruido en la
-    # vista viva de workflows (la misma clase de bug para cada flag nueva).
+    # args.agent/args.subagents/args.session/args.agents/args.tasks/args.task
+    # están en la lista aunque sus ramas de arriba siempre hagan return: el
+    # fallo que esto arregla fue justo un modo que no aparecía aquí y caía
+    # sin ruido en la vista viva de workflows (la misma clase de bug para
+    # cada flag nueva).
     if not (args.all or args.list or args.run or args.json or args.agent
-            or args.subagents or args.session or args.agents):
+            or args.subagents or args.session or args.agents
+            or args.tasks or args.task):
         active = discover_active(args.root, args.active_window,
                                  silent_sec=silent_sec)
         sessions = discover_subagent_sessions(args.root, args.active_window,
                                               silent_sec=silent_sec)
+        # Tarea 13: la vista viva por defecto también incluye las tareas
+        # BACKGROUND 'running' dentro de la ventana (live_bg_tasks()) —
+        # done/failed quedan para --tasks, no para "qué corre ahora".
+        bg_tasks = live_bg_tasks(
+            discover_bg_tasks(tmp_root=args.tmp_root, projects_root=args.root,
+                              window_sec=args.active_window),
+            args.active_window)
         (print_active_all_md if args.markdown
-         else print_active_all_text)(active, sessions)
+         else print_active_all_text)(active, sessions, bg_tasks)
         return
 
     if args.list:

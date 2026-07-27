@@ -21,11 +21,15 @@ central es cross-platform: nada de os.getuid() sin guardia hasattr(), nada de
 '/tmp/claude-1000' a fuego, todo vía os.path y descubrimiento por glob de
 'claude-*' bajo tempfile.gettempdir().
 """
+import io
+import json
 import os
 import re
+import sys
 import tempfile
 import unittest
 import unittest.mock
+from contextlib import redirect_stdout
 
 import fixtures
 
@@ -33,6 +37,26 @@ ws = fixtures.load_web().ws
 BG_MONITOR_SRC = fixtures.WEB_PATH  # bg-web.py; el .py real está al lado
 BG_MONITOR_PATH = os.path.join(os.path.dirname(BG_MONITOR_SRC),
                                "bg-monitor.py")
+
+LIVE_HEADER = "Workflow activo"  # cabecera de print_active_md/print_active_text
+
+
+def run_cli(*argv):
+    """Igual que run_cli() en test_cli_subagents.py/test_agent.py: driva
+    main() EN PROCESO (no un subprocess) para que el bug de referencia --un
+    flag nuevo ausente del guard de la vista viva-- se detecte aquí también,
+    no sólo en las funciones de más abajo."""
+    buf = io.StringIO()
+    old, code = sys.argv, 0
+    sys.argv = ["bg-monitor.py"] + list(argv)
+    try:
+        with redirect_stdout(buf):
+            ws.main()
+    except SystemExit as exc:
+        code = exc.code if isinstance(exc.code, int) else 1
+    finally:
+        sys.argv = old
+    return buf.getvalue(), code
 
 
 class TaskTreeCase(unittest.TestCase):
@@ -332,6 +356,208 @@ class TestFlatItems(TaskDiscoveryCase):
         # SOLO agentes, sin 'task' colado.
         agents_only = ws.flat_agents(self.root)
         self.assertNotIn("task", {e["kind"] for e in agents_only})
+
+
+# --- tarea 13: CLI --tasks / --task / --tmp-root / vista viva --------------
+class CliTasksBase(unittest.TestCase):
+    """build_tree(root, tmproot) YA deja las tres tareas de fixtures bajo
+    tmproot -- misma pareja root/tmproot que TaskDiscoveryCase de más
+    arriba, pero conducida por main() vía run_cli(), no llamando a
+    discover_bg_tasks() directamente: el bug de referencia (--agent que se
+    caía a la vista viva por un `if` que no lo nombraba) vivía en el
+    despachador."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.tmproot = tempfile.TemporaryDirectory()
+        self.root = fixtures.build_tree(self.tmp.name, self.tmproot.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+        self.tmproot.cleanup()
+
+    def cli(self, *argv):
+        return run_cli("--root", self.root, "--tmp-root", self.tmproot.name,
+                       *argv)
+
+
+class TestTasksFlag(CliTasksBase):
+    def test_json_tasks_lists_all_three_with_states_and_commands(self):
+        out, code = self.cli("--json", "--tasks")
+        self.assertEqual(code, 0)
+        data = json.loads(out)
+        by_id = {t["taskid"]: t for t in data}
+        self.assertEqual(set(by_id), {fixtures.TASK_DONE_ID,
+                                      fixtures.TASK_FAILED_ID,
+                                      fixtures.TASK_RUNNING_ID})
+        self.assertEqual(by_id[fixtures.TASK_DONE_ID]["state"], "done")
+        self.assertEqual(by_id[fixtures.TASK_DONE_ID]["command"],
+                         fixtures.TASK_DONE_CMD)
+        self.assertEqual(by_id[fixtures.TASK_DONE_ID]["exit"], 0)
+        self.assertEqual(by_id[fixtures.TASK_FAILED_ID]["state"], "failed")
+        self.assertEqual(by_id[fixtures.TASK_FAILED_ID]["command"],
+                         fixtures.TASK_FAILED_CMD)
+        self.assertEqual(by_id[fixtures.TASK_RUNNING_ID]["state"], "running")
+
+    def test_markdown_tasks_prints_a_table_with_all_three(self):
+        out, code = self.cli("--markdown", "--tasks")
+        self.assertEqual(code, 0)
+        self.assertIn(fixtures.TASK_DONE_ID, out)
+        self.assertIn(fixtures.TASK_FAILED_ID, out)
+        self.assertIn(fixtures.TASK_RUNNING_ID, out)
+        self.assertIn(fixtures.TASK_DONE_CMD, out)
+
+    def test_text_tasks_prints_all_three(self):
+        out, code = self.cli("--tasks")
+        self.assertEqual(code, 0)
+        self.assertIn(fixtures.TASK_DONE_ID, out)
+        self.assertIn(fixtures.TASK_FAILED_ID, out)
+        self.assertIn(fixtures.TASK_RUNNING_ID, out)
+
+    def test_tasks_alone_does_not_fall_through_to_the_live_view(self):
+        """El bug de referencia (ver docstring del módulo de test_cli_
+        subagents.py): --tasks a solas (sin --json, sin --markdown) tiene
+        que dar el índice de tareas, no la vista viva de workflows."""
+        out, code = self.cli("--tasks")
+        self.assertEqual(code, 0)
+        self.assertNotIn(LIVE_HEADER, out)
+        self.assertNotIn("ACTIVO", out)  # cabecera de print_active_text
+
+
+class TestTaskFlag(CliTasksBase):
+    def test_task_by_prefix_shows_command_state_exit_and_output_tail(self):
+        out, code = self.cli("--markdown", "--task", fixtures.TASK_DONE_ID[:6])
+        self.assertEqual(code, 0)
+        self.assertIn(fixtures.TASK_DONE_ID, out)
+        self.assertIn(fixtures.TASK_DONE_CMD, out)
+        self.assertIn("hecho", out)  # contenido real del .output (fixtures)
+
+    def test_json_task_detail_has_output_tail_and_exit(self):
+        out, code = self.cli("--json", "--task", fixtures.TASK_DONE_ID)
+        self.assertEqual(code, 0)
+        data = json.loads(out)
+        self.assertEqual(len(data), 1)
+        d = data[0]
+        self.assertEqual(d["taskid"], fixtures.TASK_DONE_ID)
+        self.assertEqual(d["command"], fixtures.TASK_DONE_CMD)
+        self.assertEqual(d["exit"], 0)
+        self.assertIn("hecho", d["outputTail"])
+        self.assertFalse(d["outputTruncated"])
+
+    def test_task_text_mode_shows_output_tail(self):
+        out, code = self.cli("--task", fixtures.TASK_FAILED_ID)
+        self.assertEqual(code, 0)
+        self.assertIn(fixtures.TASK_FAILED_ID, out)
+        self.assertIn(fixtures.TASK_FAILED_CMD, out)
+        self.assertIn("boom", out)  # contenido real del .output (fixtures)
+
+    def test_task_not_found_prints_message_and_exits_zero(self):
+        """NUNCA exit != 0: el comando de la tarea 13 encadena los tres
+        lanzadores de Python con `||`; un exit distinto de 0 re-ejecutaría
+        el script entero con el siguiente intérprete."""
+        out, code = self.cli("--markdown", "--task", "no-such-task-xyz")
+        self.assertEqual(code, 0)
+        self.assertIn("no-such-task-xyz", out)
+
+    def test_json_task_not_found_is_an_empty_list(self):
+        out, code = self.cli("--json", "--task", "no-such-task-xyz")
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(out), [])
+
+    def test_task_ambiguous_prefix_lists_candidates_not_a_crash(self):
+        # "task" es prefijo común de las tres tareas de fixtures.
+        out, code = self.cli("--markdown", "--task", "task")
+        self.assertEqual(code, 0)
+        self.assertIn(fixtures.TASK_DONE_ID, out)
+        self.assertIn(fixtures.TASK_FAILED_ID, out)
+        self.assertIn(fixtures.TASK_RUNNING_ID, out)
+
+
+class TestTasksInLiveView(CliTasksBase):
+    """La vista viva por defecto (y --json --active) incluye las tareas
+    'running' -- nunca las 'done'/'failed', que viven bajo --tasks."""
+
+    def test_default_markdown_view_lists_only_the_running_task(self):
+        out, code = self.cli("--markdown")
+        self.assertEqual(code, 0)
+        self.assertIn(fixtures.TASK_RUNNING_ID, out)
+        self.assertNotIn(fixtures.TASK_DONE_ID, out)
+        self.assertNotIn(fixtures.TASK_FAILED_ID, out)
+
+    def test_default_text_view_lists_only_the_running_task(self):
+        out, code = self.cli()
+        self.assertEqual(code, 0)
+        self.assertIn(fixtures.TASK_RUNNING_ID, out)
+        self.assertNotIn(fixtures.TASK_DONE_ID, out)
+        self.assertNotIn(fixtures.TASK_FAILED_ID, out)
+
+    def test_json_active_lists_only_the_running_task(self):
+        out, code = self.cli("--json", "--active")
+        self.assertEqual(code, 0)
+        data = json.loads(out)
+        task_entries = [d for d in data if d.get("kind") == "task"]
+        ids = {t["taskid"] for t in task_entries}
+        self.assertEqual(ids, {fixtures.TASK_RUNNING_ID})
+
+
+class TestTmpRootFlagPrecedence(unittest.TestCase):
+    """--tmp-root explícito > tmp_root de .claude/bg-monitor.local.md >
+    default (None, autodetectar) -- MISMO patrón de centinela ya probado
+    para --active-window en test_settings.py, aquí a nivel de CLI completo
+    (run_cli) porque lo que hay que blindar es la resolución DENTRO de
+    main(), no sólo load_settings()."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.tmproot_explicit = tempfile.TemporaryDirectory()
+        self.tmproot_settings = tempfile.TemporaryDirectory()
+        self.cwd = tempfile.TemporaryDirectory()
+        os.makedirs(os.path.join(self.cwd.name, ".claude"), exist_ok=True)
+        self.root = fixtures.build_tree(self.tmp.name,
+                                        self.tmproot_explicit.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+        self.tmproot_explicit.cleanup()
+        self.tmproot_settings.cleanup()
+        self.cwd.cleanup()
+
+    def _write_settings(self, tmp_root_value):
+        path = os.path.join(self.cwd.name, ".claude", "bg-monitor.local.md")
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write("---\ntmp_root: %s\n---\n" % tmp_root_value)
+
+    def _cli_from_cwd(self, *argv):
+        old_cwd = os.getcwd()
+        os.chdir(self.cwd.name)
+        try:
+            return run_cli("--root", self.root, *argv)
+        finally:
+            os.chdir(old_cwd)
+
+    def test_explicit_flag_beats_settings_file(self):
+        # settings apunta a un tmproot VACÍO (sin las tareas de fixtures);
+        # si el flag explícito no ganase, el resultado saldría vacío.
+        self._write_settings(self.tmproot_settings.name)
+        out, code = self._cli_from_cwd(
+            "--json", "--tasks", "--tmp-root", self.tmproot_explicit.name)
+        self.assertEqual(code, 0)
+        ids = {t["taskid"] for t in json.loads(out)}
+        self.assertEqual(ids, {fixtures.TASK_DONE_ID, fixtures.TASK_FAILED_ID,
+                               fixtures.TASK_RUNNING_ID})
+
+    def test_settings_file_used_when_no_flag(self):
+        # tarea propia en el tmproot de SETTINGS, distinguible de las tres
+        # de fixtures (que viven en tmproot_explicit, no en este árbol).
+        fixtures._w(fixtures.task_output_path(self.tmproot_settings.name,
+                                              "tviasettings1"),
+                    "via settings\n")
+        self._write_settings(self.tmproot_settings.name)
+        out, code = self._cli_from_cwd("--json", "--tasks")
+        self.assertEqual(code, 0)
+        ids = {t["taskid"] for t in json.loads(out)}
+        self.assertIn("tviasettings1", ids)
+        self.assertNotIn(fixtures.TASK_DONE_ID, ids)  # ese vive en el OTRO tmproot
 
 
 class TestNoUnguardedGetuid(unittest.TestCase):
