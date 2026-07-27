@@ -426,16 +426,14 @@ def session_tool_results(path):
 def subagent_agent_files(session_dir):
     """Transcripts agent-*.jsonl de los subagentes PUROS de una sesión.
 
-    Glob DIRECTO sobre <session_dir>/subagents/agent-*.jsonl: no baja a
-    subagents/workflows/<runId>/, que es donde viven los agentes lanzados con
-    la tool Workflow (esos los censa discover_active()/_live_model(), no
-    esto — un subagente puro no tiene journal ni 'result' propio). El patrón
-    ya no matchea esa ruta por tener un nivel de más, pero se filtra también
-    por 'workflows'+os.sep de forma explícita: cinturón y tirantes por si el
-    patrón cambia algún día a uno recursivo."""
+    Glob DIRECTO sobre <session_dir>/subagents/agent-*.jsonl: 'agent-*.jsonl'
+    de glob.glob() nunca cruza os.sep, así que esto estructuralmente NO PUEDE
+    matchear subagents/workflows/<runId>/agent-*.jsonl (un nivel de más) — es
+    justo esa NO-recursividad la que separa a los subagentes puros (lanzados
+    con la tool Agent/Task) de los agentes de un run de Workflow (esos los
+    censa discover_active()/_live_model(), no esto)."""
     pattern = os.path.join(session_dir, "subagents", "agent-*.jsonl")
-    marker = os.sep + "workflows" + os.sep
-    return [p for p in glob.glob(pattern) if marker not in p]
+    return glob.glob(pattern)
 
 
 def discover(root):
@@ -707,11 +705,10 @@ def discover_subagent_sessions(root, window_sec=ACTIVE_WINDOW_SEC):
     """
     now = time.time()
     by_session = {}
+    # No recursivo: no puede matchear subagents/workflows/<runId>/agent-*.jsonl
+    # (un nivel de más) — ver subagent_agent_files().
     pattern = os.path.join(root, "*", "*", "subagents", "agent-*.jsonl")
-    marker = os.sep + "workflows" + os.sep
     for p in glob.glob(pattern):
-        if marker in p:
-            continue
         sub_dir = os.path.dirname(p)
         session_dir = os.path.dirname(sub_dir)
         by_session.setdefault(session_dir, []).append(p)
@@ -761,16 +758,21 @@ def discover_subagent_sessions(root, window_sec=ACTIVE_WINDOW_SEC):
 
         order = sorted(aids, key=_order_key)
 
-        running, silent, done_ids = [], [], []
+        # 'done_map' YA es el dict {agentId: marker} que decide el estado
+        # (live_agent_state hace 'aid in (done or {})'), así que es también el
+        # 'done' del modelo final — igual que _live_model, donde 'done' es un
+        # dict consultado con .get(aid), nunca una lista. Aquí no hay un
+        # 'result' de journal que guardar por agente (un subagente puro no
+        # tiene journal), así que el marcador es el mismo True que ya se usa
+        # para decidir el estado.
+        running, silent = [], []
         for aid in order:
             det = details[aid]
             det["silence_s"] = agent_silence_s(det, now)
             state = live_agent_state(aid, done_map, det, now)
-            if state == "done":
-                done_ids.append(aid)
-            elif state == "silent":
+            if state == "silent":
                 silent.append(aid)
-            else:
+            elif state == "running":
                 running.append(aid)
 
         fs_activity = _fs_activity(sub_dir, now)
@@ -782,14 +784,13 @@ def discover_subagent_sessions(root, window_sec=ACTIVE_WINDOW_SEC):
                   if isinstance(details[a].get("start_ts"), (int, float))]
         elapsed_s = int(now - min(starts)) if starts else None
 
-        done_set = set(done_ids)
         silent_set = set(silent)
         agents = []
         for i, aid in enumerate(order, 1):
             det = details[aid]
             meta = metas.get(aid) or {}
             lt = det.get("last_tool")
-            state = ("done" if aid in done_set
+            state = ("done" if aid in done_map
                      else "silent" if aid in silent_set else "running")
             desc = meta.get("description")
             label = desc if isinstance(desc, str) and desc.strip() else None
@@ -814,7 +815,7 @@ def discover_subagent_sessions(root, window_sec=ACTIVE_WINDOW_SEC):
             "kind": "subagent-session",
             "cwd": cwd, "session": session_id, "path": sub_dir,
             "agents": agents,
-            "running": running, "silent": silent, "done": done_ids,
+            "running": running, "silent": silent, "done": done_map,
             "order": order, "details": details,
             "activity": activity, "elapsedS": elapsed_s,
         })

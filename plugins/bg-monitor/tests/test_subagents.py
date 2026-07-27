@@ -223,6 +223,16 @@ class TestDiscoverSubagentSessions(SubagentTreeCase):
         self.assertNotIn(fixtures.SUB_DONE_AGENT, s["running"])
         self.assertNotIn(fixtures.SUB_DONE_AGENT, s["silent"])
 
+    def test_done_is_a_dict_like_live_model(self):
+        # _live_model() da 'done' como dict {agentId: result}, consultado con
+        # .get(aid); un renderer/web compartido que siga ese precedente sobre
+        # el modelo de sesión no puede reventar con AttributeError.
+        s = self._session()
+        self.assertIsInstance(s["done"], dict)
+        self.assertTrue(s["done"].get(fixtures.SUB_DONE_AGENT))
+        self.assertIsNone(s["done"].get(fixtures.SUB_RUNNING_AGENT))
+        self.assertIsNone(s["done"].get(fixtures.SUB_SILENT_AGENT))
+
     def test_silent_agent_is_not_running(self):
         s = self._session()
         self.assertIn(fixtures.SUB_SILENT_AGENT, s["silent"])
@@ -258,6 +268,62 @@ class TestDiscoverSubagentSessions(SubagentTreeCase):
         # no deben aparecer en el censo de subagentes puros.
         self.assertNotIn("sess-bbb", [s["session"] for s in sessions])
         self.assertNotIn("sess-aaa", [s["session"] for s in sessions])
+
+
+def _order_transcript(aid, minute):
+    """Transcript mínimo con un primer timestamp propio ('minute' separa a
+    unos agentes de otros) — mismo patrón que test_censo.py::transcript()."""
+    ts = "2026-07-23T10:%02d:00.000Z" % minute
+    return fixtures.jl(
+        {"type": "user", "agentId": aid,
+         "message": {"role": "user", "content": "Busca " + aid},
+         "timestamp": ts},
+        {"type": "assistant", "agentId": aid,
+         "message": {"usage": {"output_tokens": 10},
+                     "content": [{"type": "text", "text": "hecho"}]},
+         "timestamp": ts})
+
+
+class TestSubagentOrderByTimestamp(unittest.TestCase):
+    """Árbol propio (NO fixtures.build_tree(), que da a los tres subagentes
+    puros el MISMO primer timestamp): aquí cada agente arranca en un minuto
+    distinto, así que el nivel principal de orden (timestamp) queda
+    realmente ejercitado y no sólo el desempate por agentId."""
+
+    CWD = "-home-user-proj-order"
+    SESSION = "sess-order"
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = self.tmp.name
+        self.sub = os.path.join(self.root, self.CWD, self.SESSION,
+                                 "subagents")
+        # escritos en disco en orden "equivocado" (c, a, b): si el censo
+        # saliera del directorio en vez del timestamp, esto lo delataría.
+        specs = [("aid-c", 10), ("aid-a", 0), ("aid-b", 5),
+                  # mismo minuto: el desempate por agentId sigue cubierto
+                  ("aid-z", 20), ("aid-y", 20)]
+        for aid, minute in specs:
+            fixtures._w(os.path.join(self.sub, "agent-%s.jsonl" % aid),
+                        _order_transcript(aid, minute))
+            fixtures._wj(os.path.join(self.sub, "agent-%s.meta.json" % aid),
+                         {"agentType": "general-purpose",
+                          "description": aid, "toolUseId": "tu-" + aid,
+                          "spawnDepth": 0})
+        # sesión padre sin ningún tool_result: estado irrelevante para este
+        # test, sólo hace falta que exista y no rompa session_tool_results().
+        fixtures._w(os.path.join(self.root, self.CWD,
+                                 self.SESSION + ".jsonl"), "")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_order_follows_first_record_timestamp_then_agentid(self):
+        sessions = ws.discover_subagent_sessions(self.root)
+        s = next(x for x in sessions if x["session"] == self.SESSION)
+        order = [a["agentId"] for a in s["agents"]]
+        self.assertEqual(order,
+                          ["aid-a", "aid-b", "aid-c", "aid-y", "aid-z"])
 
 
 if __name__ == "__main__":
