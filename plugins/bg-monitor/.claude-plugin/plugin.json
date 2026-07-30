@@ -1,7 +1,7 @@
 {
   "name": "bg-monitor",
   "description": "Monitor de toda la actividad de background de Claude Code, superset de workflow-status: runs del Workflow tool, subagentes puros (Agent/Task) agrupados por sesión, y tareas Bash en background — vista en vivo, histórico, listado plano cruzando fuentes y deep-dive de un agente/sesión/tarea. Incluye un monitor web local (/bg-monitor:web, puerto 8378) con dashboard, transcript de cada agente y script del workflow, y un skill para invocarse solo. Comandos: /bg-monitor:active, :list, :all, :run, :agent, :subagents, :session, :agents, :tasks, :task, :web.",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "author": {
     "name": "Ignacio J. Ortega",
     "email": "nacho@apache.org"

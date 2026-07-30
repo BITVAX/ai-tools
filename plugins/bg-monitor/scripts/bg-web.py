@@ -23,7 +23,7 @@ import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "0.4.0"
+VERSION = "0.5.0"
 DEFAULT_PORT = 8378
 MAX_BLOB = 8192  # caracteres máx. de un input/output de tool en la API (spec: 8 KB)
 # Tope del script .js que sirve /api/run/<id>/script. El mayor del árbol real
@@ -791,54 +791,67 @@ PAGE = r"""<!doctype html>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>bg-web</title>
 <style>
-:root{--bg:#0b0e14;--panel:#141a26;--panel2:#1b2333;--line:#232d42;
---text:#d8dee9;--dim:#8b94a7;--green:#4ade80;--blue:#60a5fa;--red:#f87171;
---amber:#fbbf24;--purple:#c084fc;
---mono:ui-monospace,'Cascadia Code',Consolas,monospace}
+:root{
+ --bg:#0f1117;--panel:#171a22;--panel2:#1e222c;--line:#272c38;
+ --text:#e6e9ef;--dim:#8b93a4;
+ --live:#2dd4bf;--silent:#f5a623;--fail:#fb6f84;--done:#7bc9a0;
+ --mono:ui-monospace,'Cascadia Code',Consolas,monospace}
 *{box-sizing:border-box}
 body{margin:0;background:var(--bg);color:var(--text);
 font:14px/1.5 system-ui,'Segoe UI',sans-serif}
-a{color:var(--blue);text-decoration:none}a:hover{text-decoration:underline}
+a{color:var(--live);text-decoration:none}a:hover{text-decoration:underline}
+:focus-visible{outline:2px solid var(--live);outline-offset:2px}
 header{position:sticky;top:0;z-index:9;display:flex;align-items:center;gap:12px;
 padding:10px 18px;background:var(--panel);border-bottom:1px solid var(--line)}
-header .logo{font-weight:700;color:var(--text)}
+header .logo{font-weight:700;color:var(--text);letter-spacing:.02em}
 header .crumb{color:var(--dim);font-family:var(--mono);font-size:12px;
+font-variant-numeric:tabular-nums;
 overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-main{max-width:1200px;margin:0 auto;padding:18px}
-h2{font-size:16px;margin:18px 0 10px}h3{font-size:13px;color:var(--dim);
-margin:16px 0 6px;text-transform:uppercase;letter-spacing:.06em}
-.dim{color:var(--dim)}.mono{font-family:var(--mono);font-size:12px}
-.err{color:var(--red)}
+main{max-width:1280px;margin:0 auto;padding:18px}
+h2{font-size:16px;margin:18px 0 10px}h3{font-size:12px;color:var(--dim);
+margin:14px 0 6px;text-transform:uppercase;letter-spacing:.08em;font-weight:700}
+.dim{color:var(--dim)}
+.mono{font-family:var(--mono);font-size:12px;font-variant-numeric:tabular-nums}
+.err{color:var(--fail)}
 .dot{display:inline-block;width:9px;height:9px;border-radius:50%;
 background:var(--dim);flex:none}
-.dot-run{background:var(--green)}.dot-ok{background:var(--blue)}
-.dot-err{background:var(--red)}.dot-dim{background:var(--dim)}
-.pulse{animation:pu 1.2s ease-in-out infinite}
-@keyframes pu{50%{opacity:.25}}
-.cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));
+.dot-run{background:var(--live)}.dot-ok,.dot-done{background:var(--done)}
+.dot-err{background:var(--fail)}.dot-silent{background:var(--silent)}
+.dot-dim{background:var(--dim)}
+/* la señal de "vivo ahora": brillo + respiración -- SOLO en running. Un
+terminal/silencioso no lleva glow ni animación, es el contraste deliberado */
+.pulse{animation:pu 1.4s ease-in-out infinite;
+box-shadow:0 0 0 1px var(--live),0 0 14px -6px var(--live)}
+@keyframes pu{50%{opacity:.35}}
+.cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(300px,1fr));
 gap:12px}
 .card{display:block;background:var(--panel);border:1px solid var(--line);
-border-radius:10px;padding:14px;color:var(--text)}
-.card:hover{border-color:var(--blue);text-decoration:none}
-.card.live{border-left:3px solid var(--green)}
+border-radius:10px;padding:14px;color:var(--text);transition:border-color .15s}
+.card:hover{border-color:var(--live);text-decoration:none}
+.card.live{border-left:3px solid var(--live);
+box-shadow:0 0 0 1px var(--live),0 0 20px -10px var(--live)}
 .cardhead{display:flex;align-items:center;gap:8px;margin-bottom:2px}
 .cardhead .ctitle{font-size:15px;overflow:hidden;text-overflow:ellipsis;
 white-space:nowrap}
 .cardmeta{font-size:13px}
 /* el uid es dato menor: mono, dim y pequeño — el título manda */
-.uid{color:var(--dim);font-family:var(--mono);font-size:11px}
+.uid{color:var(--dim);font-family:var(--mono);font-size:11px;
+font-variant-numeric:tabular-nums}
 td.uid{font-size:11px}
-.tag{background:var(--panel2);color:var(--amber);border-radius:5px;
+.tag{background:var(--panel2);color:var(--silent);border-radius:5px;
 padding:0 6px;font-size:10px;flex:none;white-space:nowrap}
 .filters{display:flex;gap:8px;align-items:center;margin:0 0 8px;flex-wrap:wrap}
 .filters input,.filters select{background:var(--panel2);color:var(--text);
 border:1px solid var(--line);border-radius:6px;padding:5px 9px;font:inherit;
 font-size:13px}
 .filters input{flex:1;min-width:180px;max-width:340px}
-.filters input:focus,.filters select:focus{outline:1px solid var(--blue)}
+.filters input:focus,.filters select:focus{outline:1px solid var(--live)}
 .phasechips{margin-top:8px;display:flex;flex-wrap:wrap;gap:6px}
 .phasechips span{background:var(--panel2);border-radius:99px;padding:1px 10px;
 font-size:11px;color:var(--dim)}
+/* tablas anchas (comando de tarea, nombre de run…) no deben desbordar la
+página en móvil -- el wrapper es el único que scrollea, nunca el body */
+.tbl-wrap{overflow-x:auto}
 table{width:100%;border-collapse:collapse;background:var(--panel);
 border:1px solid var(--line);border-radius:10px;overflow:hidden}
 th,td{padding:7px 10px;text-align:left;border-bottom:1px solid var(--line);
@@ -846,34 +859,65 @@ font-size:13px}
 th{color:var(--dim);font-weight:600;font-size:11px;text-transform:uppercase;
 letter-spacing:.05em}
 tbody tr{cursor:pointer}tbody tr:hover{background:var(--panel2)}
-td.num{text-align:right;font-family:var(--mono);font-size:12px}
+tbody tr:last-child td{border-bottom:none}
+td.num{text-align:right;font-family:var(--mono);font-size:12px;
+font-variant-numeric:tabular-nums}
+table.tbl-compact th,table.tbl-compact td{padding:4px 8px;font-size:12px}
 .runhead h2{display:flex;align-items:center;gap:10px;margin:6px 0}
 .stats{display:flex;gap:14px;color:var(--dim);font-size:13px;flex-wrap:wrap}
 .subhead{display:flex;gap:12px;align-items:center;flex-wrap:wrap;font-size:12px;
 margin:2px 0 6px}
+/* --- estado global: una línea calma con lo que está vivo AHORA ---------- */
+.ribbon{display:flex;align-items:center;gap:14px;flex-wrap:wrap;
+padding:9px 14px;background:var(--panel);border:1px solid var(--line);
+border-radius:10px;margin-bottom:18px;font-size:13px}
+.ribbon strong{font-variant-numeric:tabular-nums}
+.ribbon-counters{display:flex;gap:14px;margin-left:auto;flex-wrap:wrap}
+.ribbon-counters .rc{color:var(--dim);font-size:12px}
+.ribbon-counters .rc strong{color:var(--text);font-family:var(--mono);
+font-variant-numeric:tabular-nums;margin-left:4px}
+/* --- las tres fuentes, separadas de verdad: carril por fuente ----------- */
+.lane{background:var(--panel);border:1px solid var(--line);
+border-left:3px solid var(--line);border-radius:10px;padding:16px 18px;
+margin-bottom:20px}
+.lane-workflows{border-left-color:var(--live)}
+.lane-subagents{border-left-color:var(--done)}
+/* Tareas es la fuente SECUNDARIA a propósito -- "saber que están, ya":
+carril más apretado, sin acento de color propio */
+.lane-tasks{padding:12px 16px}
+.lane-head{display:flex;align-items:baseline;gap:10px;margin-bottom:12px}
+.eyebrow{font-size:11px;text-transform:uppercase;letter-spacing:.12em;
+color:var(--dim);font-weight:700}
+.lane-count{font-size:22px;color:var(--text);font-variant-numeric:tabular-nums}
+.lane-tasks .lane-count{font-size:16px}
+h3.lane-sub{margin:12px 0 6px;font-size:11px}
+.flatwrap{background:var(--panel);border:1px solid var(--line);
+border-radius:10px;padding:10px 14px;margin-top:20px}
+.flatwrap summary{font-size:13px;color:var(--text)}
 .stepper{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:14px 0;
-padding:10px;background:var(--panel);border:1px solid var(--line);
+padding:10px;background:var(--panel2);border:1px solid var(--line);
 border-radius:10px}
-.bar{flex:1;min-width:140px;height:8px;background:var(--panel2);
+.bar{flex:1;min-width:140px;height:8px;background:var(--panel);
 border-radius:99px;overflow:hidden}
-.bar i{display:block;height:100%;background:var(--green);transition:width .3s}
+.bar i{display:block;height:100%;background:var(--done);transition:width .3s}
 .phase{display:flex;align-items:center;gap:7px;padding:4px 12px;
-border-radius:99px;background:var(--panel2);font-size:13px}
-.phase .phnum{color:var(--dim);font-family:var(--mono);font-size:11px}
-.ph-run{outline:1px solid var(--green)}.ph-done{outline:1px solid var(--blue)}
-.ph-part{outline:1px dashed var(--blue)}
+border-radius:99px;background:var(--panel);font-size:13px}
+.phase .phnum{color:var(--dim);font-family:var(--mono);font-size:11px;
+font-variant-numeric:tabular-nums}
+.ph-run{outline:1px solid var(--live)}.ph-done{outline:1px solid var(--done)}
+.ph-part{outline:1px dashed var(--done)}
 .arrow{color:var(--dim)}
 .arow{display:flex;flex-direction:column;gap:3px;padding:8px 12px;margin:4px 0;
 background:var(--panel);border:1px solid var(--line);border-radius:8px;
 color:var(--text);font-size:13px}
-.arow:hover{border-color:var(--blue);text-decoration:none}
+.arow:hover{border-color:var(--live);text-decoration:none}
 .aline{display:flex;align-items:center;gap:10px;min-width:0}
 .arow .aid{color:var(--dim)}.arow .grow{flex:1;min-width:0;overflow:hidden;
 text-overflow:ellipsis;white-space:nowrap}
 .aprompt{color:var(--dim);font-size:12px;padding-left:19px;overflow:hidden;
 text-overflow:ellipsis;white-space:nowrap}
 .badge{background:var(--panel2);border-radius:5px;padding:0 7px;font-size:11px;
-color:var(--dim);font-family:var(--mono)}
+color:var(--dim);font-family:var(--mono);font-variant-numeric:tabular-nums}
 .logs li{color:var(--dim);font-size:13px}
 details{background:var(--panel);border:1px solid var(--line);border-radius:8px;
 padding:6px 10px;margin:6px 0}
@@ -886,30 +930,38 @@ padding:10px 0;border-bottom:1px solid var(--line);margin-bottom:10px}
 .events{display:flex;flex-direction:column;gap:2px}
 .ev{padding:5px 8px;border-radius:6px;font-size:13px}
 .ev .ts{color:var(--dim);font-family:var(--mono);font-size:11px;
-margin-right:8px}
+font-variant-numeric:tabular-nums;margin-right:8px}
 .ev .delta{color:var(--dim);font-size:10px;margin-right:8px}
-.ev-tool code.tool{color:var(--amber);font-family:var(--mono)}
+.ev-tool code.tool{color:var(--silent);font-family:var(--mono)}
 .ev-res{margin-left:22px}.ev-res details{margin:2px 0}
-.ev-text .bubble{background:var(--panel);border:1px solid var(--line);
-border-left:3px solid var(--blue);border-radius:8px;padding:8px 12px;
+.ev-text .bubble{background:var(--panel2);border:1px solid var(--line);
+border-left:3px solid var(--live);border-radius:8px;padding:8px 12px;
 margin:4px 0;white-space:pre-wrap;word-break:break-word}
 label.chk{display:flex;gap:5px;align-items:center;font-size:12px;
 color:var(--dim);margin-left:auto}
-.code{display:flex;background:var(--panel);border:1px solid var(--line);
+.code{display:flex;background:var(--panel2);border:1px solid var(--line);
 border-radius:8px;overflow:hidden;margin:10px 0}
 .code pre{margin:0;padding:10px 0;font-family:var(--mono);font-size:12px;
 line-height:1.55}
 .code .gutter{flex:none;padding:10px 10px 10px 12px;text-align:right;
-color:var(--dim);background:var(--panel2);user-select:none}
+color:var(--dim);background:var(--panel);user-select:none;
+font-variant-numeric:tabular-nums}
 .code .src{flex:1;min-width:0;padding:10px 14px;overflow-x:auto;
 white-space:pre;color:var(--text)}
 .c-com{color:var(--dim);font-style:italic}
-.c-str{color:var(--green)}
-.c-num{color:var(--amber)}
-.c-kw{color:var(--blue)}
-.c-dsl{color:var(--purple);font-weight:600}
+.c-str{color:var(--done)}
+.c-num{color:var(--silent)}
+.c-kw{color:var(--live)}
+.c-dsl{color:#b98cf0;font-weight:600}
 .empty{background:var(--panel);border:1px solid var(--line);border-radius:10px;
 padding:18px;color:var(--dim)}
+@media (max-width:720px){
+main{padding:12px}
+.ribbon{flex-direction:column;align-items:flex-start}
+.ribbon-counters{margin-left:0}
+.lane{padding:12px}
+}
+@media (prefers-reduced-motion: reduce){*{animation:none!important}}
 </style></head><body>
 <header><a class="logo" href="#/">⚙ bg-web</a>
 <span class="crumb" id="crumb"></span></header>
@@ -937,6 +989,9 @@ const ago=s=>s==null?"—":(s<90?s+"s":Math.floor(s/60)+"m"+
 const dotOf=st=>st==="running"?"dot-run":(st==="completed"?"dot-ok":
  (["aborted","failed","cancelled","error","killed"].includes(st)?
   "dot-err":"dot-dim"));
+// una tabla ancha (comando de tarea, nombre largo…) scrollea en SU wrapper,
+// nunca en el body -- piso de accesibilidad/responsive del rediseño.
+const tblWrap=h=>'<div class="tbl-wrap">'+h+'</div>';
 // --- resaltado de sintaxis a mano (sin librerías) -------------------------
 // Se escapa PRIMERO y se resalta sobre el texto ya escapado: por eso aquí NO
 // se tocan las comillas (si " fuese &quot; el lexer de strings no las vería).
@@ -982,6 +1037,14 @@ async function tick(){clearTimeout(timer);const r=route();let data,body;
  if(keepPolling)timer=setTimeout(tick,POLL)}
 addEventListener("hashchange",()=>{lastBody=null;scrollTo(0,0);tick()});
 document.addEventListener("click",e=>{
+ const tr=e.target.closest("tr[data-run],tr[data-task]");
+ if(!tr)return;
+ location.hash=tr.dataset.run?"#/run/"+tr.dataset.run:
+  "#/task/"+tr.dataset.task});
+// piso de accesibilidad: las filas navegables son focuseables (tabindex=0 en
+// su markup) -- Enter las activa igual que un click, mismo destino
+document.addEventListener("keydown",e=>{
+ if(e.key!=="Enter")return;
  const tr=e.target.closest("tr[data-run],tr[data-task]");
  if(!tr)return;
  location.hash=tr.dataset.run?"#/run/"+tr.dataset.run:
@@ -1050,7 +1113,7 @@ const TASK_STATE_LABEL={running:"▶ en curso",done:"✅ terminada",
  failed:"✖ fallida"};
 const taskStateLabel=s=>TASK_STATE_LABEL[s]||s||"—";
 const taskDotOf=st=>st==="running"?"dot-run pulse":
- st==="done"?"dot-run":st==="failed"?"dot-err":"dot-dim";
+ st==="done"?"dot-ok":st==="failed"?"dot-err":"dot-dim";
 function vDash(d){
  // manda el título; el uid baja a dato menor. En vivo puede no haber título
  // (sin .js persistido): entonces el uid ES el título, en mono y marcado.
@@ -1073,10 +1136,11 @@ function vDash(d){
   a.phases.map(t=>'<span>'+esc(t)+'</span>').join("")+'</div>':
   '<div class="phasechips"><span>sin fases declaradas</span></div>')+
   '</a>').join("");
+ // tabindex: piso de accesibilidad -- fila navegable, foco de teclado
  const rows=d.history.map(h=>'<tr data-run="'+esc(h.runId)+
   '" data-status="'+esc(h.status||"?")+'" data-hay="'+
   esc(((h.hasName?h.name:"")+" "+h.runId).toLowerCase())+
-  '"><td><span class="dot '+dotOf(h.status)+'"></span> '+
+  '" tabindex="0"><td><span class="dot '+dotOf(h.status)+'"></span> '+
   esc(h.status)+'</td><td title="'+esc(h.hasName?h.name:h.runId)+'">'+
   (h.hasName?esc(h.name):'<span class="mono">'+esc(h.runId)+
    '</span> <span class="tag" title="'+esc(NO_NAME)+'">sin nombre</span>')+
@@ -1104,7 +1168,9 @@ function vDash(d){
   (s.lastActivityS!=null?'última actividad hace '+ago(s.lastActivityS):
    'sin actividad legible')+'</div></a>').join("");
  // Vista plana: un agente por fila, cruzando runs de Workflow y sesiones de
- // subagentes puros — mismo censo que --agents del CLI, en tabla.
+ // subagentes puros — mismo censo que --agents del CLI, en tabla. Vive
+ // FUERA de los tres carriles a propósito: es una vista cruzada, no una
+ // cuarta fuente, así que baja a un <details> plegado por defecto.
  const flatRows=(d.flatAgents||[]).map(e=>{
   const tail=e.role||e.promptPreview||"";
   return '<tr><td>'+(e.kind==="workflow"?"▶ workflow":"🧩 subagent")+
@@ -1114,46 +1180,93 @@ function vDash(d){
   '</td><td class="num">'+(e.toolCalls??"?")+'</td><td class="dim" title="'+
   esc(tail)+'">'+esc(tail)+'</td><td class="dim">'+
   (e.lastActivityS!=null?ago(e.lastActivityS):"—")+'</td></tr>'}).join("");
- // Tareas BACKGROUND (Bash run_in_background=true): TODO estado, no sólo las
- // 'running' -- a diferencia de la ventana viva del CLI, el dashboard tiene
- // su propio histórico aquí mismo, sin un modo aparte.
- const taskRows=(d.tasks||[]).map(t=>'<tr data-task="'+esc(t.taskid)+
-  '"><td><span class="dot '+taskDotOf(t.state)+'"></span> '+
+ // Tareas BACKGROUND (Bash run_in_background=true): fuente SECUNDARIA a
+ // propósito -- no son agentes, "saber que están activas, ya". Filas densas
+ // (sin cards), partidas aquí en curso/reciente; el array 'tasks' ya llega
+ // acotado del servidor (tope + gate de hoy), ambas listas se pintan enteras.
+ const taskRow=t=>'<tr data-task="'+esc(t.taskid)+'" tabindex="0"><td>'+
+  '<span class="dot '+taskDotOf(t.state)+'"></span> '+
   esc(taskStateLabel(t.state))+'</td><td class="mono">'+esc(t.taskid)+
   '</td><td class="dim" title="'+esc(t.command||"—")+'">'+
   esc(t.command||"—")+'</td><td class="num">'+
   (t.exit==null?"—":t.exit)+'</td><td class="dim">'+
   (t.lastActivityS!=null?ago(t.lastActivityS):"—")+'</td><td class="num">'+
-  fmtB(t.sizeBytes)+'</td></tr>').join("");
- return '<h2>▶ Activos ('+d.active.length+')</h2>'+
+  fmtB(t.sizeBytes)+'</td></tr>';
+ const TASK_HEAD='<thead><tr><th>estado</th><th>taskid</th><th>comando</th>'+
+  '<th>exit</th><th>actividad</th><th>tamaño</th></tr></thead>';
+ const tasks=d.tasks||[];
+ const tasksRunning=tasks.filter(t=>t.state==="running");
+ const tasksRest=tasks.filter(t=>t.state!=="running");
+ // --- señal de "algo vivo AHORA", cruzando las tres fuentes -------------
+ // sólo cuenta lo que tiene reloj legible; null = no se puede afirmar edad
+ const liveAges=[];
+ d.active.forEach(a=>{if(a.lastActivityS!=null)liveAges.push(a.lastActivityS)});
+ (d.subagentSessions||[]).forEach(s=>{
+  if(s.lastActivityS!=null)liveAges.push(s.lastActivityS)});
+ tasksRunning.forEach(t=>{
+  if(t.lastActivityS!=null)liveAges.push(t.lastActivityS)});
+ const freshest=liveAges.length?Math.min(...liveAges):null;
+ const totalLive=d.active.length+(d.subagentSessions||[]).length+
+  tasksRunning.length;
+ const ribbon='<div class="ribbon">'+
+  (totalLive?'<span class="dot dot-run pulse"></span><strong class="mono">'+
+    totalLive+'</strong> vivos ahora':
+   '<span class="dot dot-dim"></span><span class="dim">Nada en curso</span>')+
+  (freshest!=null?'<span class="dim">última actividad hace '+
+   ago(freshest)+'</span>':"")+
+  '<span class="ribbon-counters">'+
+  '<span class="rc">Workflows<strong>'+d.active.length+'</strong></span>'+
+  '<span class="rc">Subagentes<strong>'+
+   (d.subagentSessions||[]).length+'</strong></span>'+
+  '<span class="rc">Tareas<strong>'+tasksRunning.length+'</strong></span>'+
+  '</span></div>';
+ // --- las tres fuentes, cada una en su carril, separadas de verdad ------
+ const wfLane='<section class="lane lane-workflows">'+
+  '<div class="lane-head"><span class="eyebrow">Workflows</span>'+
+  '<span class="lane-count mono">'+d.active.length+'</span></div>'+
   (d.active.length?'<div class="cards">'+act+'</div>':
-   '<p class="dim">ninguno ahora mismo</p>')+
-  '<h2>Subagentes ('+(d.subagentSessions||[]).length+')</h2>'+
-  ((d.subagentSessions||[]).length?'<div class="cards">'+subs+'</div>':
-   '<p class="dim">ninguna sesión de subagentes puros ahora mismo</p>')+
-  '<h2>Agentes (plano) ('+(d.flatAgents||[]).length+')</h2>'+
-  ((d.flatAgents||[]).length?
-   '<table><thead><tr><th>origen</th><th>unidad</th><th>agente</th>'+
-   '<th>tipo</th><th>estado</th><th>tok</th><th>calls</th><th>rol/tarea</th>'+
-   '<th>actividad</th></tr></thead><tbody>'+flatRows+'</tbody></table>':
-   '<p class="dim">sin agentes vivos</p>')+
-  '<h2>Tareas ('+(d.tasks||[]).length+')</h2>'+
-  ((d.tasks||[]).length?
-   '<table><thead><tr><th>estado</th><th>taskid</th><th>comando</th>'+
-   '<th>exit</th><th>actividad</th><th>tamaño</th></tr></thead><tbody>'+
-   taskRows+'</tbody></table>':
-   '<p class="dim">ninguna tarea background en disco ahora mismo</p>')+
-  '<h2>Histórico ('+d.history.length+')</h2>'+
+   '<p class="dim">ningún workflow activo ahora mismo</p>')+
+  '<h3 class="lane-sub">Reciente</h3>'+
   (d.history.length?'<div class="filters"><input id="hq" type="search" '+
    'placeholder="filtrar por nombre o uid…" value="'+esc(histQuery)+
    '"><select id="hs">'+opts+'</select>'+
    '<span class="dim" id="hcount"></span></div>'+
-   '<table><thead><tr><th>estado</th><th>nombre</th><th>run</th>'+
+   tblWrap('<table><thead><tr><th>estado</th><th>nombre</th><th>run</th>'+
    '<th>ag.</th><th>tok</th><th>duración</th>'+
-   '<th>inicio</th></tr></thead><tbody>'+rows+'</tbody></table>'+
+   '<th>inicio</th></tr></thead><tbody>'+rows+'</tbody></table>')+
    '<p class="dim" id="hempty" style="display:none">ningún run casa con '+
    'el filtro</p>':
-   '<p class="dim">sin runs en disco</p>')}
+   '<p class="dim">sin runs en disco</p>')+
+  '</section>';
+ const subLane='<section class="lane lane-subagents">'+
+  '<div class="lane-head"><span class="eyebrow">Subagentes</span>'+
+  '<span class="lane-count mono">'+(d.subagentSessions||[]).length+
+  '</span></div>'+
+  ((d.subagentSessions||[]).length?'<div class="cards">'+subs+'</div>':
+   '<p class="dim">ninguna sesión de subagentes puros ahora mismo</p>')+
+  '</section>';
+ // secundaria: sin cards, densa, en curso primero -- "saber que están, ya"
+ const taskLane='<section class="lane lane-tasks">'+
+  '<div class="lane-head"><span class="eyebrow">Tareas</span>'+
+  '<span class="lane-count mono">'+tasksRunning.length+'</span></div>'+
+  '<h3 class="lane-sub">▶ En curso</h3>'+
+  (tasksRunning.length?tblWrap('<table class="tbl-compact">'+TASK_HEAD+
+   '<tbody>'+tasksRunning.map(taskRow).join("")+'</tbody></table>'):
+   '<p class="dim">ninguna tarea en curso</p>')+
+  '<h3 class="lane-sub">Reciente</h3>'+
+  (tasksRest.length?tblWrap('<table class="tbl-compact">'+TASK_HEAD+
+   '<tbody>'+tasksRest.map(taskRow).join("")+'</tbody></table>'):
+   '<p class="dim">sin tareas recientes en disco</p>')+
+  '</section>';
+ const flatSection='<details class="flatwrap" data-id="flatagents">'+
+  '<summary>Agentes (plano) ('+(d.flatAgents||[]).length+
+  ') — vista cruzada de las tres fuentes</summary>'+
+  ((d.flatAgents||[]).length?tblWrap(
+   '<table><thead><tr><th>origen</th><th>unidad</th><th>agente</th>'+
+   '<th>tipo</th><th>estado</th><th>tok</th><th>calls</th><th>rol/tarea</th>'+
+   '<th>actividad</th></tr></thead><tbody>'+flatRows+'</tbody></table>'):
+   '<p class="dim">sin agentes vivos</p>')+'</details>';
+ return ribbon+wfLane+subLane+taskLane+flatSection}
 // sin fases declaradas el run se quedaba mudo: progreso por AGENTES
 function agentProgress(d){
  const tot=d.agents.length;if(!tot)return"";
@@ -1193,7 +1306,8 @@ function vRun(d){
    return '<a class="arow" href="#/run/'+esc(d.runId)+'/agent/'+
    esc(a.agentId)+'"><span class="aline"><span class="dot '+
    (a.bucket==="running"?"dot-run pulse":a.bucket==="done"?"dot-ok":
-    a.bucket==="error"?"dot-err":"dot-dim")+'"></span>'+
+    a.bucket==="error"?"dot-err":a.bucket==="silent"?"dot-silent":
+    "dot-dim")+'"></span>'+
    // sin label no repetimos el id: se pinta una vez y con más peso
    (a.label?'<span class="mono aid">'+esc(a.agentId)+'</span><strong>'+
     esc(a.label)+'</strong>':'<strong class="mono">'+esc(a.agentId)+
