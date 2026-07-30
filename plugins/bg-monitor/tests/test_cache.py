@@ -323,5 +323,37 @@ class TestIndexDoesNotReparseEveryTick(unittest.TestCase):
         self.assertEqual(b["events"][-1]["text"], "y otra cosa")
 
 
+class TestApiIndexDoesNotDoubleDiscoverSubagents(unittest.TestCase):
+    """api_index() calculaba discover_subagent_sessions() DOS veces por
+    tick: una vez directa (para 'subs') y otra vez dentro de
+    flat_agents(root, ...) (para 'flat'), que internamente vuelve a
+    descubrir. Se cuenta cuántas veces se llama a
+    ws.discover_subagent_sessions() durante UNA sola api_index(): debe ser
+    exactamente 1."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = fixtures.build_tree(self.tmp.name)
+        self.tmproot = tempfile.TemporaryDirectory()
+        self.real = ws.discover_subagent_sessions
+        self.calls = []
+
+        def counting(*a, **kw):
+            self.calls.append((a, kw))
+            return self.real(*a, **kw)
+
+        ws.discover_subagent_sessions = counting
+
+    def tearDown(self):
+        ws.discover_subagent_sessions = self.real
+        self.tmp.cleanup()
+        self.tmproot.cleanup()
+
+    def test_index_calls_it_exactly_once(self):
+        web.api_index(self.root, ws.ACTIVE_WINDOW_SEC,
+                      tmp_root=self.tmproot.name)
+        self.assertEqual(len(self.calls), 1)
+
+
 if __name__ == "__main__":
     unittest.main()

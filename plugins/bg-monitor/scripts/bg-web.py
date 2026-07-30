@@ -357,8 +357,21 @@ def api_index(root, window, silent_sec=ws.AGENT_SILENT_SEC, tmp_root=None,
     'tmp_root' (tarea 14) e 'history_limit' (tarea 17) siguen la MISMA
     regla: se resuelven una vez en main() (CLI > .claude/bg-monitor.local.md
     > autodetección/default) y viajan aquí ya resueltos — nunca se relee el
-    settings file por request."""
+    settings file por request.
+
+    ACOTADO además desde v0.4.x (tarea perf): 'active' y 'sessions' se
+    calculan UNA vez cada uno y se reutilizan para las tres secciones que
+    los necesitan ('act', 'subs' y 'flat') en vez de que cada sección
+    dispare su propio discover_active()/discover_subagent_sessions() —
+    antes, 'flat' llamaba a flat_agents(root, ...), que internamente
+    REPETÍA ambos discovery ya hechos arriba, así que el censo de
+    subagentes puros (el más caro: summariza transcripts) se pagaba DOS
+    veces por tick. ws.flat_agents_from(active, sessions) hace el mismo
+    transform que ws.flat_agents() pero sobre listas ya calculadas, sin
+    tocar disco otra vez."""
     active = ws.discover_active(root, window, silent_sec=silent_sec)
+    sessions = ws.discover_subagent_sessions(root, window,
+                                             silent_sec=silent_sec)
     active_ids = set()
     act = []
     now = time.time()
@@ -392,11 +405,9 @@ def api_index(root, window, silent_sec=ws.AGENT_SILENT_SEC, tmp_root=None,
                      "durationMs": j.get("durationMs"),
                      "startTime": j.get("startTime"),
                      "totalTokens": j.get("totalTokens")})
-    subs = [_session_index_card(s, now)
-            for s in ws.discover_subagent_sessions(root, window,
-                                                    silent_sec=silent_sec)]
+    subs = [_session_index_card(s, now) for s in sessions]
     flat = [ws.flat_agent_to_dict(e, now)
-            for e in ws.flat_agents(root, window, silent_sec=silent_sec)]
+            for e in ws.flat_agents_from(active, sessions)]
     tasks = [ws.bg_task_to_dict(t, now)
              for t in ws.discover_bg_tasks(tmp_root=tmp_root,
                                            projects_root=root,

@@ -326,6 +326,123 @@ class TestSubagentOrderByTimestamp(unittest.TestCase):
                           ["aid-a", "aid-b", "aid-c", "aid-y", "aid-z"])
 
 
+def _perf_transcript(aid):
+    ts = "2026-07-23T10:00:00.000Z"
+    return fixtures.jl(
+        {"type": "user", "agentId": aid,
+         "message": {"role": "user", "content": "Busca " + aid},
+         "timestamp": ts},
+        {"type": "assistant", "agentId": aid,
+         "message": {"usage": {"output_tokens": 10},
+                     "content": [{"type": "text", "text": "hecho"}]},
+         "timestamp": ts})
+
+
+class TestSubagentSessionsMtimePrefilter(unittest.TestCase):
+    """discover_subagent_sessions() salta el summarize CARO de una sesión
+    que el pre-filtro de mtime (sólo os.stat, sin abrir ni parsear el
+    transcript) ya puede ver vieja -- mismo criterio que el gate de
+    actividad de más abajo, sólo que aplicado ANTES de pagar la lectura.
+
+    Árbol propio (no fixtures.build_tree(), que escribe todo con el mismo
+    reloj): dos sesiones de subagentes puros bajo el mismo cwd, una viva
+    (mtime recién escrito) y otra vieja (envejecida más allá de la ventana
+    con fixtures.age_files())."""
+
+    CWD = "-home-user-proj-perf"
+    WINDOW = 300  # ventana pequeña para no depender de ACTIVE_WINDOW_SEC
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = self.tmp.name
+        self.live_dir = os.path.join(self.root, self.CWD, "sess-live",
+                                     "subagents")
+        self.stale_dir = os.path.join(self.root, self.CWD, "sess-stale",
+                                      "subagents")
+        self.stale_paths = []
+        for session_dir, prefix in ((self.live_dir, "live"),
+                                     (self.stale_dir, "stale")):
+            for i in (1, 2):
+                aid = "%s-%d" % (prefix, i)
+                tpath = os.path.join(session_dir, "agent-%s.jsonl" % aid)
+                fixtures._w(tpath, _perf_transcript(aid))
+                fixtures._wj(os.path.join(session_dir,
+                                          "agent-%s.meta.json" % aid),
+                             {"agentType": "general-purpose",
+                              "description": aid, "toolUseId": "tu-" + aid,
+                              "spawnDepth": 0})
+                if prefix == "stale":
+                    self.stale_paths.append(tpath)
+        # sesiones padre vacías (sin tool_results): no afecta a este test
+        fixtures._w(os.path.join(self.root, self.CWD, "sess-live.jsonl"), "")
+        fixtures._w(os.path.join(self.root, self.CWD, "sess-stale.jsonl"), "")
+        # la sesión "stale" queda fuera de la ventana de 300 s
+        fixtures.age_files(self.WINDOW + 3600,
+                           *[os.path.join(self.stale_dir, n)
+                             for n in os.listdir(self.stale_dir)])
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _sessions_here(self, sessions):
+        return [s for s in sessions if s["cwd"] == self.CWD]
+
+    def test_unbounded_window_sees_both_sessions(self):
+        # con una ventana enorme el pre-filtro nunca dispara: ambas sesiones
+        # deben seguir ahí -- confirma que la fixture está bien construida.
+        sessions = ws.discover_subagent_sessions(self.root, window_sec=10**9)
+        ids = {s["session"] for s in self._sessions_here(sessions)}
+        self.assertEqual(ids, {"sess-live", "sess-stale"})
+
+    def test_real_window_drops_only_the_stale_session(self):
+        sessions = ws.discover_subagent_sessions(self.root,
+                                                  window_sec=self.WINDOW)
+        ids = {s["session"] for s in self._sessions_here(sessions)}
+        self.assertEqual(ids, {"sess-live"})
+
+    def test_live_session_model_is_identical_with_or_without_the_prefilter(self):
+        # MISMO resultado tanto si el pre-filtro pudo aplicarse (ventana real,
+        # la sesión stale existe al lado) como si nunca dispara (ventana
+        # gigante): la sesión viva no cambia de forma. Esto es la prueba de
+        # que el pre-filtro es un early-out, no un cambio de comportamiento.
+        unbounded = ws.discover_subagent_sessions(self.root, window_sec=10**9)
+        bounded = ws.discover_subagent_sessions(self.root,
+                                                 window_sec=self.WINDOW)
+        live_unbounded = next(s for s in unbounded if s["session"] == "sess-live")
+        live_bounded = next(s for s in bounded if s["session"] == "sess-live")
+        self.assertEqual(live_unbounded["agents"], live_bounded["agents"])
+        self.assertEqual(live_unbounded["running"], live_bounded["running"])
+        self.assertEqual(live_unbounded["done"], live_bounded["done"])
+        self.assertEqual(live_unbounded["activity"], live_bounded["activity"])
+
+    def test_stale_session_transcripts_are_never_summarized(self):
+        # el punto del pre-filtro: ni un solo agent-*.jsonl de la sesión
+        # vieja llega a summarize_agent_transcript() -- se descarta por
+        # mtime ANTES del parse caro.
+        real = ws.summarize_agent_transcript
+        calls = []
+
+        def counting(path, full=False):
+            calls.append(path)
+            return real(path, full)
+
+        ws.summarize_agent_transcript = counting
+        try:
+            ws.discover_subagent_sessions(self.root, window_sec=self.WINDOW)
+        finally:
+            ws.summarize_agent_transcript = real
+
+        for p in self.stale_paths:
+            self.assertNotIn(p, calls,
+                             "%r se summarizó pese a estar fuera de la "
+                             "ventana (pre-filtro de mtime roto)" % p)
+        # y la sesión viva sí se sigue leyendo -- si esto fallara también,
+        # el test de arriba estaría "pasando" por casualidad (0 llamadas
+        # en total, no sólo 0 para la stale)
+        self.assertTrue(calls, "ninguna sesión se summarizó -- la viva "
+                                "también debería haberlo sido")
+
+
 class TestFlatAgents(SubagentTreeCase):
     """flat_agents(): unión de discover_active() (workflows vivos) y
     discover_subagent_sessions() (subagentes puros) en una lista PLANA, cada
@@ -419,6 +536,41 @@ class TestFlatAgents(SubagentTreeCase):
         flat = ws.flat_agents(self.root)
         by_id = {e["agentId"]: e for e in flat if e["kind"] == "subagent"}
         self.assertEqual(by_id[fixtures.SUB_DONE_AGENT]["state"], "done")
+
+
+class TestFlatAgentsFrom(SubagentTreeCase):
+    """flat_agents_from(active_models, sessions) -- el mismo transform que
+    flat_agents(root, ...) pero tomando las dos listas ya descubiertas, sin
+    volver a tocar disco. Existe para que api_index() reutilice
+    discover_active()/discover_subagent_sessions() en vez de dejar que
+    flat_agents() los recalcule por dentro (pagando el censo de subagentes
+    puros DOS veces por tick del dashboard)."""
+
+    def test_same_output_as_flat_agents_end_to_end(self):
+        active = ws.discover_active(self.root)
+        sessions = ws.discover_subagent_sessions(self.root)
+        via_from = ws.flat_agents_from(active, sessions)
+        via_root = ws.flat_agents(self.root)
+        self.assertEqual(via_from, via_root)
+
+    def test_flat_agents_delegates_to_flat_agents_from_not_a_second_impl(self):
+        # si alguien reintroduce una copia del transform dentro de
+        # flat_agents(), este test detecta la divergencia sin depender del
+        # árbol: discover_subagent_sessions() nunca se llama DOS veces desde
+        # dentro de un único flat_agents(root, ...).
+        real = ws.discover_subagent_sessions
+        calls = []
+
+        def counting(*a, **kw):
+            calls.append((a, kw))
+            return real(*a, **kw)
+
+        ws.discover_subagent_sessions = counting
+        try:
+            ws.flat_agents(self.root)
+        finally:
+            ws.discover_subagent_sessions = real
+        self.assertEqual(len(calls), 1)
 
 
 if __name__ == "__main__":

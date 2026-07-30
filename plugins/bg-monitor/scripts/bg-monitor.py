@@ -1012,6 +1012,35 @@ def discover_subagent_sessions(root, window_sec=ACTIVE_WINDOW_SEC,
         if not aids:
             continue
 
+        # Pre-filtro BARATO ANTES de cualquier lectura cara de esta sesión
+        # -- ni el summarize de transcripts, ni siquiera session_tool_results()
+        # (que en el árbol real puede leer DECENAS de MB: es el .jsonl de la
+        # SESIÓN PADRE entera, no de los subagentes). El mismo scandir+stat
+        # que más abajo alimenta 'activity' (_fs_activity, sólo os.stat, sin
+        # abrir ni parsear ningún transcript), calculado AQUÍ para poder
+        # saltarse por completo esta sesión si ya se ve vieja.
+        # No cambia el resultado: 'activity' (más abajo) es max(fs_activity,
+        # det['end_ts'] de cada agente, ambos con el mismo tope de
+        # reloj-futuro), y un registro dentro de un .jsonl no puede llevar
+        # timestamp posterior a la última escritura del PROPIO fichero que lo
+        # contiene -- por construcción, el proceso que lo escribe genera el
+        # timestamp y acto seguido escribe el byte, nunca al revés. O sea
+        # fs_activity ya acota por arriba a la 'activity' final:
+        # 'now - fs_activity > window_sec' implica 'now - activity >
+        # window_sec', que es EXACTAMENTE el gate de más abajo (siempre se
+        # mantiene como autoridad, sin tocar). Sólo evita las lecturas caras
+        # de sesiones que ese gate iba a descartar de todos modos -- el
+        # done_map/metas/session_tool_results de una sesión descartada aquí
+        # no le hacía falta a nadie: el modelo entero de esa sesión se tira.
+        # 'not fs_activity' (0.0: nada legible, scandir falló o no hay
+        # ficheros) NO se trata aquí como "vieja" -- eso sería inventar un
+        # dato que no se tiene -- se deja pasar y que decida el gate de abajo
+        # con la 'activity' completa (incluye det['end_ts'], que no depende
+        # de este stat).
+        fs_activity = _fs_activity(sub_dir, now)
+        if fs_activity and now - fs_activity > window_sec:
+            continue
+
         metas = {}
         for aid in aids:
             meta_path = os.path.join(sub_dir, "agent-%s.meta.json" % aid)
@@ -1059,7 +1088,9 @@ def discover_subagent_sessions(root, window_sec=ACTIVE_WINDOW_SEC,
             elif state == "running":
                 running.append(aid)
 
-        fs_activity = _fs_activity(sub_dir, now)
+        # 'fs_activity' ya se calculó arriba, para el pre-filtro -- este
+        # gate sigue siendo la AUTORIDAD (nunca se retira): es el único que
+        # ve 'activity' completa, con det['end_ts'] incluido.
         activity = _live_activity(0, fs_activity, details, now)
         if not activity or now - activity > window_sec:
             continue  # nada escrito en la ventana: la sesión no está "activa"
@@ -1140,6 +1171,31 @@ def _flatten_unit(m, kind, unit_id, unit_kind):
     return out
 
 
+def flat_agents_from(active_models, sessions, now=None):
+    """Lista PLANA de agentes a partir de resultados YA DISCOVERED — el mismo
+    transform que flat_agents() hace sobre discover_active()/
+    discover_subagent_sessions(), pero tomando esas dos listas como
+    argumento en vez de recalcularlas. Cero disco, cero re-discovery: existe
+    para que un caller que YA llamó discover_active()/
+    discover_subagent_sessions() (típicamente api_index(), que también los
+    necesita para sus propias secciones 'active'/'subagentSessions') no
+    pague esa lectura una segunda vez sólo para construir la vista plana.
+
+    'now' no se usa para nada propio (la actividad sale de live_activity_of()
+    sobre los modelos ya calculados, no de un reloj nuevo); se acepta por
+    simetría con el resto de funciones *_to_dict/*_from de este módulo y por
+    si un futuro campo lo necesitase — hoy es un no-op documentado, no
+    dead code accidental.
+    """
+    out = []
+    for m in active_models:
+        out.extend(_flatten_unit(m, "workflow", m.get("runId"), "run"))
+    for s in sessions:
+        out.extend(_flatten_unit(s, "subagent", s.get("session"), "session"))
+    out.sort(key=lambda e: (-live_activity_of(e), str(e.get("agentId"))))
+    return out
+
+
 def flat_agents(root, window_sec=ACTIVE_WINDOW_SEC,
                 silent_sec=AGENT_SILENT_SEC):
     """Lista PLANA de agentes cruzando AMBAS fuentes vivas: los runs de
@@ -1160,14 +1216,17 @@ def flat_agents(root, window_sec=ACTIVE_WINDOW_SEC,
     unidad en este modelo. Desempate por agentId: dos agentes de la misma
     unidad comparten la misma actividad, y sin un desempate determinista el
     orden entre ellos cambiaría de una llamada a otra.
+
+    Punto de entrada del CLI: SIEMPRE re-descubre (discover_active() +
+    discover_subagent_sessions()), a diferencia de flat_agents_from(), que
+    toma esas dos listas ya calculadas. Es la ÚNICA implementación del
+    transform -- este wrapper delega en flat_agents_from() en vez de
+    duplicarlo.
     """
-    out = []
-    for m in discover_active(root, window_sec, silent_sec=silent_sec):
-        out.extend(_flatten_unit(m, "workflow", m.get("runId"), "run"))
-    for s in discover_subagent_sessions(root, window_sec, silent_sec=silent_sec):
-        out.extend(_flatten_unit(s, "subagent", s.get("session"), "session"))
-    out.sort(key=lambda e: (-live_activity_of(e), str(e.get("agentId"))))
-    return out
+    active = discover_active(root, window_sec, silent_sec=silent_sec)
+    sessions = discover_subagent_sessions(root, window_sec,
+                                          silent_sec=silent_sec)
+    return flat_agents_from(active, sessions)
 
 
 def flat_items(root, tmp_root=None, projects_root=None,
