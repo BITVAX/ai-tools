@@ -322,7 +322,8 @@ def _session_index_card(s, now):
 
 
 def api_index(root, window, silent_sec=ws.AGENT_SILENT_SEC, tmp_root=None,
-             history_limit=ws.DEFAULT_HISTORY_LIMIT):
+             history_limit=ws.DEFAULT_HISTORY_LIMIT,
+             running_sec=ws.TASK_RUNNING_SEC):
     """Runs activos (journal vivo) + histórico (journal final), sin duplicar:
     si un runId está vivo, gana el vivo y no aparece en history. Además, las
     dos fuentes de agentes VIVOS que no son un run de Workflow: las sesiones
@@ -354,10 +355,11 @@ def api_index(root, window, silent_sec=ws.AGENT_SILENT_SEC, tmp_root=None,
     llamada — el dashboard sondea esto cada 2 s, así que "resuelto una vez"
     tiene que decir "una vez por arranque del servidor", no "una vez por
     tick": un servidor vivo no relee el fichero de settings a media marcha.
-    'tmp_root' (tarea 14) e 'history_limit' (tarea 17) siguen la MISMA
-    regla: se resuelven una vez en main() (CLI > .claude/bg-monitor.local.md
-    > autodetección/default) y viajan aquí ya resueltos — nunca se relee el
-    settings file por request.
+    'tmp_root' (tarea 14), 'history_limit' (tarea 17) y 'running_sec'
+    (tarea 18/v0.4.x, umbral running/ended de una tarea SIN notificación —
+    ver ws._bg_task_state()) siguen la MISMA regla: se resuelven una vez en
+    main() (CLI > .claude/bg-monitor.local.md > autodetección/default) y
+    viajan aquí ya resueltos — nunca se relee el settings file por request.
 
     ACOTADO además desde v0.4.x (tarea perf): 'active' y 'sessions' se
     calculan UNA vez cada uno y se reutilizan para las tres secciones que
@@ -413,7 +415,8 @@ def api_index(root, window, silent_sec=ws.AGENT_SILENT_SEC, tmp_root=None,
                                            projects_root=root,
                                            window_sec=window, now=now,
                                            since=ws._midnight_today(now),
-                                           limit=history_limit)]
+                                           limit=history_limit,
+                                           running_sec=running_sec)]
     return {"active": act, "history": hist,
             "subagentSessions": subs, "flatAgents": flat, "tasks": tasks}
 
@@ -738,7 +741,8 @@ def api_script(root, window, run_id, silent_sec=ws.AGENT_SILENT_SEC):
     return out
 
 
-def api_task(root, tmp_root, window, taskid, full=False):
+def api_task(root, tmp_root, window, taskid, full=False,
+            running_sec=ws.TASK_RUNNING_SEC):
     """Payload de UNA tarea BACKGROUND, o None si 'taskid' no está en disco
     (el handler lo traduce a 404 — igual que un runId desconocido en
     /api/run/<id>: aquí sí hay un id genuinamente inexistente que distinguir,
@@ -773,7 +777,7 @@ def api_task(root, tmp_root, window, taskid, full=False):
     """
     now = time.time()
     hits = ws.find_bg_tasks(taskid, tmp_root=tmp_root, projects_root=root,
-                            now=now)
+                            now=now, running_sec=running_sec)
     t = next((x for x in hits if x.get("taskid") == taskid), None)
     if t is None:
         return None
@@ -1105,12 +1109,15 @@ const NO_SCRIPT="este run no conservó su script: no hay ningún .js suyo en "+
 const SILENT_HINT="tiene transcript en disco pero no escribe desde entonces "+
  "y su run no ha registrado su 'result': puede seguir dentro de una tool "+
  "larga o haber terminado sin que nadie lo apuntase";
-// Tareas BACKGROUND (Bash run_in_background=true): TRES estados, mismo
+// Tareas BACKGROUND (Bash run_in_background=true): CUATRO estados, mismo
 // vocabulario que _bg_task_state_label() del inspector. 'running' es el
 // único con pulso -- 'done'/'failed' ya no van a cambiar, así que su punto es
-// sólido (verde/rojo), sin animación.
+// sólido (verde/rojo), sin animación. 'ended' (tarea 18/v0.4.x): sin
+// notificación Y sin escritura reciente -- terminó o se abandonó, no
+// sabemos cómo (nunca leemos el .output en el censo) -- punto DIM, ni
+// pulso ni color de éxito/fallo, exactamente como "no sé".
 const TASK_STATE_LABEL={running:"▶ en curso",done:"✅ terminada",
- failed:"✖ fallida"};
+ failed:"✖ fallida",ended:"◌ finalizada"};
 const taskStateLabel=s=>TASK_STATE_LABEL[s]||s||"—";
 const taskDotOf=st=>st==="running"?"dot-run pulse":
  st==="done"?"dot-ok":st==="failed"?"dot-err":"dot-dim";
@@ -1448,6 +1455,10 @@ class ApiHandler(BaseHTTPRequestHandler):
     # .claude/bg-monitor.local.md y horneado vía make_server(), nunca releído
     # por request.
     history_limit = ws.DEFAULT_HISTORY_LIMIT
+    # Umbral running/ended de una tarea SIN notificación (tarea 18/v0.4.x,
+    # ver ws._bg_task_state()) -- MISMA regla que history_limit: resuelto UNA
+    # vez en main() y horneado vía make_server(), nunca releído por request.
+    running_sec = ws.TASK_RUNNING_SEC
     server_version = "bg-web/" + VERSION
 
     def log_message(self, fmt, *args):  # sin ruido en stdout
@@ -1537,11 +1548,13 @@ class ApiHandler(BaseHTTPRequestHandler):
             return self._json(api_index(self.root, self.window,
                                         silent_sec=self.silent_sec,
                                         tmp_root=self.tmp_root,
-                                        history_limit=self.history_limit))
+                                        history_limit=self.history_limit,
+                                        running_sec=self.running_sec))
         m = re.match(r"^/api/task/([^/]+)$", path)
         if m:
             payload = api_task(self.root, self.tmp_root, self.window,
-                               m.group(1), full)
+                               m.group(1), full,
+                               running_sec=self.running_sec)
             if payload is None:
                 return self._json({"error": "tarea desconocida"}, 404)
             return self._json(payload)
@@ -1602,10 +1615,12 @@ def _health(port):
 
 def make_server(root, port=DEFAULT_PORT, window=ws.ACTIVE_WINDOW_SEC,
                silent_sec=ws.AGENT_SILENT_SEC, tmp_root=None,
-               history_limit=ws.DEFAULT_HISTORY_LIMIT):
+               history_limit=ws.DEFAULT_HISTORY_LIMIT,
+               running_sec=ws.TASK_RUNNING_SEC):
     handler = type("Handler", (ApiHandler,),
                    {"root": root, "window": window, "silent_sec": silent_sec,
-                    "tmp_root": tmp_root, "history_limit": history_limit})
+                    "tmp_root": tmp_root, "history_limit": history_limit,
+                    "running_sec": running_sec})
     return ThreadingHTTPServer(("127.0.0.1", port), handler)
 
 
@@ -1667,6 +1682,11 @@ def main():
     # history_limit -- un cambio en el fichero exige reiniciar el servidor,
     # igual que el resto de settings de esta sección.
     history_limit = settings["history_limit"]
+    # 'task_running_sec' (tarea 18/v0.4.x): MISMO patrón que 'history_limit'
+    # -- umbral running/ended de una tarea SIN notificación (ver
+    # ws._bg_task_state()), sin flag de CLI propio, resuelto una vez y
+    # horneado en el handler vía make_server()/ApiHandler.running_sec.
+    task_running_sec = settings["task_running_sec"]
 
     url = "http://127.0.0.1:%d" % args.port
 
@@ -1722,7 +1742,7 @@ def main():
         sys.exit(1)
 
     srv = make_server(args.root, args.port, args.active_window, silent_sec,
-                      args.tmp_root, history_limit)
+                      args.tmp_root, history_limit, task_running_sec)
     print("bg-web escuchando en %s" % url)
     try:
         srv.serve_forever()

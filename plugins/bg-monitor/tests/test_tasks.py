@@ -230,6 +230,107 @@ class TestDiscoverBgTasksFixtures(TaskDiscoveryCase):
                                fixtures.TASK_RUNNING_ID})
 
 
+# --- tarea 18/v0.4.x: 'ended' -- regresión del bug real ("16 de 30 tareas
+# del dashboard en curso, .output sin tocar desde 1500-14000s") -------------
+class TestBgTaskEndedState(TaskDiscoveryCase):
+    """Una tarea SIN <task-notification> ya NO es 'running' incondicional:
+    sólo lo es mientras su .output tiene actividad RECIENTE (<= running_sec,
+    el mismo reloj que live_activity_of()/live_activity_age_s()). Por encima
+    del umbral (o sin notificación Y sin reloj legible) es 'ended' -- terminó
+    o se abandonó, no sabemos cómo (discover_bg_tasks() no lee el CONTENIDO
+    del .output, sólo lo statea)."""
+
+    def test_fresh_no_notification_is_running(self):
+        task_id = "tfresh01"
+        path = fixtures.task_output_path(self.tmproot.name, task_id,
+                                         session="sess-freshtask")
+        fixtures._w(path, "todavia corriendo\n")
+        t = self.by_id(
+            ws.discover_bg_tasks(tmp_root=self.tmproot.name,
+                                 projects_root=self.root),
+            task_id)
+        self.assertIsNone(t["command"])
+        self.assertEqual(t["state"], "running")
+
+    def test_stale_no_notification_is_ended(self):
+        # LA regresión del bug real: mismo escenario de arriba, pero el
+        # .output lleva más del running_sec de FÁBRICA sin escribirse --
+        # exactamente lo medido en el árbol real del usuario (1500-14000s).
+        task_id = "tstale01"
+        path = fixtures.task_output_path(self.tmproot.name, task_id,
+                                         session="sess-staletask")
+        fixtures._w(path, "terminó hace rato, nadie lo dijo\n")
+        fixtures.age_files(ws.TASK_RUNNING_SEC + 60, path)
+        t = self.by_id(
+            ws.discover_bg_tasks(tmp_root=self.tmproot.name,
+                                 projects_root=self.root),
+            task_id)
+        self.assertIsNone(t["command"])
+        self.assertEqual(t["state"], "ended")
+
+    def test_boundary_respects_explicit_running_sec(self):
+        # MISMO fichero en disco (50s de antigüedad), sólo cambia el
+        # running_sec que se le pasa a discover_bg_tasks() -- la prueba de
+        # que el parámetro viaja de verdad hasta _bg_task_state(), no sólo
+        # hasta la firma.
+        task_id = "tbound01"
+        path = fixtures.task_output_path(self.tmproot.name, task_id,
+                                         session="sess-boundtask")
+        fixtures._w(path, "boundary\n")
+        fixtures.age_files(50, path)
+        running = self.by_id(
+            ws.discover_bg_tasks(tmp_root=self.tmproot.name,
+                                 projects_root=self.root, running_sec=100),
+            task_id)
+        self.assertEqual(running["state"], "running")
+        ended = self.by_id(
+            ws.discover_bg_tasks(tmp_root=self.tmproot.name,
+                                 projects_root=self.root, running_sec=10),
+            task_id)
+        self.assertEqual(ended["state"], "ended")
+
+    def test_notification_wins_over_stale_mtime(self):
+        # 'done'/'failed' con notificación NUNCA se reclasifican por edad --
+        # running_sec sólo entra en juego cuando NO hay notificación.
+        done_path = fixtures.task_output_path(self.tmproot.name,
+                                              fixtures.TASK_DONE_ID)
+        fixtures.age_files(ws.TASK_RUNNING_SEC + 500, done_path)
+        failed_path = fixtures.task_output_path(self.tmproot.name,
+                                                 fixtures.TASK_FAILED_ID)
+        fixtures.age_files(ws.TASK_RUNNING_SEC + 500, failed_path)
+        tasks = ws.discover_bg_tasks(tmp_root=self.tmproot.name,
+                                     projects_root=self.root)
+        self.assertEqual(self.by_id(tasks, fixtures.TASK_DONE_ID)["state"],
+                         "done")
+        self.assertEqual(self.by_id(tasks, fixtures.TASK_FAILED_ID)["state"],
+                         "failed")
+
+    def test_ended_task_never_returned_by_live_bg_tasks(self):
+        task_id = "tstaleliv1"
+        path = fixtures.task_output_path(self.tmproot.name, task_id,
+                                         session="sess-staleliv")
+        fixtures._w(path, "abandonada\n")
+        fixtures.age_files(ws.TASK_RUNNING_SEC + 60, path)
+        tasks = ws.discover_bg_tasks(tmp_root=self.tmproot.name,
+                                     projects_root=self.root)
+        live = ws.live_bg_tasks(tasks)
+        self.assertNotIn(task_id, {t["taskid"] for t in live})
+
+    def test_find_bg_tasks_honours_running_sec_too(self):
+        # find_bg_tasks() es el otro punto de entrada (--task/api/task/<id>)
+        # que enriquece con _enrich_bg_task() -- el mismo guard tiene que
+        # aplicar ahí, no sólo en discover_bg_tasks().
+        task_id = "tfindstale1"
+        path = fixtures.task_output_path(self.tmproot.name, task_id,
+                                         session="sess-findstale")
+        fixtures._w(path, "abandonada tambien\n")
+        fixtures.age_files(ws.TASK_RUNNING_SEC + 60, path)
+        hits = ws.find_bg_tasks(task_id, tmp_root=self.tmproot.name,
+                                projects_root=self.root)
+        self.assertEqual(len(hits), 1)
+        self.assertEqual(hits[0]["state"], "ended")
+
+
 class TestDiscoverBgTasksMissingParent(TaskDiscoveryCase):
     """Un .output cuya sesión padre NO existe en absoluto bajo projects_root:
     la tarea sigue apareciendo -- id + mtime, status None, running, sin
@@ -599,6 +700,51 @@ class TestTasksFlag(CliTasksBase):
         self.assertNotIn("ACTIVO", out)  # cabecera de print_active_text
 
 
+class TestEndedStateInCli(CliTasksBase):
+    """'ended' (tarea 18/v0.4.x) tiene que aparecer en las TRES salidas del
+    CLI -- json/markdown/texto -- exactamente igual que running/done/failed,
+    y NUNCA en la vista viva por defecto (mismo criterio que
+    TestTasksInLiveView: live_bg_tasks() sólo deja pasar 'running')."""
+
+    ENDED_ID = "tendedcli1"
+
+    def setUp(self):
+        super().setUp()
+        path = fixtures.task_output_path(self.tmproot.name, self.ENDED_ID,
+                                         session="sess-endedcli")
+        fixtures._w(path, "abandonada de verdad\n")
+        fixtures.age_files(ws.TASK_RUNNING_SEC + 60, path)
+
+    def test_json_tasks_reports_ended(self):
+        out, code = self.cli("--json", "--tasks")
+        self.assertEqual(code, 0)
+        by_id = {t["taskid"]: t for t in json.loads(out)}
+        self.assertEqual(by_id[self.ENDED_ID]["state"], "ended")
+
+    def test_markdown_tasks_shows_the_ended_label(self):
+        out, code = self.cli("--markdown", "--tasks")
+        self.assertEqual(code, 0)
+        self.assertIn(self.ENDED_ID, out)
+        self.assertIn(ws._bg_task_state_label("ended"), out)
+
+    def test_text_tasks_shows_the_ended_label(self):
+        out, code = self.cli("--tasks")
+        self.assertEqual(code, 0)
+        self.assertIn(self.ENDED_ID, out)
+        self.assertIn(ws._bg_task_state_label("ended"), out)
+
+    def test_ended_task_absent_from_default_live_view(self):
+        out, code = self.cli()  # sin --tasks: vista viva por defecto
+        self.assertEqual(code, 0)
+        self.assertNotIn(self.ENDED_ID, out)
+
+    def test_ended_task_absent_from_json_active(self):
+        out, code = self.cli("--json", "--active")
+        self.assertEqual(code, 0)
+        ids = {e.get("taskid") for e in json.loads(out) if "taskid" in e}
+        self.assertNotIn(self.ENDED_ID, ids)
+
+
 class TestHistoryLimitCapsCliTasks(unittest.TestCase):
     """history_limit (tarea 17/v0.4.0): --tasks lo respeta de verdad --
     drivea main() (run_cli) para blindar la resolución settings-file ->
@@ -822,6 +968,76 @@ class TestTmpRootFlagPrecedence(unittest.TestCase):
         ids = {t["taskid"] for t in json.loads(out)}
         self.assertIn("tviasettings1", ids)
         self.assertNotIn(fixtures.TASK_DONE_ID, ids)  # ese vive en el OTRO tmproot
+
+
+class TestTaskRunningSecEffect(unittest.TestCase):
+    """task_running_sec del settings file tiene que CAMBIAR de verdad la
+    clasificación running/ended de una tarea SIN notificación -- no basta
+    con que load_settings() lo parsee (mismo criterio que
+    TestAgentSilentSecEffect de test_settings.py, aquí para el equivalente
+    de tareas). Drivea main() de verdad ('--json --tasks') sobre el MISMO
+    .output en disco, envejecido a un punto FIJO (STALE_S) que cae a un lado
+    u otro del umbral según qué task_running_sec esté activo."""
+
+    STALE_S = 200  # entre el settings pequeño (50s) y el grande (3600s)
+    TASK_ID = "trunsectest1"
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.tmproot = tempfile.TemporaryDirectory()
+        self.cwd = tempfile.TemporaryDirectory()
+        self.root = self.tmp.name
+        os.makedirs(os.path.join(self.cwd.name, ".claude"), exist_ok=True)
+        path = fixtures.task_output_path(self.tmproot.name, self.TASK_ID,
+                                         session="sess-runsectest")
+        fixtures._w(path, "trabajando\n")
+        fixtures.age_files(self.STALE_S, path)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+        self.tmproot.cleanup()
+        self.cwd.cleanup()
+
+    def _write_settings(self, task_running_sec):
+        path = os.path.join(self.cwd.name, ".claude", "bg-monitor.local.md")
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write("---\ntask_running_sec: %d\n---\n" % task_running_sec)
+
+    def _task_state(self):
+        old_cwd = os.getcwd()
+        os.chdir(self.cwd.name)
+        try:
+            out, code = run_cli("--root", self.root, "--tmp-root",
+                                self.tmproot.name, "--json", "--tasks")
+        finally:
+            os.chdir(old_cwd)
+        self.assertEqual(code, 0)
+        entries = json.loads(out)
+        hits = [e for e in entries if e.get("taskid") == self.TASK_ID]
+        self.assertEqual(len(hits), 1,
+                         "esperaba exactamente 1 entrada para %s en %r"
+                         % (self.TASK_ID, entries))
+        return hits[0]["state"]
+
+    def test_default_no_settings_file_stale_task_is_running(self):
+        # STALE_S (200s) < TASK_RUNNING_SEC de fábrica (300s) -> 'running'
+        self.assertLess(self.STALE_S, ws.TASK_RUNNING_SEC)
+        self.assertEqual(self._task_state(), "running")
+
+    def test_settings_file_lowers_threshold_flips_to_ended(self):
+        # task_running_sec MENOR que STALE_S reclasifica la MISMA tarea, con
+        # el MISMO .output en disco, a 'ended' -- la prueba de que el valor
+        # viaja de verdad hasta _bg_task_state(), no sólo hasta
+        # load_settings().
+        self._write_settings(50)
+        self.assertGreater(self.STALE_S, 50)
+        self.assertEqual(self._task_state(), "ended")
+
+    def test_settings_file_raises_threshold_stays_running(self):
+        # task_running_sec MAYOR que STALE_S (y que el default de fábrica)
+        # también se respeta -- no sólo el sentido "hacerlo más agresivo".
+        self._write_settings(3600)
+        self.assertEqual(self._task_state(), "running")
 
 
 class TestNoUnguardedGetuid(unittest.TestCase):

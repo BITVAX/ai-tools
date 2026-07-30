@@ -51,6 +51,7 @@ def _defaults():
         "agent_silent_sec": ws.AGENT_SILENT_SEC,
         "tmp_root": None,
         "history_limit": ws.DEFAULT_HISTORY_LIMIT,
+        "task_running_sec": ws.TASK_RUNNING_SEC,
     }
 
 
@@ -91,6 +92,7 @@ active_window_sec: 60
 agent_silent_sec: 120
 tmp_root: /custom/tmp
 history_limit: 5
+task_running_sec: 90
 ---
 
 # Notas
@@ -103,6 +105,7 @@ Cuerpo markdown que load_settings() ignora.
             "agent_silent_sec": 120,
             "tmp_root": "/custom/tmp",
             "history_limit": 5,
+            "task_running_sec": 90,
         })
 
     def test_int_coercion_quoted_and_unquoted(self):
@@ -217,12 +220,19 @@ class TestDefaultsUseRealConstants(unittest.TestCase):
         self.assertEqual(got["active_window_sec"], ws.ACTIVE_WINDOW_SEC)
         self.assertEqual(got["agent_silent_sec"], ws.AGENT_SILENT_SEC)
         self.assertEqual(got["history_limit"], ws.DEFAULT_HISTORY_LIMIT)
+        self.assertEqual(got["task_running_sec"], ws.TASK_RUNNING_SEC)
 
     def test_history_limit_default_is_30(self):
         # tarea 17/v0.4.0: valor de fábrica documentado explícitamente, no
         # sólo "lo que diga la constante" -- si alguien cambia
         # DEFAULT_HISTORY_LIMIT sin querer, este test lo dice claro.
         self.assertEqual(ws.DEFAULT_HISTORY_LIMIT, 30)
+
+    def test_task_running_sec_default_is_300(self):
+        # tarea 18/v0.4.x: mismo criterio que test_history_limit_default_is_30
+        # -- valor de fábrica documentado explícitamente, no sólo "lo que
+        # diga la constante".
+        self.assertEqual(ws.TASK_RUNNING_SEC, 300)
 
 
 class TestHistoryLimitField(TmpCwdCase):
@@ -244,6 +254,30 @@ class TestHistoryLimitField(TmpCwdCase):
         _write_settings(self.cwd, "---\nhistory_limit: not-a-number\n---\n")
         got = ws.load_settings(cwd=self.cwd)
         self.assertEqual(got["history_limit"], ws.DEFAULT_HISTORY_LIMIT)
+
+
+class TestTaskRunningSecField(TmpCwdCase):
+    """task_running_sec (tarea 18/v0.4.x): mismo parser entero que
+    history_limit/port/active_window_sec/agent_silent_sec
+    (_SETTINGS_INT_FIELDS) -- coercion, malformado -> default, sin más
+    reglas propias."""
+
+    def test_set_via_settings_file(self):
+        _write_settings(self.cwd, "---\ntask_running_sec: 90\n---\n")
+        got = ws.load_settings(cwd=self.cwd)
+        self.assertEqual(got["task_running_sec"], 90)
+        self.assertIsInstance(got["task_running_sec"], int)
+
+    def test_quoted_value_coerced(self):
+        _write_settings(self.cwd, '---\ntask_running_sec: "120"\n---\n')
+        self.assertEqual(ws.load_settings(cwd=self.cwd)["task_running_sec"],
+                         120)
+
+    def test_malformed_value_falls_back_to_default(self):
+        _write_settings(self.cwd,
+                        "---\ntask_running_sec: not-a-number\n---\n")
+        got = ws.load_settings(cwd=self.cwd)
+        self.assertEqual(got["task_running_sec"], ws.TASK_RUNNING_SEC)
 
 
 # --- PRECEDENCIA: CLI explícito > settings file > default de fábrica -------
@@ -400,12 +434,14 @@ class TestPrecedenceBgWebPort(TmpCwdCase):
 
         def fake_make_server(root, port, window,
                              silent_sec=ws.AGENT_SILENT_SEC, tmp_root=None,
-                             history_limit=ws.DEFAULT_HISTORY_LIMIT):
+                             history_limit=ws.DEFAULT_HISTORY_LIMIT,
+                             running_sec=ws.TASK_RUNNING_SEC):
             captured["port"] = port
             captured["window"] = window
             captured["silent_sec"] = silent_sec
             captured["tmp_root"] = tmp_root
             captured["history_limit"] = history_limit
+            captured["running_sec"] = running_sec
             return _FakeServer()
 
         try:
@@ -423,16 +459,19 @@ class TestPrecedenceBgWebPort(TmpCwdCase):
         self.assertEqual(got["silent_sec"], ws.AGENT_SILENT_SEC)
         self.assertIsNone(got["tmp_root"])
         self.assertEqual(got["history_limit"], ws.DEFAULT_HISTORY_LIMIT)
+        self.assertEqual(got["running_sec"], ws.TASK_RUNNING_SEC)
 
     def test_settings_file_used_when_no_flags(self):
         got = self._resolve([], settings_text="---\nport: 9500\n"
                                               "active_window_sec: 33\n"
                                               "agent_silent_sec: 77\n"
                                               "tmp_root: /alt/tmp\n"
-                                              "history_limit: 8\n---\n")
+                                              "history_limit: 8\n"
+                                              "task_running_sec: 45\n---\n")
         self.assertEqual(got["port"], 9500)
         self.assertEqual(got["window"], 33)
         self.assertEqual(got["silent_sec"], 77)
+        self.assertEqual(got["running_sec"], 45)
         self.assertEqual(got["tmp_root"], "/alt/tmp")
         self.assertEqual(got["history_limit"], 8)
 

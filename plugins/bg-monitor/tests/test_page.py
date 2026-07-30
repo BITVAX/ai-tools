@@ -17,6 +17,7 @@ import unittest
 import fixtures
 
 PAGE = fixtures.load_web().PAGE
+WS = fixtures.load_web().ws
 NODE = shutil.which("node")
 
 # Una CUARTA tarea background, con "<" en su comando -- para probar que la
@@ -51,6 +52,19 @@ def _add_command_injection_task(root, tmp_root):
                  "(exit code 0)</summary>\n"
                  "</task-notification>" % (XSS_TASK_ID, _XSS_TOOLUSEID,
                                            path))}))
+    return path
+
+# Una QUINTA tarea: SIN notificación y con el .output envejecido más allá
+# del running_sec de fábrica -- 'ended' (tarea 18/v0.4.x), no 'running'. No
+# necesita nada en la sesión padre (ver TestBgTaskEndedState en
+# test_tasks.py, el mismo escenario a nivel de discover_bg_tasks()).
+ENDED_TASK_ID = "taskended1"
+
+
+def _add_ended_task(tmp_root):
+    path = fixtures.task_output_path(tmp_root, ENDED_TASK_ID)
+    fixtures._w(path, "se abandono sin avisar\n")
+    fixtures.age_files(WS.TASK_RUNNING_SEC + 60, path)
     return path
 
 # Trozo de la SPA sin DOM: de 'const esc=' a 'function route(' — ahí viven los
@@ -280,6 +294,25 @@ console.log(JSON.stringify(hi("a && b; x < 1;")));
         self.assertIn("&lt;", got)
         self.assertNotIn('<span class="c-num">1</span>;&', got)
 
+    def test_task_dot_and_label_cover_the_ended_state(self):
+        # 'ended' (tarea 18/v0.4.x): sin notificación Y sin escritura
+        # reciente -- terminó o se abandonó, no sabemos cómo. El punto tiene
+        # que ser DIM (ni pulso vivo ni color de éxito/fallo, "no sé") y su
+        # etiqueta la misma que _bg_task_state_label('ended') del inspector.
+        # Slice propio (no HELPERS: TASK_STATE_LABEL/taskDotOf viven DESPUÉS
+        # de 'function route(', fuera de ese rango) -- son puros, no
+        # necesitan esc()/el resto de helpers ni el STUB de DOM.
+        src = PAGE[PAGE.index("const TASK_STATE_LABEL="):
+                  PAGE.index("function vDash(")]
+        got = _node(src + """
+console.log(JSON.stringify({
+ dots: ["running","done","failed","ended"].map(taskDotOf),
+ endedLabel: taskStateLabel("ended")}));
+""")
+        self.assertEqual(got["dots"],
+                         ["dot-run pulse", "dot-ok", "dot-err", "dot-dim"])
+        self.assertEqual(got["endedLabel"], "◌ finalizada")
+
 
 @unittest.skipUnless(NODE, "node no está en el PATH")
 class TestPageRender(unittest.TestCase):
@@ -296,6 +329,7 @@ class TestPageRender(unittest.TestCase):
         cls.tmproot = tempfile.TemporaryDirectory()
         cls.root = fixtures.build_tree(cls.tmp.name, cls.tmproot.name)
         _add_command_injection_task(cls.root, cls.tmproot.name)
+        _add_ended_task(cls.tmproot.name)
         w = cls.web.ws.ACTIVE_WINDOW_SEC
         pay = {
             "dash": ["vDash", cls.web.api_index(cls.root, w,
@@ -306,6 +340,8 @@ class TestPageRender(unittest.TestCase):
                 cls.root, cls.tmproot.name, w, fixtures.TASK_RUNNING_ID)],
             "task-xss": ["vTask", cls.web.api_task(
                 cls.root, cls.tmproot.name, w, XSS_TASK_ID)],
+            "task-ended": ["vTask", cls.web.api_task(
+                cls.root, cls.tmproot.name, w, ENDED_TASK_ID)],
             "run-live": ["vRun", cls.web.api_run(cls.root, w, "wf_live01")],
             "run-final": ["vRun", cls.web.api_run(cls.root, w, "wf_final01")],
             "script-ok": ["vScript",
@@ -485,6 +521,29 @@ class TestPageRender(unittest.TestCase):
         self.assertNotIn("<script>alert(1)</script>", h)
         self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt;", h)
 
+    def test_dash_shows_the_ended_task_in_reciente_not_en_curso(self):
+        # tarea 18/v0.4.x: una tarea 'ended' (regresión del bug real) tiene
+        # que aparecer en el dashboard -- pero en "Reciente", nunca en
+        # "▶ En curso" (esa lane sólo cuenta 'running', ver tasksRunning en
+        # vDash). taskRow() la pinta con dot-dim, nunca dot-run.
+        self.assertEqual(self.pay["dash"][1]["tasks"][
+            [t["taskid"] for t in self.pay["dash"][1]["tasks"]]
+            .index(ENDED_TASK_ID)]["state"], "ended")
+        h = self.html("dash")
+        self.assertIn(ENDED_TASK_ID, h)
+        # '<span class="eyebrow">Tareas</span>' marca el ARRANQUE de la lane
+        # de tareas -- el ribbon de arriba también dice "Tareas" (contador),
+        # así que anclamos por esta cabecera propia, no por la primera
+        # aparición cualquiera de la palabra.
+        lane_start = h.index('<span class="eyebrow">Tareas</span>')
+        lane_curso = h.index("▶ En curso", lane_start)
+        lane_reciente = h.index("Reciente", lane_curso)
+        self.assertLess(lane_start, lane_curso)
+        self.assertLess(lane_curso, lane_reciente)
+        # la fila de la tarea ended cae DESPUÉS de "Reciente" (tabla propia),
+        # no en la tabla de "En curso" que la precede.
+        self.assertGreater(h.index(ENDED_TASK_ID), lane_reciente)
+
     def test_task_view_shows_command_state_exit_and_output_tail(self):
         h = self.html("task-done")
         self.assertEqual(self.pay["task-done"][1]["state"], "done")
@@ -498,6 +557,16 @@ class TestPageRender(unittest.TestCase):
         self.assertEqual(self.pay["task-running"][1]["exit"], None)
         self.assertIn(fixtures.TASK_RUNNING_ID, h)
         self.assertIn("todavia", h)
+
+    def test_task_view_of_an_ended_task_shows_the_neutral_label(self):
+        # tarea 18/v0.4.x: vTask('ended') no puede decir "en curso" (mentira,
+        # ver el bug real) ni "terminada"/"fallida" (no lo sabemos -- nunca
+        # leemos el contenido del .output en el censo).
+        self.assertEqual(self.pay["task-ended"][1]["state"], "ended")
+        h = self.html("task-ended")
+        self.assertIn(ENDED_TASK_ID, h)
+        self.assertIn("finalizada", h)
+        self.assertNotIn("en curso", h)
 
     def test_task_view_escapes_a_command_with_angle_brackets(self):
         h = self.html("task-xss")

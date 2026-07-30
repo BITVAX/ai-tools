@@ -165,6 +165,7 @@ active_window_sec: 1800
 agent_silent_sec: 600
 tmp_root: /ruta/opcional/a/un/tmp-root-alternativo
 history_limit: 30
+task_running_sec: 300
 ---
 
 Notas propias del usuario (opcional, no se procesan).
@@ -177,6 +178,7 @@ Notas propias del usuario (opcional, no se procesan).
 | `agent_silent_sec` | Segundos sin escribir para que un agente pase a "sin noticias" | `600` (10 min) |
 | `tmp_root` | Base alternativa de las tareas background (`/tmp/claude-*`); un valor con `..` (path traversal) se rechaza y cae al autodetectado | autodetectar |
 | `history_limit` | Tope de tareas background que `:tasks` y el dashboard enriquecen/enseñan a la vez (las más recientes; una tarea fuera del tope sigue alcanzable por id vía `:task`) | `30` |
+| `task_running_sec` | Segundos sin escribir su `.output` para que una tarea SIN `<task-notification>` deje de contarse como "▶ en curso" y pase a "◌ finalizada" (estado neutro: terminó o se abandonó, no sabemos cómo) | `300` (5 min) |
 
 **Precedencia: un flag de línea de comandos explícito SIEMPRE gana al settings
 file, y el settings file gana al valor de fábrica.** `bg-monitor.py
@@ -185,9 +187,9 @@ diga `active_window_sec` en el fichero, aunque exista; el fichero sólo entra
 en juego cuando no se pasa el flag.
 
 **El servidor web (`/bg-monitor:web`) sólo lee el fichero de settings al
-ARRANCAR — los CINCO campos, no sólo `port`.** Editar `port`,
-`active_window_sec`, `agent_silent_sec` o `history_limit` no mueve un
-servidor ya en marcha
+ARRANCAR — los SEIS campos, no sólo `port`.** Editar `port`,
+`active_window_sec`, `agent_silent_sec`, `history_limit` o
+`task_running_sec` no mueve un servidor ya en marcha
 (el CLI, en cambio, relee el fichero en cada invocación: no hace falta
 reiniciar nada para que `/bg-monitor:active` recoja un cambio). Para que el
 servidor web recoja cualquier cambio del fichero hay que pararlo

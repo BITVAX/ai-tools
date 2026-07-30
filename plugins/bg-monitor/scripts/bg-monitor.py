@@ -693,6 +693,31 @@ AGENT_SILENT_SEC = 600  # 10 min
 # settings file se queda en este valor.
 DEFAULT_HISTORY_LIMIT = 30
 
+# Umbral running/ended de una tarea BACKGROUND SIN notificación (bug real,
+# medido en el árbol real del usuario: 16 de 30 tareas del dashboard salían
+# "▶ en curso" con su .output sin tocar desde hace 1500-14000 s -- una
+# terminada hace rato cuya sesión nunca escribió su <task-notification>, no
+# una que sigue viva). _bg_task_state() antes trataba "sin notificación" como
+# sinónimo de "running" incondicionalmente; eso era cierto SOLO mientras la
+# sesión seguía viva para recibirla, y muchas tareas terminan sin que esa
+# notificación llegue nunca a escribirse (la sesión que la lanzó cambia de
+# cwd, se cierra, o el usuario simplemente no vuelve a preguntar).
+#
+# La señal que SÍ tenemos sin notificación es la actividad real del .output
+# (su mtime, la misma que ya usan live_activity_of()/live_activity_age_s()):
+# una tarea que sigue corriendo de verdad sigue escribiendo. Por debajo de
+# este umbral "sin notificación todavía" se lee como "probablemente sigue
+# viva" (running); por encima, como "terminó o se abandonó, no sabemos cómo"
+# (ended) -- un tercer estado neutro, no failed ni done, porque discover_bg_
+# tasks() deliberadamente NO lee el contenido del .output (ver su docstring)
+# y por tanto no puede saber el resultado.
+#
+# Por qué 300 s (5 min): un tool-call de Bash normal tarda segundos; una
+# tarea 'running' de verdad reescribe su .output con mucha más frecuencia que
+# esto. Configurable vía .claude/bg-monitor.local.md ('task_running_sec');
+# sin settings file se queda en este valor.
+TASK_RUNNING_SEC = 300  # 5 min
+
 
 # --- settings de usuario: .claude/bg-monitor.local.md (tarea 16) -----------
 # Patrón "plugin-settings" de Claude Code: frontmatter YAML entre '---' en un
@@ -702,16 +727,17 @@ DEFAULT_HISTORY_LIMIT = 30
 # stdlib. No hace falta más que cuatro escalares: no hay listas, ni anidado,
 # ni multi-línea.
 _SETTINGS_INT_FIELDS = ("port", "active_window_sec", "agent_silent_sec",
-                        "history_limit")
+                        "history_limit", "task_running_sec")
 
 
 def load_settings(cwd=None):
     """Lee <cwd o os.getcwd()>/.claude/bg-monitor.local.md y devuelve
-    {port, active_window_sec, agent_silent_sec, tmp_root, history_limit}.
+    {port, active_window_sec, agent_silent_sec, tmp_root, history_limit,
+    task_running_sec}.
 
     Cualquier campo AUSENTE o MAL FORMADO cae al valor de fábrica
     (DEFAULT_PORT/ACTIVE_WINDOW_SEC/AGENT_SILENT_SEC/None/
-    DEFAULT_HISTORY_LIMIT) -- campo a campo,
+    DEFAULT_HISTORY_LIMIT/TASK_RUNNING_SEC) -- campo a campo,
     no fichero a fichero: un 'port' con un valor no numérico no debe tirar un
     'active_window_sec' bueno que esté al lado.
 
@@ -741,6 +767,7 @@ def load_settings(cwd=None):
         "agent_silent_sec": AGENT_SILENT_SEC,
         "tmp_root": None,
         "history_limit": DEFAULT_HISTORY_LIMIT,
+        "task_running_sec": TASK_RUNNING_SEC,
     }
     path = os.path.join(cwd or os.getcwd(), ".claude", "bg-monitor.local.md")
     try:
@@ -1435,13 +1462,19 @@ def _stat_bg_task_candidate(path, now):
             "activity": act if act is not None else 0.0}
 
 
-def _enrich_bg_task(cand, proot):
+def _enrich_bg_task(cand, proot, now=None, running_sec=TASK_RUNNING_SEC):
     """Candidato de _stat_bg_task_candidate() -> dict COMPLETO (fase CARA:
     session_task_info() sobre la sesión padre -- el coste que discover_bg_
     tasks()/find_bg_tasks() pagan SOLO sobre los supervivientes de since/
-    limit o los pocos matches de un prefijo, nunca sobre el censo entero)."""
+    limit o los pocos matches de un prefijo, nunca sobre el censo entero).
+
+    'age' para _bg_task_state() sale del MISMO accesor que el resto del
+    inspector (live_activity_age_s(), nunca cand['activity'] a pelo) --
+    None si el candidato no trae ningún reloj legible, que _bg_task_state()
+    trata como "muy vieja" (nunca 'running' sin evidencia)."""
     parent_path = parent_session_path(proot, cand["cwd"], cand["session"])
     info = session_task_info(parent_path).get(cand["taskid"])
+    age = live_activity_age_s(cand, now)
     return {
         "kind": "task",
         "taskid": cand["taskid"],
@@ -1453,38 +1486,51 @@ def _enrich_bg_task(cand, proot):
         "command": info.get("command") if info else None,
         "status": info.get("status") if info else None,
         "exit": info.get("exit") if info else None,
-        "state": _bg_task_state(info),
+        "state": _bg_task_state(info, age=age, running_sec=running_sec),
     }
 
 
-def _bg_task_state(info):
+def _bg_task_state(info, age=None, running_sec=TASK_RUNNING_SEC):
     """{command,status,exit} de session_task_info() (o None si la tarea no
-    tiene notificación) -> 'running'/'done'/'failed'.
+    tiene notificación) -> 'running'/'done'/'failed'/'ended'.
 
-    Sin notificación (info is None): 'running' -- el .output existe pero
-    nadie ha dicho todavía que terminó (mismo criterio que
-    session_task_info() ya documenta para "ausente").
     Con notificación: 'failed' si el status ya viene mapeado a 'failed'
     (completed/failed/killed/stopped -> ver _TASK_STATUS_MAP) o si el exit
     code es distinto de 0; 'done' si el status es 'done' o el exit es 0;
     cualquier otra cosa (un status nuevo que el CLI empiece a emitir mañana,
     sin exit code) se deja en 'running' -- la respuesta honesta a "no sé" es
     no afirmar que terminó bien ni mal.
+
+    Sin notificación (info is None): MUCHAS tareas terminan sin que su
+    <task-notification> llegue nunca a escribirse -- la sesión que las lanzó
+    cambió de cwd, se cerró, o nadie volvió a preguntar (bug real medido en
+    el árbol del usuario: 16/30 tareas del dashboard "en curso" con el
+    .output sin tocar desde 1500-14000 s). "Sin notificación" YA NO es
+    sinónimo de "running": sólo lo es mientras la actividad es RECIENTE
+    ('age' <= running_sec, la misma edad que ya calculan live_activity_of()/
+    live_activity_age_s() sobre el .output -- una tarea viva de verdad sigue
+    escribiéndolo). Por encima del umbral, o sin ningún reloj legible
+    (age is None -- ver el guard de _enrich_bg_task), es 'ended': terminó o
+    se abandonó, no sabemos cómo -- discover_bg_tasks() no lee el CONTENIDO
+    del .output (ver su docstring), así que no hay 'done'/'failed' honesto
+    que dar aquí.
     """
-    if info is None:
+    if info is not None:
+        status = info.get("status")
+        exit_code = info.get("exit")
+        if status == "failed" or (exit_code is not None and exit_code != 0):
+            return "failed"
+        if status == "done" or exit_code == 0:
+            return "done"
         return "running"
-    status = info.get("status")
-    exit_code = info.get("exit")
-    if status == "failed" or (exit_code is not None and exit_code != 0):
-        return "failed"
-    if status == "done" or exit_code == 0:
-        return "done"
-    return "running"
+    if age is not None and age <= running_sec:
+        return "running"
+    return "ended"
 
 
 def discover_bg_tasks(tmp_root=None, projects_root=None,
                       window_sec=ACTIVE_WINDOW_SEC, now=None,
-                      since=None, limit=None):
+                      since=None, limit=None, running_sec=TASK_RUNNING_SEC):
     """Censo de tareas BACKGROUND (Bash run_in_background=true) EN DISCO.
 
     Una tarea es un fichero <base>/<cwd-encoded>/<session-id>/tasks/<taskid>.output
@@ -1531,6 +1577,11 @@ def discover_bg_tasks(tmp_root=None, projects_root=None,
     que se lee con los mismos accesores (live_activity_of()/
     live_activity_age_s()), nunca un mtime pintado a pelo.
 
+    'running_sec' (tarea 18/v0.4.x): umbral running/ended para una tarea SIN
+    notificación -- ver _bg_task_state(). Resuelto en main() desde
+    .claude/bg-monitor.local.md ('task_running_sec') y pasado explícito,
+    mismo patrón que silent_sec/history_limit.
+
     Nunca lanza: base inexistente o sin permiso -> []; un .output que
     desaparece entre el glob y el stat (carrera) se salta, no aborta el resto.
     """
@@ -1557,12 +1608,14 @@ def discover_bg_tasks(tmp_root=None, projects_root=None,
     candidates.sort(key=lambda c: (-live_activity_of(c), str(c["taskid"])))
     if limit is not None:
         candidates = candidates[:limit]
-    out = [_enrich_bg_task(c, proot) for c in candidates]
+    out = [_enrich_bg_task(c, proot, now=now, running_sec=running_sec)
+           for c in candidates]
     out.sort(key=lambda t: (-live_activity_of(t), str(t.get("taskid"))))
     return out
 
 
-def find_bg_tasks(prefix, tmp_root=None, projects_root=None, now=None):
+def find_bg_tasks(prefix, tmp_root=None, projects_root=None, now=None,
+                  running_sec=TASK_RUNNING_SEC):
     """Tareas BACKGROUND cuyo taskid empieza por `prefix`, buscadas por glob
     DIRECTO -- <base>/*/*/tasks/<prefix>*.output -- en vez de censar y
     enriquecer las ~1000+ tareas del árbol real para encontrar una.
@@ -1609,7 +1662,8 @@ def find_bg_tasks(prefix, tmp_root=None, projects_root=None, now=None):
             cand = _stat_bg_task_candidate(path, now)
             if cand is None:
                 continue
-            out.append(_enrich_bg_task(cand, proot))
+            out.append(_enrich_bg_task(cand, proot, now=now,
+                                       running_sec=running_sec))
     out.sort(key=lambda t: (-live_activity_of(t), str(t.get("taskid"))))
     return out
 
@@ -1656,6 +1710,10 @@ _BG_TASK_STATE_LABEL = {
     "running": "▶ en curso",
     "done": "✅ terminada",
     "failed": "✖ fallida",
+    # sin notificación Y sin escritura reciente: terminó o se abandonó, no
+    # sabemos cómo (discover_bg_tasks() no lee el contenido del .output) --
+    # ni éxito ni fallo, un tercer estado neutro. Ver _bg_task_state().
+    "ended": "◌ finalizada",
 }
 
 
@@ -3913,6 +3971,14 @@ def main():
     # más abajo (--tasks, --active, vista viva por defecto).
     history_limit = settings["history_limit"]
 
+    # 'task_running_sec' (tarea 18/v0.4.x): MISMO patrón que history_limit --
+    # sin flag de CLI propio, settings file > default de fábrica, resuelto
+    # UNA vez aquí y pasado explícito a discover_bg_tasks()/find_bg_tasks()
+    # más abajo (--tasks, --task, --active, vista viva por defecto): el
+    # umbral running/ended de una tarea SIN notificación (ver
+    # _bg_task_state()).
+    task_running_sec = settings["task_running_sec"]
+
     if not os.path.isdir(args.root):
         print(f"No existe el directorio de proyectos: {args.root}",
               file=sys.stderr)
@@ -4014,7 +4080,8 @@ def main():
                                   projects_root=args.root,
                                   window_sec=args.active_window, now=now,
                                   since=_midnight_today(now),
-                                  limit=history_limit)
+                                  limit=history_limit,
+                                  running_sec=task_running_sec)
         if args.json:
             print(json.dumps([bg_task_to_dict(t) for t in tasks],
                              ensure_ascii=False, indent=2))
@@ -4034,7 +4101,8 @@ def main():
         # ese escaneo. pick_bg_task() sigue siendo quien desambigua.
         hits = pick_bg_task(
             find_bg_tasks(args.task, tmp_root=args.tmp_root,
-                         projects_root=args.root),
+                         projects_root=args.root,
+                         running_sec=task_running_sec),
             args.task)
         if not hits:
             msg = (f"_No hay ninguna tarea que case con `{args.task}`._"
@@ -4098,7 +4166,8 @@ def main():
                                      projects_root=args.root,
                                      window_sec=args.active_window,
                                      now=_now, since=_since_today,
-                                     limit=history_limit),
+                                     limit=history_limit,
+                                     running_sec=task_running_sec),
                    args.active_window, now=_now, since=_since_today)],
             ensure_ascii=False, indent=2))
         return
@@ -4138,7 +4207,8 @@ def main():
         bg_tasks = live_bg_tasks(
             discover_bg_tasks(tmp_root=args.tmp_root, projects_root=args.root,
                               window_sec=args.active_window, now=_now,
-                              since=_since_today, limit=history_limit),
+                              since=_since_today, limit=history_limit,
+                              running_sec=task_running_sec),
             args.active_window, now=_now, since=_since_today)
         (print_active_all_md if args.markdown
          else print_active_all_text)(active, sessions, bg_tasks)
