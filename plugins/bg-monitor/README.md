@@ -48,7 +48,7 @@ Para las tres fuentes hay siempre dos maneras de mirarlas:
 | `/bg-monitor:subagents` | Sesiones con subagentes puros activas ahora, agrupadas por sesión. |
 | `/bg-monitor:session <id\|cwd>` | Detalle de UNA sesión de subagentes puros. |
 | `/bg-monitor:agents` | Listado **plano** de todos los agentes activos ahora (workflows + subagentes). |
-| `/bg-monitor:tasks` | Índice de todas las tareas background encontradas en disco (cualquier estado). |
+| `/bg-monitor:tasks` | Índice de las tareas background más RECIENTES (cualquier estado), acotado a hoy y a `history_limit` (ver settings) — una tarea más antigua sigue siendo alcanzable con `:task <id>`. |
 | `/bg-monitor:task <id>` | Detalle de UNA tarea background: comando, estado, exit code, cola de su `.output`. |
 | `/bg-monitor:web` | Monitor web (ver más abajo). |
 
@@ -132,6 +132,11 @@ persiste por sesión bajo `~/.claude/projects/<cwd-encoded>/<session-id>/`
 | `<session-id>.jsonl` (la sesión padre) | subagente puro / tarea | se cruza para el done-detection: un subagente está terminado si su `toolUseId` tiene `tool_result` ahí; una tarea saca su comando y su `task-notification` (estado + exit code) del mismo fichero |
 | `tasks/<taskid>.output` | tarea background | stdout+stderr crudo de un `Bash(run_in_background=true)`; sin sidecar de estado — el estado se cruza con la sesión padre de arriba |
 
+Un subagente puro también deja su `.output` bajo ese mismo `tasks/`, pero con
+el `agentId` completo como nombre (`a` + 16 hex = 17 caracteres, frente a los
+ids cortos de una tarea Bash real) — `:tasks`/`:task` lo excluyen del censo:
+no es una tarea, y `:subagents`/`:agents` ya lo enseñan.
+
 El histórico de workflows (`--all`/`--list`) deduplica por `runId` quedándose
 con el journal escrito más recientemente, así un run reanudado reemplaza al
 registro viejo en vez de duplicar o mostrar el estado obsoleto.
@@ -159,6 +164,7 @@ port: 8378
 active_window_sec: 1800
 agent_silent_sec: 600
 tmp_root: /ruta/opcional/a/un/tmp-root-alternativo
+history_limit: 30
 ---
 
 Notas propias del usuario (opcional, no se procesan).
@@ -170,6 +176,7 @@ Notas propias del usuario (opcional, no se procesan).
 | `active_window_sec` | Ventana de "actividad reciente" para contar un run/sesión/tarea como activo | `1800` (30 min) |
 | `agent_silent_sec` | Segundos sin escribir para que un agente pase a "sin noticias" | `600` (10 min) |
 | `tmp_root` | Base alternativa de las tareas background (`/tmp/claude-*`); un valor con `..` (path traversal) se rechaza y cae al autodetectado | autodetectar |
+| `history_limit` | Tope de tareas background que `:tasks` y el dashboard enriquecen/enseñan a la vez (las más recientes; una tarea fuera del tope sigue alcanzable por id vía `:task`) | `30` |
 
 **Precedencia: un flag de línea de comandos explícito SIEMPRE gana al settings
 file, y el settings file gana al valor de fábrica.** `bg-monitor.py
@@ -178,8 +185,9 @@ diga `active_window_sec` en el fichero, aunque exista; el fichero sólo entra
 en juego cuando no se pasa el flag.
 
 **El servidor web (`/bg-monitor:web`) sólo lee el fichero de settings al
-ARRANCAR — los CUATRO campos, no sólo `port`.** Editar `port`,
-`active_window_sec` o `agent_silent_sec` no mueve un servidor ya en marcha
+ARRANCAR — los CINCO campos, no sólo `port`.** Editar `port`,
+`active_window_sec`, `agent_silent_sec` o `history_limit` no mueve un
+servidor ya en marcha
 (el CLI, en cambio, relee el fichero en cada invocación: no hace falta
 reiniciar nada para que `/bg-monitor:active` recoja un cambio). Para que el
 servidor web recoja cualquier cambio del fichero hay que pararlo

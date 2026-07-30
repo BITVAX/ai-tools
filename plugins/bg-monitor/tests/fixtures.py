@@ -79,6 +79,18 @@ TASK_FAILED_TOOLUSEID = "tu-task-failed"
 TASK_DONE_CMD = "echo hecho"
 TASK_FAILED_CMD = "false"
 
+# .output de un SUBAGENTE puro (Agent/Task tool) -- vive en el MISMO
+# directorio tasks/ que una tarea Bash real (mismo layout de disco), pero su
+# nombre es el agentId completo: 'a' + 16 hex = 17 caracteres, frente a los
+# ids CORTOS de una tarea Bash (p.ej. TASK_DONE_ID, 9 caracteres). Tarea
+# 17/v0.4.0: discover_bg_tasks()/find_bg_tasks() deben EXCLUIRLO del censo
+# de tareas (ver ws._BG_AGENT_OUTPUT_RE) -- por eso build_tree() lo deja
+# aquí siempre que hay tmp_root, y los tests existentes que ya afirman
+# "exactamente las tres tareas de fixtures" (TASK_DONE/FAILED/RUNNING_ID)
+# duplican como regresión: si la exclusión se rompe, esos tests empiezan a
+# ver 4 en vez de 3.
+TASK_AGENT_OUTPUT_ID = "a0123456789abcdef"
+
 
 def task_output_path(tmp_root, task_id, cwd_encoded=CWD_ENC, session=TASK_SESSION):
     """<tmp_root>/<cwd_encoded>/<session>/tasks/<task_id>.output — mismo layout
@@ -99,6 +111,9 @@ def _build_tasks(root, tmp_root):
     _w(task_output_path(tmp_root, TASK_DONE_ID), "hecho\n")
     _w(task_output_path(tmp_root, TASK_FAILED_ID), "boom\n")
     _w(task_output_path(tmp_root, TASK_RUNNING_ID), "todavia...\n")
+    # .output de un subagente puro, MISMO directorio -- debe quedar EXCLUIDO
+    # del censo de tareas Bash (ver TASK_AGENT_OUTPUT_ID más arriba).
+    _w(task_output_path(tmp_root, TASK_AGENT_OUTPUT_ID), "transcript, no tarea\n")
 
     def bash_tool_use(tool_use_id, command, description):
         return {"type": "assistant", "message": {"content": [
@@ -388,7 +403,7 @@ def script_path(root, session, name):
                         "workflows", "scripts", name)
 
 
-def start_server(web, root, tmp_root=None):
+def start_server(web, root, tmp_root=None, history_limit=None):
     """Servidor real en puerto efímero (0) en un thread daemon.
 
     `tmp_root` (tarea 14) SIEMPRE que el servidor vaya a atender /api/index o
@@ -396,8 +411,16 @@ def start_server(web, root, tmp_root=None):
     discover_bg_tasks() autodetecta la base /tmp/claude-* REAL de la máquina
     de desarrollo -- exactamente el mismo escape a host state que ya mordió
     al CLI en la tarea 13 (ver test_activity.py/test_settings.py de esa
-    tarea). Pásalo siempre que el test vaya a leer /api/index."""
-    srv = web.make_server(root, port=0, tmp_root=tmp_root)
+    tarea). Pásalo siempre que el test vaya a leer /api/index.
+
+    `history_limit` (tarea 17/v0.4.0) es opcional -- None deja el default de
+    make_server() (ws.DEFAULT_HISTORY_LIMIT), igual que tmp_root=None deja
+    la autodetección; pásalo sólo cuando el test necesite un tope bajo para
+    ejercitar el acotado de /api/index sin fabricar cientos de tareas."""
+    kw = {}
+    if history_limit is not None:
+        kw["history_limit"] = history_limit
+    srv = web.make_server(root, port=0, tmp_root=tmp_root, **kw)
     th = threading.Thread(target=srv.serve_forever, daemon=True)
     th.start()
     return srv, "http://127.0.0.1:%d" % srv.server_address[1]

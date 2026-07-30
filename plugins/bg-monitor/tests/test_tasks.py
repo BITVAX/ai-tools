@@ -328,6 +328,182 @@ class TestDiscoverBgTasksWindowsSimulation(TaskDiscoveryCase):
                                fixtures.TASK_RUNNING_ID})
 
 
+# --- tarea 17/v0.4.0: excluir agent-ids, since/limit acotados, find_bg_tasks
+class TestAgentOutputExcluded(TaskDiscoveryCase):
+    """.output cuyo nombre es un agentId (17 caracteres: 'a' + 16 hex, ver
+    ws._BG_AGENT_OUTPUT_RE) NO es una tarea Bash -- build_tree() ya deja
+    fixtures.TASK_AGENT_OUTPUT_ID bajo el MISMO tasks/ que las tres tareas
+    reales para blindar justo esto."""
+
+    def test_agent_output_absent_from_discover_bg_tasks(self):
+        ids = {t["taskid"] for t in ws.discover_bg_tasks(
+            tmp_root=self.tmproot.name, projects_root=self.root)}
+        self.assertNotIn(fixtures.TASK_AGENT_OUTPUT_ID, ids)
+        # la exclusión no se lleva nada más por delante
+        self.assertEqual(ids, {fixtures.TASK_DONE_ID, fixtures.TASK_FAILED_ID,
+                               fixtures.TASK_RUNNING_ID})
+
+    def test_agent_output_absent_from_find_bg_tasks(self):
+        # ni siquiera un glob por el PROPIO prefijo del agentId debe colarlo.
+        hits = ws.find_bg_tasks(fixtures.TASK_AGENT_OUTPUT_ID,
+                                tmp_root=self.tmproot.name,
+                                projects_root=self.root)
+        self.assertEqual(hits, [])
+
+    def test_bare_a_prefix_never_returns_the_agent_output(self):
+        hits = ws.find_bg_tasks("a", tmp_root=self.tmproot.name,
+                                projects_root=self.root)
+        ids = {t["taskid"] for t in hits}
+        self.assertNotIn(fixtures.TASK_AGENT_OUTPUT_ID, ids)
+
+
+class BoundedTasksCase(unittest.TestCase):
+    """N tareas propias (sin las tres de fixtures.build_tree, para no
+    mezclar) con mtimes EXPLÍCITOS vía age_files -- el índice ALTO ==
+    escrita más tarde == más RECIENTE, la ordenación por actividad DESC de
+    discover_bg_tasks() debe reflejarlo exactamente."""
+
+    N = 12
+    SESSION = "sess-bounded"
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.tmproot = tempfile.TemporaryDirectory()
+        self.root = self.tmp.name
+        self.ids = []
+        for i in range(self.N):
+            tid = "tbounded%02d" % i
+            self.ids.append(tid)
+            path = fixtures.task_output_path(self.tmproot.name, tid,
+                                             session=self.SESSION)
+            fixtures._w(path, "salida %d\n" % i)
+            fixtures.age_files(self.N - i, path)  # i alto -> secs bajo -> reciente
+
+    def tearDown(self):
+        self.tmp.cleanup()
+        self.tmproot.cleanup()
+
+    def discover(self, **kw):
+        return ws.discover_bg_tasks(tmp_root=self.tmproot.name,
+                                    projects_root=self.root, **kw)
+
+
+class TestDiscoverBgTasksLimit(BoundedTasksCase):
+    LIMIT = 5
+
+    def test_limit_keeps_exactly_n_most_recent(self):
+        tasks = self.discover(limit=self.LIMIT)
+        self.assertEqual(len(tasks), self.LIMIT)
+        got_ids = {t["taskid"] for t in tasks}
+        # los LIMIT últimos de self.ids son los más RECIENTES (ver setUp)
+        self.assertEqual(got_ids, set(self.ids[-self.LIMIT:]))
+
+    def test_limit_bounds_the_enrichment_calls(self):
+        # session_task_info() es la fase CARA (parsea la sesión padre) --
+        # con limit debe llamarse a lo sumo LIMIT veces, nunca N.
+        calls = []
+        real = ws.session_task_info
+
+        def spy(path):
+            calls.append(path)
+            return real(path)
+
+        with unittest.mock.patch.object(ws, "session_task_info", spy):
+            self.discover(limit=self.LIMIT)
+        self.assertLessEqual(len(calls), self.LIMIT)
+
+    def test_no_limit_enriches_everything_like_before(self):
+        calls = []
+        real = ws.session_task_info
+
+        def spy(path):
+            calls.append(path)
+            return real(path)
+
+        with unittest.mock.patch.object(ws, "session_task_info", spy):
+            tasks = self.discover()
+        self.assertEqual(len(tasks), self.N)
+        self.assertEqual(len(calls), self.N)
+
+
+class TestDiscoverBgTasksSince(TaskDiscoveryCase):
+    """since (tarea 17/v0.4.0): un candidato cuya actividad cae ANTES del
+    corte queda fuera -- ejercitado con el gate real de "hoy"
+    (ws._midnight_today), no un corte arbitrario."""
+
+    def test_task_aged_before_midnight_is_dropped(self):
+        path = fixtures.task_output_path(self.tmproot.name,
+                                         fixtures.TASK_DONE_ID)
+        # 30h de margen: sea cual sea la hora local a la que corra el test
+        # (con DST incluido, +/-1h), esto cae SIEMPRE antes de la medianoche
+        # de HOY.
+        fixtures.age_files(30 * 3600, path)
+        since = ws._midnight_today()
+        tasks = ws.discover_bg_tasks(tmp_root=self.tmproot.name,
+                                     projects_root=self.root, since=since)
+        ids = {t["taskid"] for t in tasks}
+        self.assertNotIn(fixtures.TASK_DONE_ID, ids)
+        # las otras dos -- mtime de HOY, recién escritas por build_tree()  --
+        # siguen dentro del corte.
+        self.assertIn(fixtures.TASK_FAILED_ID, ids)
+        self.assertIn(fixtures.TASK_RUNNING_ID, ids)
+
+    def test_since_none_is_the_old_unbounded_behaviour(self):
+        path = fixtures.task_output_path(self.tmproot.name,
+                                         fixtures.TASK_DONE_ID)
+        fixtures.age_files(30 * 3600, path)
+        tasks = ws.discover_bg_tasks(tmp_root=self.tmproot.name,
+                                     projects_root=self.root)  # since=None
+        ids = {t["taskid"] for t in tasks}
+        self.assertIn(fixtures.TASK_DONE_ID, ids)  # nada se descarta
+
+
+class TestFindBgTasks(TaskDiscoveryCase):
+    """find_bg_tasks(): glob DIRECTO por prefijo, sin censar el árbol
+    entero -- lo que --task/'/api/task/<id>' usan desde la tarea 17."""
+
+    def test_finds_by_unambiguous_prefix(self):
+        hits = ws.find_bg_tasks(fixtures.TASK_DONE_ID[:6],
+                                tmp_root=self.tmproot.name,
+                                projects_root=self.root)
+        self.assertEqual({t["taskid"] for t in hits}, {fixtures.TASK_DONE_ID})
+        self.assertEqual(hits[0]["command"], fixtures.TASK_DONE_CMD)
+        self.assertEqual(hits[0]["state"], "done")
+
+    def test_common_prefix_returns_all_matches(self):
+        hits = ws.find_bg_tasks("task", tmp_root=self.tmproot.name,
+                                projects_root=self.root)
+        ids = {t["taskid"] for t in hits}
+        self.assertEqual(ids, {fixtures.TASK_DONE_ID, fixtures.TASK_FAILED_ID,
+                               fixtures.TASK_RUNNING_ID})
+
+    def test_empty_or_bad_prefix_returns_empty_list(self):
+        self.assertEqual(ws.find_bg_tasks(""), [])
+        self.assertEqual(ws.find_bg_tasks(None), [])
+        self.assertEqual(ws.find_bg_tasks("../etc"), [])
+        self.assertEqual(ws.find_bg_tasks("a" + os.sep + "b"), [])
+        self.assertEqual(ws.find_bg_tasks("bad\x00id"), [])
+
+    def test_finds_a_task_left_out_by_a_dashboard_cap(self):
+        # tope explícito (mtimes propios, no el orden de escritura de
+        # build_tree) para que quede determinista qué se cae del tope.
+        fixtures.age_files(30, fixtures.task_output_path(
+            self.tmproot.name, fixtures.TASK_DONE_ID))
+        fixtures.age_files(20, fixtures.task_output_path(
+            self.tmproot.name, fixtures.TASK_FAILED_ID))
+        fixtures.age_files(10, fixtures.task_output_path(
+            self.tmproot.name, fixtures.TASK_RUNNING_ID))
+        capped = ws.discover_bg_tasks(tmp_root=self.tmproot.name,
+                                      projects_root=self.root, limit=1)
+        self.assertEqual({t["taskid"] for t in capped},
+                         {fixtures.TASK_RUNNING_ID})
+        # TASK_DONE_ID se quedó fuera del tope -- sigue alcanzable por id.
+        hits = ws.find_bg_tasks(fixtures.TASK_DONE_ID,
+                                tmp_root=self.tmproot.name,
+                                projects_root=self.root)
+        self.assertEqual({t["taskid"] for t in hits}, {fixtures.TASK_DONE_ID})
+
+
 class TestFlatItems(TaskDiscoveryCase):
     """flat_items(): SIBLING de flat_agents() (no un reemplazo -- ver su
     docstring) que además une las tareas background de discover_bg_tasks().
@@ -423,6 +599,67 @@ class TestTasksFlag(CliTasksBase):
         self.assertNotIn("ACTIVO", out)  # cabecera de print_active_text
 
 
+class TestHistoryLimitCapsCliTasks(unittest.TestCase):
+    """history_limit (tarea 17/v0.4.0): --tasks lo respeta de verdad --
+    drivea main() (run_cli) para blindar la resolución settings-file ->
+    argparse, no sólo discover_bg_tasks() a solas (mismo criterio que el
+    resto de settings de este plugin, ver test_settings.py)."""
+
+    N = 8
+    LIMIT = 3
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.tmproot = tempfile.TemporaryDirectory()
+        self.cwd = tempfile.TemporaryDirectory()
+        self.root = self.tmp.name
+        os.makedirs(os.path.join(self.cwd.name, ".claude"), exist_ok=True)
+        for i in range(self.N):
+            path = fixtures.task_output_path(
+                self.tmproot.name, "thist%02d" % i, session="sess-histcap")
+            fixtures._w(path, "salida %d\n" % i)
+            fixtures.age_files(self.N - i, path)  # todas HOY, orden estable
+
+    def tearDown(self):
+        self.tmp.cleanup()
+        self.tmproot.cleanup()
+        self.cwd.cleanup()
+
+    def _write_settings(self, limit):
+        path = os.path.join(self.cwd.name, ".claude", "bg-monitor.local.md")
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write("---\nhistory_limit: %d\n---\n" % limit)
+
+    def _cli_from_cwd(self, *argv):
+        old_cwd = os.getcwd()
+        os.chdir(self.cwd.name)
+        try:
+            return run_cli("--root", self.root, "--tmp-root",
+                           self.tmproot.name, *argv)
+        finally:
+            os.chdir(old_cwd)
+
+    def test_default_limit_30_shows_all_eight(self):
+        out, code = self._cli_from_cwd("--json", "--tasks")
+        self.assertEqual(code, 0)
+        self.assertEqual(len(json.loads(out)), self.N)  # 8 < 30, nada cortado
+
+    def test_settings_history_limit_caps_the_json_output(self):
+        self._write_settings(self.LIMIT)
+        out, code = self._cli_from_cwd("--json", "--tasks")
+        self.assertEqual(code, 0)
+        self.assertEqual(len(json.loads(out)), self.LIMIT)
+
+    def test_settings_history_limit_caps_the_markdown_output(self):
+        self._write_settings(self.LIMIT)
+        out, code = self._cli_from_cwd("--markdown", "--tasks")
+        self.assertEqual(code, 0)
+        shown = sum(1 for tid in
+                   ("thist%02d" % i for i in range(self.N)) if tid in out)
+        self.assertEqual(shown, self.LIMIT)
+        self.assertIn(str(self.LIMIT), out)  # "mostrando N recientes"
+
+
 class TestTaskFlag(CliTasksBase):
     def test_task_by_prefix_shows_command_state_exit_and_output_tail(self):
         out, code = self.cli("--markdown", "--task", fixtures.TASK_DONE_ID[:6])
@@ -497,6 +734,34 @@ class TestTasksInLiveView(CliTasksBase):
         task_entries = [d for d in data if d.get("kind") == "task"]
         ids = {t["taskid"] for t in task_entries}
         self.assertEqual(ids, {fixtures.TASK_RUNNING_ID})
+
+    # --- tarea 17/v0.4.0: gate de "HOY" -- una tarea 'running' aparente
+    # cuya última actividad es de AYER no debe seguir pintándose como en
+    # marcha ("nada corriendo más allá de hoy", feedback del usuario). -----
+    def _age_running_task_before_midnight(self):
+        path = fixtures.task_output_path(self.tmproot.name,
+                                         fixtures.TASK_RUNNING_ID)
+        fixtures.age_files(30 * 3600, path)  # margen de sobra, ver test_tasks
+
+    def test_markdown_view_hides_a_running_task_aged_before_midnight(self):
+        self._age_running_task_before_midnight()
+        out, code = self.cli("--markdown")
+        self.assertEqual(code, 0)
+        self.assertNotIn(fixtures.TASK_RUNNING_ID, out)
+
+    def test_text_view_hides_a_running_task_aged_before_midnight(self):
+        self._age_running_task_before_midnight()
+        out, code = self.cli()
+        self.assertEqual(code, 0)
+        self.assertNotIn(fixtures.TASK_RUNNING_ID, out)
+
+    def test_json_active_hides_a_running_task_aged_before_midnight(self):
+        self._age_running_task_before_midnight()
+        out, code = self.cli("--json", "--active")
+        self.assertEqual(code, 0)
+        data = json.loads(out)
+        task_entries = [d for d in data if d.get("kind") == "task"]
+        self.assertEqual(task_entries, [])
 
 
 class TestTmpRootFlagPrecedence(unittest.TestCase):

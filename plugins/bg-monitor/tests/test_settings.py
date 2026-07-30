@@ -50,6 +50,7 @@ def _defaults():
         "active_window_sec": ws.ACTIVE_WINDOW_SEC,
         "agent_silent_sec": ws.AGENT_SILENT_SEC,
         "tmp_root": None,
+        "history_limit": ws.DEFAULT_HISTORY_LIMIT,
     }
 
 
@@ -89,6 +90,7 @@ port: 9999
 active_window_sec: 60
 agent_silent_sec: 120
 tmp_root: /custom/tmp
+history_limit: 5
 ---
 
 # Notas
@@ -100,6 +102,7 @@ Cuerpo markdown que load_settings() ignora.
             "active_window_sec": 60,
             "agent_silent_sec": 120,
             "tmp_root": "/custom/tmp",
+            "history_limit": 5,
         })
 
     def test_int_coercion_quoted_and_unquoted(self):
@@ -213,6 +216,34 @@ class TestDefaultsUseRealConstants(unittest.TestCase):
             got = ws.load_settings(cwd=tmp)
         self.assertEqual(got["active_window_sec"], ws.ACTIVE_WINDOW_SEC)
         self.assertEqual(got["agent_silent_sec"], ws.AGENT_SILENT_SEC)
+        self.assertEqual(got["history_limit"], ws.DEFAULT_HISTORY_LIMIT)
+
+    def test_history_limit_default_is_30(self):
+        # tarea 17/v0.4.0: valor de fábrica documentado explícitamente, no
+        # sólo "lo que diga la constante" -- si alguien cambia
+        # DEFAULT_HISTORY_LIMIT sin querer, este test lo dice claro.
+        self.assertEqual(ws.DEFAULT_HISTORY_LIMIT, 30)
+
+
+class TestHistoryLimitField(TmpCwdCase):
+    """history_limit (tarea 17/v0.4.0): mismo parser entero que port/
+    active_window_sec/agent_silent_sec (_SETTINGS_INT_FIELDS) -- coercion,
+    malformado -> default, sin más reglas propias."""
+
+    def test_set_via_settings_file(self):
+        _write_settings(self.cwd, "---\nhistory_limit: 7\n---\n")
+        got = ws.load_settings(cwd=self.cwd)
+        self.assertEqual(got["history_limit"], 7)
+        self.assertIsInstance(got["history_limit"], int)
+
+    def test_quoted_value_coerced(self):
+        _write_settings(self.cwd, '---\nhistory_limit: "12"\n---\n')
+        self.assertEqual(ws.load_settings(cwd=self.cwd)["history_limit"], 12)
+
+    def test_malformed_value_falls_back_to_default(self):
+        _write_settings(self.cwd, "---\nhistory_limit: not-a-number\n---\n")
+        got = ws.load_settings(cwd=self.cwd)
+        self.assertEqual(got["history_limit"], ws.DEFAULT_HISTORY_LIMIT)
 
 
 # --- PRECEDENCIA: CLI explícito > settings file > default de fábrica -------
@@ -368,11 +399,13 @@ class TestPrecedenceBgWebPort(TmpCwdCase):
                 pass
 
         def fake_make_server(root, port, window,
-                             silent_sec=ws.AGENT_SILENT_SEC, tmp_root=None):
+                             silent_sec=ws.AGENT_SILENT_SEC, tmp_root=None,
+                             history_limit=ws.DEFAULT_HISTORY_LIMIT):
             captured["port"] = port
             captured["window"] = window
             captured["silent_sec"] = silent_sec
             captured["tmp_root"] = tmp_root
+            captured["history_limit"] = history_limit
             return _FakeServer()
 
         try:
@@ -389,16 +422,19 @@ class TestPrecedenceBgWebPort(TmpCwdCase):
         self.assertEqual(got["window"], ws.ACTIVE_WINDOW_SEC)
         self.assertEqual(got["silent_sec"], ws.AGENT_SILENT_SEC)
         self.assertIsNone(got["tmp_root"])
+        self.assertEqual(got["history_limit"], ws.DEFAULT_HISTORY_LIMIT)
 
     def test_settings_file_used_when_no_flags(self):
         got = self._resolve([], settings_text="---\nport: 9500\n"
                                               "active_window_sec: 33\n"
                                               "agent_silent_sec: 77\n"
-                                              "tmp_root: /alt/tmp\n---\n")
+                                              "tmp_root: /alt/tmp\n"
+                                              "history_limit: 8\n---\n")
         self.assertEqual(got["port"], 9500)
         self.assertEqual(got["window"], 33)
         self.assertEqual(got["silent_sec"], 77)
         self.assertEqual(got["tmp_root"], "/alt/tmp")
+        self.assertEqual(got["history_limit"], 8)
 
     def test_cli_flags_override_settings_file(self):
         got = self._resolve(["--port", "9600", "--active-window", "44",

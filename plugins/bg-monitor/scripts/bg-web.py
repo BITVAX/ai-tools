@@ -23,7 +23,7 @@ import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "0.3.0"
+VERSION = "0.4.0"
 DEFAULT_PORT = 8378
 MAX_BLOB = 8192  # caracteres máx. de un input/output de tool en la API (spec: 8 KB)
 # Tope del script .js que sirve /api/run/<id>/script. El mayor del árbol real
@@ -321,27 +321,43 @@ def _session_index_card(s, now):
             "elapsedS": s.get("elapsedS")}
 
 
-def api_index(root, window, silent_sec=ws.AGENT_SILENT_SEC, tmp_root=None):
+def api_index(root, window, silent_sec=ws.AGENT_SILENT_SEC, tmp_root=None,
+             history_limit=ws.DEFAULT_HISTORY_LIMIT):
     """Runs activos (journal vivo) + histórico (journal final), sin duplicar:
     si un runId está vivo, gana el vivo y no aparece en history. Además, las
     dos fuentes de agentes VIVOS que no son un run de Workflow: las sesiones
     de subagentes PUROS (Agent/Task tool) y la lista plana que las cruza con
     los runs — ninguna de las dos se reparsea aquí, ambas ya las calculó el
     inspector (discover_subagent_sessions/flat_agents). Y las tareas BACKGROUND
-    (Bash run_in_background=true): TODAS, cualquier estado (running/done/
-    failed) — a diferencia de la vista viva del CLI (live_bg_tasks()), que sólo
-    enseña las 'running' dentro de la ventana. El dashboard tiene su propia
-    sección «Tareas» con histórico incluido, así que aquí se sirve el censo
-    entero de discover_bg_tasks(), sin el filtro.
+    (Bash run_in_background=true): cualquier estado (running/done/failed) —
+    a diferencia de la vista viva del CLI (live_bg_tasks()), que sólo enseña
+    las 'running' dentro de la ventana, el dashboard tiene su propia sección
+    «Tareas» con histórico incluido.
+
+    ACOTADO desde tarea 17/v0.4.0 (antes: el censo COMPLETO, cualquiera que
+    fuese su tamaño): `ws.discover_bg_tasks()` recibe `since=`
+    `ws._midnight_today(now)` (gate de "hoy": nunca una tarea 'running'
+    huérfana de ayer) y `limit=history_limit` (tope de recuento). Antes de
+    esto, cada tick de 2 s del dashboard reparseaba TODOS los .output del
+    árbol — ~1054 en el árbol real, con ~174 que ni siquiera eran tareas
+    Bash (agent-ids, ver `ws._BG_AGENT_OUTPUT_RE`, ya excluidos por
+    `discover_bg_tasks()` mismo) — vía `session_task_info()` sobre la sesión
+    padre de CADA uno. Con since+limit el enriquecimiento pasa a ser
+    O(history_limit), no O(censo): una tarea más allá del tope sigue
+    alcanzable por id vía `/api/task/<id>` (`ws.find_bg_tasks()`, sin este
+    tope). Una tarea que YA figura en `act` (agente/run vivo) no se excluye
+    aquí — son fuentes independientes, cada una con su propia sección en el
+    payload.
 
     'silent_sec' (tarea 16, F1) es el umbral running/silent, resuelto una vez
     en main() desde .claude/bg-monitor.local.md y pasado explícito en CADA
     llamada — el dashboard sondea esto cada 2 s, así que "resuelto una vez"
     tiene que decir "una vez por arranque del servidor", no "una vez por
     tick": un servidor vivo no relee el fichero de settings a media marcha.
-    'tmp_root' (tarea 14) sigue la MISMA regla: se resuelve una vez en main()
-    (CLI > .claude/bg-monitor.local.md > autodetección) y viaja aquí ya
-    resuelto — nunca se relee el settings file por request."""
+    'tmp_root' (tarea 14) e 'history_limit' (tarea 17) siguen la MISMA
+    regla: se resuelven una vez en main() (CLI > .claude/bg-monitor.local.md
+    > autodetección/default) y viajan aquí ya resueltos — nunca se relee el
+    settings file por request."""
     active = ws.discover_active(root, window, silent_sec=silent_sec)
     active_ids = set()
     act = []
@@ -384,7 +400,9 @@ def api_index(root, window, silent_sec=ws.AGENT_SILENT_SEC, tmp_root=None):
     tasks = [ws.bg_task_to_dict(t, now)
              for t in ws.discover_bg_tasks(tmp_root=tmp_root,
                                            projects_root=root,
-                                           window_sec=window, now=now)]
+                                           window_sec=window, now=now,
+                                           since=ws._midnight_today(now),
+                                           limit=history_limit)]
     return {"active": act, "history": hist,
             "subagentSessions": subs, "flatAgents": flat, "tasks": tasks}
 
@@ -710,11 +728,25 @@ def api_script(root, window, run_id, silent_sec=ws.AGENT_SILENT_SEC):
 
 
 def api_task(root, tmp_root, window, taskid, full=False):
-    """Payload de UNA tarea BACKGROUND, o None si 'taskid' no está en el censo
-    actual de discover_bg_tasks() (el handler lo traduce a 404 — igual que un
-    runId desconocido en /api/run/<id>: aquí sí hay un id genuinamente
-    inexistente que distinguir, a diferencia de un agentId dentro de un run
-    conocido, donde la API nunca sabe si "no existe" o "aún no ha escrito").
+    """Payload de UNA tarea BACKGROUND, o None si 'taskid' no está en disco
+    (el handler lo traduce a 404 — igual que un runId desconocido en
+    /api/run/<id>: aquí sí hay un id genuinamente inexistente que distinguir,
+    a diferencia de un agentId dentro de un run conocido, donde la API nunca
+    sabe si "no existe" o "aún no ha escrito").
+
+    Tarea 17/v0.4.0: busca por `ws.find_bg_tasks(taskid, ...)` (glob DIRECTO
+    por prefijo, enriquece sólo los pocos matches) en vez de censar y
+    enriquecer TODAS las tareas del árbol (`discover_bg_tasks()` sin since/
+    limit) para encontrar una — así una tarea más allá del tope de
+    /api/index (history_limit) o de su gate de "hoy" SIGUE siendo alcanzable
+    por id exacto. 'taskid' es exacto, no un prefijo: de los matches del
+    glob (que pueden incluir otras tareas que comparten el mismo prefijo) se
+    queda con el que iguala literalmente.
+
+    'window' ya NO se usa aquí (find_bg_tasks() no tiene ventana propia,
+    busca por id) — se conserva en la firma por paridad con el resto de
+    funciones api_* y porque el despachador (ApiHandler._dispatch_get) sigue
+    pasando self.window sin distinguir rutas.
 
     Reusa bg_task_to_dict() (los mismos campos que la card de /api/index) y le
     añade la cola de su .output — LAZY, sólo aquí: /api/index nunca lee el
@@ -729,9 +761,9 @@ def api_task(root, tmp_root, window, taskid, full=False):
     conservó su .js.
     """
     now = time.time()
-    tasks = ws.discover_bg_tasks(tmp_root=tmp_root, projects_root=root,
-                                 window_sec=window, now=now)
-    t = next((x for x in tasks if x.get("taskid") == taskid), None)
+    hits = ws.find_bg_tasks(taskid, tmp_root=tmp_root, projects_root=root,
+                            now=now)
+    t = next((x for x in hits if x.get("taskid") == taskid), None)
     if t is None:
         return None
     out = ws.bg_task_to_dict(t, now)
@@ -1286,6 +1318,11 @@ class ApiHandler(BaseHTTPRequestHandler):
     # autodetectar) y horneado aquí vía make_server(): el servidor NO relee
     # el settings file en cada tick de 2 s, sólo al arrancar (tarea 14).
     tmp_root = None
+    # Tope de tareas que /api/index enriquece y sirve (tarea 17/v0.4.0) --
+    # MISMA regla que tmp_root/silent_sec: resuelto UNA vez en main() desde
+    # .claude/bg-monitor.local.md y horneado vía make_server(), nunca releído
+    # por request.
+    history_limit = ws.DEFAULT_HISTORY_LIMIT
     server_version = "bg-web/" + VERSION
 
     def log_message(self, fmt, *args):  # sin ruido en stdout
@@ -1374,7 +1411,8 @@ class ApiHandler(BaseHTTPRequestHandler):
         if path == "/api/index":
             return self._json(api_index(self.root, self.window,
                                         silent_sec=self.silent_sec,
-                                        tmp_root=self.tmp_root))
+                                        tmp_root=self.tmp_root,
+                                        history_limit=self.history_limit))
         m = re.match(r"^/api/task/([^/]+)$", path)
         if m:
             payload = api_task(self.root, self.tmp_root, self.window,
@@ -1438,10 +1476,11 @@ def _health(port):
 
 
 def make_server(root, port=DEFAULT_PORT, window=ws.ACTIVE_WINDOW_SEC,
-               silent_sec=ws.AGENT_SILENT_SEC, tmp_root=None):
+               silent_sec=ws.AGENT_SILENT_SEC, tmp_root=None,
+               history_limit=ws.DEFAULT_HISTORY_LIMIT):
     handler = type("Handler", (ApiHandler,),
                    {"root": root, "window": window, "silent_sec": silent_sec,
-                    "tmp_root": tmp_root})
+                    "tmp_root": tmp_root, "history_limit": history_limit})
     return ThreadingHTTPServer(("127.0.0.1", port), handler)
 
 
@@ -1497,6 +1536,12 @@ def main():
     # relee el fichero de settings en cada tick de 2 s, sólo al arrancar —
     # igual que 'port'/'tmp_root', un cambio exige reiniciar (ver README).
     silent_sec = settings["agent_silent_sec"]
+    # 'history_limit' (tarea 17/v0.4.0): MISMO patrón que 'agent_silent_sec'
+    # -- sin flag de CLI propio, settings file > default de fábrica, resuelto
+    # una vez y horneado en el handler vía make_server()/ApiHandler.
+    # history_limit -- un cambio en el fichero exige reiniciar el servidor,
+    # igual que el resto de settings de esta sección.
+    history_limit = settings["history_limit"]
 
     url = "http://127.0.0.1:%d" % args.port
 
@@ -1552,7 +1597,7 @@ def main():
         sys.exit(1)
 
     srv = make_server(args.root, args.port, args.active_window, silent_sec,
-                      args.tmp_root)
+                      args.tmp_root, history_limit)
     print("bg-web escuchando en %s" % url)
     try:
         srv.serve_forever()

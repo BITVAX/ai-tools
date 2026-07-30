@@ -683,6 +683,16 @@ FUTURE_GRACE_SEC = 120
 # que habían terminado a las 10:04 se pintaban «activo 1h41m» a las 11:45.
 AGENT_SILENT_SEC = 600  # 10 min
 
+# Tope de tareas BACKGROUND que --tasks/el dashboard enseñan de una vez
+# (tarea 17/v0.4.0). El censo completo del árbol real ronda las 1000+
+# .output (ver discover_bg_tasks()); ni un listado de terminal ni la
+# sección "Tareas" del dashboard necesitan pintar más que un puñado de las
+# más RECIENTES -- las demás siguen alcanzables por id vía --task/find_bg_
+# tasks(), que nunca pasa por este tope (busca por prefijo, no censa).
+# Configurable vía .claude/bg-monitor.local.md ('history_limit'); sin
+# settings file se queda en este valor.
+DEFAULT_HISTORY_LIMIT = 30
+
 
 # --- settings de usuario: .claude/bg-monitor.local.md (tarea 16) -----------
 # Patrón "plugin-settings" de Claude Code: frontmatter YAML entre '---' en un
@@ -691,15 +701,17 @@ AGENT_SILENT_SEC = 600  # 10 min
 # el parser es DELIBERADAMENTE artesanal -- nada de `import yaml`, que no es
 # stdlib. No hace falta más que cuatro escalares: no hay listas, ni anidado,
 # ni multi-línea.
-_SETTINGS_INT_FIELDS = ("port", "active_window_sec", "agent_silent_sec")
+_SETTINGS_INT_FIELDS = ("port", "active_window_sec", "agent_silent_sec",
+                        "history_limit")
 
 
 def load_settings(cwd=None):
     """Lee <cwd o os.getcwd()>/.claude/bg-monitor.local.md y devuelve
-    {port, active_window_sec, agent_silent_sec, tmp_root}.
+    {port, active_window_sec, agent_silent_sec, tmp_root, history_limit}.
 
     Cualquier campo AUSENTE o MAL FORMADO cae al valor de fábrica
-    (DEFAULT_PORT/ACTIVE_WINDOW_SEC/AGENT_SILENT_SEC/None) -- campo a campo,
+    (DEFAULT_PORT/ACTIVE_WINDOW_SEC/AGENT_SILENT_SEC/None/
+    DEFAULT_HISTORY_LIMIT) -- campo a campo,
     no fichero a fichero: un 'port' con un valor no numérico no debe tirar un
     'active_window_sec' bueno que esté al lado.
 
@@ -728,6 +740,7 @@ def load_settings(cwd=None):
         "active_window_sec": ACTIVE_WINDOW_SEC,
         "agent_silent_sec": AGENT_SILENT_SEC,
         "tmp_root": None,
+        "history_limit": DEFAULT_HISTORY_LIMIT,
     }
     path = os.path.join(cwd or os.getcwd(), ".claude", "bg-monitor.local.md")
     try:
@@ -1296,6 +1309,95 @@ def _bg_tmp_bases(tmp_root=None):
     return bases
 
 
+# Tarea 17/v0.4.0 (feedback de usuario, medido en el árbol real: ~1054
+# .output bajo /tmp/claude-*, de los que 174 NO son tareas Bash). Un
+# subagente puro (Agent/Task tool) también escribe su .output bajo
+# .../tasks/<id>.output -- MISMO directorio que una tarea Bash -- pero su id
+# es el agentId completo: 'a' + 16 hex (17 caracteres), frente a los 9
+# caracteres cortos de un taskid de tarea Bash real (p.ej. 'bfksrcaru').
+# Sin excluirlos, discover_bg_tasks()/find_bg_tasks() los listaban con
+# command/exit en blanco, duplicando lo que --subagents/--agents ya enseñan.
+_BG_AGENT_OUTPUT_RE = re.compile(r"a[0-9a-f]{16}\Z")
+
+
+def _midnight_today(now=None):
+    """Epoch de la medianoche LOCAL correspondiente a 'now' (o a ahora si
+    None) -- time.localtime()/time.mktime() son la pareja estándar de la
+    stdlib para ir de 'ahora' a 'medianoche de este mismo día EN LA ZONA DEL
+    USUARIO' sin reimplementar el cálculo de offset/DST a mano (tm_isdst ya
+    sale resuelto de localtime()).
+
+    Motivación (tarea 17/v0.4.0, feedback de usuario): "nada corriendo más
+    allá de hoy; lo que aparente correr debe estar próximo a now" -- una
+    tarea BACKGROUND 'running' de ayer (huérfana: el proceso que la lanzó
+    murió sin que llegara nunca su <task-notification>) no debe seguir
+    apareciendo en la vista viva como si estuviera en marcha.
+    """
+    now = time.time() if now is None else now
+    lt = time.localtime(now)
+    return time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday,
+                        0, 0, 0, 0, 0, lt.tm_isdst))
+
+
+def _task_id_from_output_path(path):
+    """basename de un `.output` sin la extensión, o None si no es un
+    `.output` de verdad o es el transcript de un subagente puro (ver
+    _BG_AGENT_OUTPUT_RE) -- nunca una tarea Bash."""
+    base_name = os.path.basename(path)
+    if not base_name.endswith(".output"):
+        return None
+    task_id = base_name[:-len(".output")]
+    if not task_id or _BG_AGENT_OUTPUT_RE.match(task_id):
+        return None
+    return task_id
+
+
+def _stat_bg_task_candidate(path, now):
+    """`.output` -> dict LIVIANO (taskid/cwd/session/path/sizeBytes/activity)
+    SIN enriquecer -- la fase BARATA (glob + os.stat, sin abrir la sesión
+    padre) compartida por discover_bg_tasks()/find_bg_tasks(). None si el
+    fichero no es una tarea Bash (_task_id_from_output_path) o desapareció
+    entre el glob y el stat (carrera)."""
+    task_id = _task_id_from_output_path(path)
+    if task_id is None:
+        return None
+    tasks_dir = os.path.dirname(path)
+    session_dir = os.path.dirname(tasks_dir)
+    cwd_dir = os.path.dirname(session_dir)
+    session = os.path.basename(session_dir)
+    cwd = os.path.basename(cwd_dir)
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    act = _newest_clock((st.st_mtime,), now)
+    return {"taskid": task_id, "cwd": cwd, "session": session, "path": path,
+            "sizeBytes": st.st_size,
+            "activity": act if act is not None else 0.0}
+
+
+def _enrich_bg_task(cand, proot):
+    """Candidato de _stat_bg_task_candidate() -> dict COMPLETO (fase CARA:
+    session_task_info() sobre la sesión padre -- el coste que discover_bg_
+    tasks()/find_bg_tasks() pagan SOLO sobre los supervivientes de since/
+    limit o los pocos matches de un prefijo, nunca sobre el censo entero)."""
+    parent_path = parent_session_path(proot, cand["cwd"], cand["session"])
+    info = session_task_info(parent_path).get(cand["taskid"])
+    return {
+        "kind": "task",
+        "taskid": cand["taskid"],
+        "cwd": cand["cwd"],
+        "session": cand["session"],
+        "path": cand["path"],
+        "sizeBytes": cand["sizeBytes"],
+        "activity": cand["activity"],
+        "command": info.get("command") if info else None,
+        "status": info.get("status") if info else None,
+        "exit": info.get("exit") if info else None,
+        "state": _bg_task_state(info),
+    }
+
+
 def _bg_task_state(info):
     """{command,status,exit} de session_task_info() (o None si la tarea no
     tiene notificación) -> 'running'/'done'/'failed'.
@@ -1322,36 +1424,52 @@ def _bg_task_state(info):
 
 
 def discover_bg_tasks(tmp_root=None, projects_root=None,
-                      window_sec=ACTIVE_WINDOW_SEC, now=None):
+                      window_sec=ACTIVE_WINDOW_SEC, now=None,
+                      since=None, limit=None):
     """Censo de tareas BACKGROUND (Bash run_in_background=true) EN DISCO.
 
     Una tarea es un fichero <base>/<cwd-encoded>/<session-id>/tasks/<taskid>.output
     (ver tests/data/README-task-format.md). El censo son los .output que
     EXISTEN -- igual que _agent_ids_on_disk()/subagent_agent_files() son el
     censo de agentes vivos, nunca un journal -- así que una tarea corriendo
-    (sin notificación todavía) aparece igual que una terminada.
-
-    Por cada .output se:
-      1. statea (tamaño + mtime) SIN leer el contenido -- el tail es trabajo
-         de otra tarea, lazy y clipeado.
-      2. cruza <cwd-encoded>/<session-id> con
-         session_task_info(parent_session_path(projects_root, cwd, session))
-         para status/exit/command -- None en cualquier campo si la tarea no
-         tiene notificación o la sesión padre no se puede leer (nunca lanza,
-         ver session_task_info/_scan_task_notifications_and_bash).
+    (sin notificación todavía) aparece igual que una terminada. Los .output de
+    un SUBAGENTE puro (agentId de 17 caracteres, ver _BG_AGENT_OUTPUT_RE)
+    quedan FUERA del censo: no son tareas Bash, son transcripts que
+    --subagents/--agents ya enseñan.
 
     `window_sec` se acepta por SIMETRÍA con discover_active()/
     discover_subagent_sessions() (paridad de firma para quien orqueste las
-    tres fuentes) pero HOY no filtra nada: una tarea corriendo sin
-    notificación no tiene forma honesta de "expirar" -- su .output puede
-    llevar horas sin crecer y seguir corriendo dentro de una única llamada
-    larga, exactamente el mismo límite conocido que ya vive en
-    ACTIVE_WINDOW_SEC/AGENT_SILENT_SEC.
+    tres fuentes) pero no es lo que acota esta función -- ver since/limit.
+
+    ENRIQUECIDO ACOTADO (tarea 17/v0.4.0). Antes, cada .output pagaba
+    session_task_info() -- parsear la sesión padre entera, potencialmente
+    varios MB -- sin excepción: medido en el árbol real, ~1054 .output bajo
+    /tmp/claude-*, reparseados en CADA llamada (y /api/index se sondea cada
+    2 s). Ahora el enriquecido es O(supervivientes), no O(censo):
+
+      Fase 1 (BARATA): glob + exclusión de agent-ids + os.stat (mtime +
+        tamaño) de TODOS los .output -- sin session_task_info todavía
+        (_stat_bg_task_candidate).
+      since (si no es None): descarta los candidatos cuya actividad
+        (live_activity_of, mismo accesor que el resto del inspector) quede
+        por debajo del corte -- p.ej. _midnight_today() para "sólo hoy".
+      Los supervivientes se ordenan por actividad DESCENDENTE (empate por
+        taskid, mismo criterio que el orden final).
+      limit (si no es None): se queda con los primeros 'limit' tras
+        ordenar. Una tarea 'running' de verdad SIEMPRE tiene mtime
+        reciente, así que un limit razonable nunca la descarta -- lo que
+        cae son tareas done/failed antiguas.
+      Fase 2 (CARA): session_task_info() SOLO sobre esos supervivientes
+        (_enrich_bg_task).
+
+    since=None Y limit=None (el default) -> comportamiento IDÉNTICO al de
+    antes de esta tarea: todo enriquecido, nada descartado -- los llamantes
+    existentes que no pasan ninguno de los dos siguen viendo el censo entero.
 
     Cada dict lleva 'activity': el mtime del .output pasado por la MISMA
     guardia de reloj futuro que el resto del inspector (_newest_clock,
     FUTURE_GRACE_SEC) -- en la MISMA forma que un modelo de run/sesión, así
-    que Tasks 13/14 lo leen con los mismos accesores (live_activity_of()/
+    que se lee con los mismos accesores (live_activity_of()/
     live_activity_age_s()), nunca un mtime pintado a pelo.
 
     Nunca lanza: base inexistente o sin permiso -> []; un .output que
@@ -1359,7 +1477,7 @@ def discover_bg_tasks(tmp_root=None, projects_root=None,
     """
     now = time.time() if now is None else now
     proot = DEFAULT_ROOT if projects_root is None else projects_root
-    out = []
+    candidates = []
     seen_paths = set()
     for base in _bg_tmp_bases(tmp_root):
         pattern = os.path.join(base, "*", "*", "tasks", "*.output")
@@ -1372,62 +1490,105 @@ def discover_bg_tasks(tmp_root=None, projects_root=None,
             if key in seen_paths:
                 continue
             seen_paths.add(key)
-            base_name = os.path.basename(path)
-            if not base_name.endswith(".output"):
-                continue
-            task_id = base_name[:-len(".output")]
-            if not task_id:
-                continue
-            tasks_dir = os.path.dirname(path)
-            session_dir = os.path.dirname(tasks_dir)
-            cwd_dir = os.path.dirname(session_dir)
-            session = os.path.basename(session_dir)
-            cwd = os.path.basename(cwd_dir)
-            try:
-                st = os.stat(path)
-            except OSError:
-                continue  # desapareció entre el glob y el stat: se salta
-            act = _newest_clock((st.st_mtime,), now)
-            parent_path = parent_session_path(proot, cwd, session)
-            info = session_task_info(parent_path).get(task_id)
-            out.append({
-                "kind": "task",
-                "taskid": task_id,
-                "cwd": cwd,
-                "session": session,
-                "path": path,
-                "sizeBytes": st.st_size,
-                "activity": act if act is not None else 0.0,
-                "command": info.get("command") if info else None,
-                "status": info.get("status") if info else None,
-                "exit": info.get("exit") if info else None,
-                "state": _bg_task_state(info),
-            })
+            cand = _stat_bg_task_candidate(path, now)
+            if cand is not None:
+                candidates.append(cand)
+    if since is not None:
+        candidates = [c for c in candidates if live_activity_of(c) >= since]
+    candidates.sort(key=lambda c: (-live_activity_of(c), str(c["taskid"])))
+    if limit is not None:
+        candidates = candidates[:limit]
+    out = [_enrich_bg_task(c, proot) for c in candidates]
     out.sort(key=lambda t: (-live_activity_of(t), str(t.get("taskid"))))
     return out
 
 
-def live_bg_tasks(tasks, window_sec=ACTIVE_WINDOW_SEC, now=None):
-    """Tareas 'running' de discover_bg_tasks() cuya actividad cae dentro de la
-    ventana viva -- el filtro que discover_bg_tasks() deliberadamente NO
-    aplica (su contrato es censar TODO lo que hay en disco, ver su
-    docstring: 'HOY no filtra nada'). Esto es lo que la tarea 13 añade para
-    la vista viva (`--active`/default): mismo criterio de ventana que
-    discover_active()/discover_subagent_sessions(), leído SIEMPRE vía
-    live_activity_age_s() -- nunca t['activity'] a pelo.
+def find_bg_tasks(prefix, tmp_root=None, projects_root=None, now=None):
+    """Tareas BACKGROUND cuyo taskid empieza por `prefix`, buscadas por glob
+    DIRECTO -- <base>/*/*/tasks/<prefix>*.output -- en vez de censar y
+    enriquecer las ~1000+ tareas del árbol real para encontrar una.
 
-    'done'/'failed' quedan fuera aquí a propósito: esas viven bajo --tasks
-    (el histórico de tareas), no en la foto de "qué corre ahora mismo" --
-    igual que un run terminado no aparece en discover_active().
+    Usado por `--task <prefijo>`/`/api/task/<id>` (tarea 17/v0.4.0): una
+    tarea más allá del tope del dashboard (history_limit) o de la ventana de
+    'hoy' sigue siendo alcanzable por id sin pagar el escaneo completo.
+    Misma exclusión de agent-ids y mismo enriquecimiento que
+    discover_bg_tasks() (comparten _stat_bg_task_candidate/_enrich_bg_task),
+    pero SOLO sobre los pocos ficheros que matchean el patrón -- nunca sobre
+    el resto del árbol. Devuelve la MISMA forma de dict; pick_bg_task() sigue
+    siendo quien decide qué hacer con varios matches (prefijo case-
+    insensitive, ambigüedad).
+
+    `prefix` se valida contra separadores de ruta y NUL -- construir un
+    patrón de glob con eso sería, como mínimo, buscar en el sitio
+    equivocado, y como máximo escapar del árbol de tareas esperado. []
+    (nunca una excepción) si `prefix` está vacío o no pasa la validación.
+    glob.escape() sobre el resto: un prefijo con '*'/'?'/'[' no debe
+    interpretarse como patrón, sólo como texto literal + el '*' final que
+    esta función añade a propósito.
+    """
+    if not prefix:
+        return []
+    if os.sep in prefix or (os.altsep and os.altsep in prefix) \
+            or "\x00" in prefix:
+        return []
+    now = time.time() if now is None else now
+    proot = DEFAULT_ROOT if projects_root is None else projects_root
+    out = []
+    seen_paths = set()
+    for base in _bg_tmp_bases(tmp_root):
+        pattern = os.path.join(base, "*", "*", "tasks",
+                               glob.escape(prefix) + "*.output")
+        try:
+            paths = glob.glob(pattern)
+        except OSError:
+            continue
+        for path in paths:
+            key = os.path.normcase(os.path.normpath(path))
+            if key in seen_paths:
+                continue
+            seen_paths.add(key)
+            cand = _stat_bg_task_candidate(path, now)
+            if cand is None:
+                continue
+            out.append(_enrich_bg_task(cand, proot))
+    out.sort(key=lambda t: (-live_activity_of(t), str(t.get("taskid"))))
+    return out
+
+
+def live_bg_tasks(tasks, window_sec=ACTIVE_WINDOW_SEC, now=None, since=None):
+    """Tareas 'running' de discover_bg_tasks() que además pasan un gate de
+    actividad -- el filtro que discover_bg_tasks() deliberadamente NO aplica
+    por sí sola (su contrato es censar lo que hay en disco, acotado por su
+    propio since/limit si se le pasan). Esto es lo que la vista viva
+    (`--active`/default) añade encima: 'done'/'failed' quedan fuera aquí a
+    propósito -- esas viven bajo --tasks (el histórico), no en la foto de
+    "qué corre ahora mismo" -- igual que un run terminado no aparece en
+    discover_active().
+
+    Dos modos de gate, léelos siempre vía los accesores del inspector, nunca
+    t['activity'] a pelo:
+
+    - `since` (tarea 17/v0.4.0, gate de "HOY"): si no es None, sustituye la
+      ventana por un corte ABSOLUTO -- se queda con las tareas cuya
+      live_activity_of() sea >= since (p.ej. _midnight_today()). Motivación
+      del usuario: "nada corriendo más allá de hoy".
+    - `window_sec` (comportamiento previo, RETROCOMPATIBLE): si `since` es
+      None, cae al criterio de ventana relativa de antes -- live_activity_
+      age_s() <= window_sec segundos desde 'now'.
     """
     now = time.time() if now is None else now
     out = []
     for t in tasks:
         if t.get("state") != "running":
             continue
-        age = live_activity_age_s(t, now)
-        if age is None or age > window_sec:
-            continue
+        if since is not None:
+            act = live_activity_of(t)
+            if not act or act < since:
+                continue
+        else:
+            age = live_activity_age_s(t, now)
+            if age is None or age > window_sec:
+                continue
         out.append(t)
     return out
 
@@ -1486,18 +1647,24 @@ def read_task_output_tail(path, max_lines=TASK_TAIL_MAX_LINES,
     return text, truncated
 
 
-def print_bg_tasks_md(tasks, title="🗒️ Tareas background"):
+def print_bg_tasks_md(tasks, title="🗒️ Tareas background", show_count=True):
     """Listado plano de tareas -- PARIDAD con print_subagent_sessions_md en
     estructura (tabla + estado), pero sin agrupar: una tarea no pertenece a
     ninguna jerarquía, así que una sola tabla basta. Usado por `--tasks`
     (todas, cualquier estado) y por la vista viva (sólo las 'running', via
-    live_bg_tasks()) con un título distinto."""
+    live_bg_tasks()) con un título distinto.
+
+    `show_count` (tarea 17/v0.4.0): si False, NO se añade '(N)' tras el
+    título -- para cuando el propio `title` ya lleva el recuento incrustado
+    en su texto (p.ej. "mostrando N recientes" de --tasks, acotado por
+    history_limit) y un '(N)' repetido detrás sería ruido, no información."""
     if not tasks:
         print("_No hay ninguna tarea background en disco ahora mismo._  \n"
               "(lanzadas con `Bash(run_in_background=true)`)")
         return
     now = time.time()
-    print(f"## {title} ({len(tasks)})\n")
+    count_suffix = f" ({len(tasks)})" if show_count else ""
+    print(f"## {title}{count_suffix}\n")
     print("| taskid | estado | comando | exit | actividad | tamaño |")
     print("|---|---|---|--:|---|--:|")
     for t in tasks:
@@ -1510,13 +1677,15 @@ def print_bg_tasks_md(tasks, title="🗒️ Tareas background"):
     print()
 
 
-def print_bg_tasks_text(tasks, title="TAREAS BACKGROUND"):
+def print_bg_tasks_text(tasks, title="TAREAS BACKGROUND", show_count=True):
+    """Ver print_bg_tasks_md() -- mismo `show_count` (tarea 17/v0.4.0)."""
     if not tasks:
         print("No hay ninguna tarea background en disco ahora mismo. "
               "(lanzadas con Bash(run_in_background=true))")
         return
     now = time.time()
-    print(f"🗒️ {title} ({len(tasks)})")
+    count_suffix = f" ({len(tasks)})" if show_count else ""
+    print(f"🗒️ {title}{count_suffix}")
     for t in tasks:
         exit_code = t.get("exit")
         print(f"    {_bg_task_state_label(t.get('state'))}  "
@@ -1596,9 +1765,13 @@ def bg_task_to_dict(t, now=None):
 
 
 def pick_bg_task(tasks, query):
-    """Tareas de discover_bg_tasks() cuyo taskid empieza por `query`
-    (case-insensitive) -- mismo criterio de PREFIJO que --agent/--session:
-    lo que se ve en pantalla puede ir truncado, así que basta el principio.
+    """Tareas de discover_bg_tasks()/find_bg_tasks() cuyo taskid empieza por
+    `query` (case-insensitive) -- mismo criterio de PREFIJO que
+    --agent/--session: lo que se ve en pantalla puede ir truncado, así que
+    basta el principio. Tarea 17/v0.4.0: el llamante típico ya no es
+    discover_bg_tasks() (censo completo) sino find_bg_tasks() (glob acotado
+    por el propio prefijo) -- esta función se limita a elegir/desambiguar
+    entre los pocos resultados que le lleguen, sea cual sea su origen.
     Lista vacía si `query` es None/vacío o no casa nada; nunca lanza."""
     if not query:
         return []
@@ -3675,6 +3848,12 @@ def main():
     # find_agent_hits() de más abajo (el mismo patrón que active_window).
     silent_sec = settings["agent_silent_sec"]
 
+    # 'history_limit' (tarea 17/v0.4.0): mismo patrón que agent_silent_sec --
+    # sin flag de CLI propio, settings file > default de fábrica, resuelto
+    # UNA vez aquí y pasado explícito a discover_bg_tasks()/live_bg_tasks()
+    # más abajo (--tasks, --active, vista viva por defecto).
+    history_limit = settings["history_limit"]
+
     if not os.path.isdir(args.root):
         print(f"No existe el directorio de proyectos: {args.root}",
               file=sys.stderr)
@@ -3767,21 +3946,37 @@ def main():
     # `||`, y un exit != 0 re-ejecutaría el script entero con el siguiente
     # intérprete.
     if args.tasks:
+        # Tarea 17/v0.4.0: acotado a HOY (since=_midnight_today) y a
+        # history_limit tareas -- ya NO enriquece el censo completo (~1000+
+        # .output en el árbol real). Una tarea más antigua sigue siendo
+        # alcanzable por id vía --task (find_bg_tasks, sin este tope).
+        now = time.time()
         tasks = discover_bg_tasks(tmp_root=args.tmp_root,
                                   projects_root=args.root,
-                                  window_sec=args.active_window)
+                                  window_sec=args.active_window, now=now,
+                                  since=_midnight_today(now),
+                                  limit=history_limit)
         if args.json:
             print(json.dumps([bg_task_to_dict(t) for t in tasks],
                              ensure_ascii=False, indent=2))
             return
-        (print_bg_tasks_md if args.markdown else print_bg_tasks_text)(tasks)
+        title_md = f"🗒️ Tareas background (mostrando {len(tasks)} recientes)"
+        title_text = f"TAREAS BACKGROUND (mostrando {len(tasks)} recientes)"
+        if args.markdown:
+            print_bg_tasks_md(tasks, title=title_md, show_count=False)
+        else:
+            print_bg_tasks_text(tasks, title=title_text, show_count=False)
         return
 
     if args.task:
-        tasks = discover_bg_tasks(tmp_root=args.tmp_root,
-                                  projects_root=args.root,
-                                  window_sec=args.active_window)
-        hits = pick_bg_task(tasks, args.task)
+        # Tarea 17/v0.4.0: find_bg_tasks() busca DIRECTO por prefijo (glob
+        # acotado) en vez de censar+enriquecer todo el árbol para una sola
+        # tarea -- alcanza tareas más allá de history_limit/hoy sin pagar
+        # ese escaneo. pick_bg_task() sigue siendo quien desambigua.
+        hits = pick_bg_task(
+            find_bg_tasks(args.task, tmp_root=args.tmp_root,
+                         projects_root=args.root),
+            args.task)
         if not hits:
             msg = (f"_No hay ninguna tarea que case con `{args.task}`._"
                    if args.markdown else
@@ -3824,7 +4019,12 @@ def main():
         # ('workflow-run' vs 'subagent-session' vs 'task') en la lista plana.
         # Tarea 13: también las tareas BACKGROUND 'running' dentro de la
         # ventana viva (live_bg_tasks()) — done/failed quedan fuera, igual
-        # que en la vista markdown/texto.
+        # que en la vista markdown/texto. Tarea 17/v0.4.0: además, gate de
+        # HOY (since=_midnight_today) — "nada corriendo más allá de hoy" — y
+        # discover_bg_tasks() acotado a history_limit para no enriquecer el
+        # censo completo en esta rama tampoco.
+        _now = time.time()
+        _since_today = _midnight_today(_now)
         print(json.dumps(
             [live_model_to_dict(m)
              for m in discover_active(args.root, args.active_window,
@@ -3837,8 +4037,10 @@ def main():
                for t in live_bg_tasks(
                    discover_bg_tasks(tmp_root=args.tmp_root,
                                      projects_root=args.root,
-                                     window_sec=args.active_window),
-                   args.active_window)],
+                                     window_sec=args.active_window,
+                                     now=_now, since=_since_today,
+                                     limit=history_limit),
+                   args.active_window, now=_now, since=_since_today)],
             ensure_ascii=False, indent=2))
         return
 
@@ -3867,11 +4069,18 @@ def main():
                                               silent_sec=silent_sec)
         # Tarea 13: la vista viva por defecto también incluye las tareas
         # BACKGROUND 'running' dentro de la ventana (live_bg_tasks()) —
-        # done/failed quedan para --tasks, no para "qué corre ahora".
+        # done/failed quedan para --tasks, no para "qué corre ahora". Tarea
+        # 17/v0.4.0: gate de HOY (since=_midnight_today) — una tarea
+        # 'running' huérfana de ayer no debe seguir apareciendo como si
+        # estuviera en marcha — y discover_bg_tasks() acotado a
+        # history_limit (margen: sólo se enriquecen las más recientes).
+        _now = time.time()
+        _since_today = _midnight_today(_now)
         bg_tasks = live_bg_tasks(
             discover_bg_tasks(tmp_root=args.tmp_root, projects_root=args.root,
-                              window_sec=args.active_window),
-            args.active_window)
+                              window_sec=args.active_window, now=_now,
+                              since=_since_today, limit=history_limit),
+            args.active_window, now=_now, since=_since_today)
         (print_active_all_md if args.markdown
          else print_active_all_text)(active, sessions, bg_tasks)
         return

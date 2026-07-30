@@ -10,6 +10,7 @@ import os
 import tempfile
 import time
 import unittest
+import unittest.mock
 
 import fixtures
 
@@ -79,7 +80,7 @@ class TestHealth(ApiTestCase):
     def test_health(self):
         h = self.get("/api/health")
         self.assertTrue(h["ok"])
-        self.assertEqual(h["version"], "0.3.0")
+        self.assertEqual(h["version"], "0.4.0")
         self.assertEqual(h["root"], self.root)
 
 
@@ -167,6 +168,65 @@ class TestIndexTasks(ApiTestCase):
         # dashboard enseña done/failed también, no sólo lo que corre ahora
         states = {t["state"] for t in self.get("/api/index")["tasks"]}
         self.assertEqual(states, {"done", "failed", "running"})
+
+
+class TestIndexTasksBounded(unittest.TestCase):
+    """/api/index (tarea 17/v0.4.0): 'tasks' YA NO es el censo completo --
+    va acotado por history_limit (más el gate de "hoy", ver
+    ws._midnight_today). Árbol PROPIO con más tareas que el tope, sin las
+    tres de fixtures.build_tree(), para que el recuento sea inequívoco."""
+
+    N = 10
+    LIMIT = 4
+
+    def setUp(self):
+        self.web = fixtures.load_web()
+        self.tmp = tempfile.TemporaryDirectory()
+        self.tmproot = tempfile.TemporaryDirectory()
+        self.root = fixtures.build_tree(self.tmp.name)  # SIN tmp_root: 0 tareas
+        for i in range(self.N):
+            path = fixtures.task_output_path(
+                self.tmproot.name, "tidx%02d" % i, session="sess-idxcap")
+            fixtures._w(path, "salida %d\n" % i)
+            fixtures.age_files(self.N - i, path)
+        self.srv, self.base = fixtures.start_server(
+            self.web, self.root, tmp_root=self.tmproot.name,
+            history_limit=self.LIMIT)
+
+    def tearDown(self):
+        self.srv.shutdown()
+        self.srv.server_close()
+        self.tmp.cleanup()
+        self.tmproot.cleanup()
+
+    def test_tasks_is_bounded_to_the_limit(self):
+        tasks = fixtures.get_json(self.base, "/api/index")["tasks"]
+        self.assertEqual(len(tasks), self.LIMIT)
+        # las LIMIT más RECIENTES (índice alto -> mtime más nuevo, ver setUp)
+        got_ids = {t["taskid"] for t in tasks}
+        expected_ids = {"tidx%02d" % i
+                        for i in range(self.N - self.LIMIT, self.N)}
+        self.assertEqual(got_ids, expected_ids)
+
+    def test_second_tick_does_not_reenrich_beyond_the_cap(self):
+        # session_task_info() es la fase CARA (parsea la sesión padre) --
+        # cada tick de /api/index debe llamarla A LO SUMO LIMIT veces,
+        # nunca las N candidatas del árbol completo.
+        calls = []
+        real = self.web.ws.session_task_info
+
+        def spy(path):
+            calls.append(path)
+            return real(path)
+
+        with unittest.mock.patch.object(self.web.ws, "session_task_info",
+                                        spy):
+            fixtures.get_json(self.base, "/api/index")
+            first_tick = len(calls)
+            fixtures.get_json(self.base, "/api/index")
+            second_tick = len(calls) - first_tick
+        self.assertLessEqual(first_tick, self.LIMIT)
+        self.assertLessEqual(second_tick, self.LIMIT)
 
 
 class TestTaskDetail(ApiTestCase):
