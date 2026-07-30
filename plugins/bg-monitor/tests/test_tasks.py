@@ -331,6 +331,135 @@ class TestBgTaskEndedState(TaskDiscoveryCase):
         self.assertEqual(hits[0]["state"], "ended")
 
 
+# --- F1 (review real, #bzc2a1f1a): notificación PRESENTE pero sin desenlace
+# reconocible -- el MISMO bug con 'info' no-None en vez de None. ------------
+class TestBgTaskStateTypeGuards(unittest.TestCase):
+    """_bg_task_state() en aislamiento: un 'exit' no-int (string/float/bool)
+    o un 'status' no-str NUNCA cuentan como desenlace definitivo -- caen al
+    gate de recencia igual que 'info' ausente. exit==0 SIGUE siendo
+    definitivo (0 es un código tan real como cualquier otro; el guard es de
+    TIPO, no de valor)."""
+
+    def test_non_int_exit_is_not_definitive(self):
+        self.assertEqual(
+            ws._bg_task_state({"status": None, "exit": "0"}, age=9999,
+                              running_sec=300),
+            "ended")
+        self.assertEqual(
+            ws._bg_task_state({"status": None, "exit": 0.0}, age=9999,
+                              running_sec=300),
+            "ended")
+
+    def test_non_str_status_is_not_definitive(self):
+        self.assertEqual(
+            ws._bg_task_state({"status": 1, "exit": None}, age=9999,
+                              running_sec=300),
+            "ended")
+
+    def test_bool_exit_is_not_definitive(self):
+        # isinstance(True, int) es True en Python -- guard EXPLÍCITO para no
+        # colar un exit==True/False como si fuese un código real.
+        self.assertEqual(
+            ws._bg_task_state({"status": None, "exit": False}, age=9999,
+                              running_sec=300),
+            "ended")
+        self.assertEqual(
+            ws._bg_task_state({"status": None, "exit": True}, age=9999,
+                              running_sec=300),
+            "ended")
+
+    def test_recognized_exit_zero_is_still_definitive_done(self):
+        self.assertEqual(
+            ws._bg_task_state({"status": None, "exit": 0}, age=9999,
+                              running_sec=300),
+            "done")
+
+    def test_no_info_and_no_age_is_ended_never_running(self):
+        # sin notificación Y sin reloj legible (age=None) -- nunca 'running'
+        # por defecto de ausencia.
+        self.assertEqual(ws._bg_task_state(None, age=None, running_sec=300),
+                         "ended")
+
+
+class TestBgTaskMalformedNotificationEndedState(unittest.TestCase):
+    """Regresión F1 (#bzc2a1f1a, review real): una notificación PRESENTE en
+    la sesión padre pero SIN <status> reconocido y SIN exit code (parcial o
+    malformada -- p.ej. sin <tool-use-id>, "No completion record was found
+    ...") NO es evidencia de que la tarea siga viva. Antes de este fix se
+    colaba en 'running' incondicional por el catch-all de 'info is not
+    None'; una tarea de 2h de edad con basura en vez de notificación se
+    quedaba "en curso" para siempre -- el MISMO bug que 'sin notificación en
+    absoluto', sólo que con 'info' no-None."""
+
+    TASK_ID = "tmalformed1"
+    SESSION = "sess-malformed-notif"
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.tmproot = tempfile.TemporaryDirectory()
+        self.root = self.tmp.name
+
+    def tearDown(self):
+        self.tmp.cleanup()
+        self.tmproot.cleanup()
+
+    def _write_malformed_notification(self):
+        # SIN <status> y SIN "exit code N" en el summary -- session_task_
+        # info() debe indexar la tarea (info no-None) con status=exit=None.
+        parent = ws.parent_session_path(self.root, fixtures.CWD_ENC,
+                                        self.SESSION)
+        fixtures._w(parent, fixtures.jl(
+            {"type": "queue-operation", "operation": "task-notification",
+             "content": (
+                 "<task-notification>\n"
+                 "<task-id>%s</task-id>\n"
+                 "<output-file>/tmp/x/%s.output</output-file>\n"
+                 "<summary>No completion record was found for this "
+                 "background shell command from the previous session."
+                 "</summary>\n"
+                 "</task-notification>" % (self.TASK_ID, self.TASK_ID))}))
+
+    def _write_output(self):
+        return fixtures.task_output_path(self.tmproot.name, self.TASK_ID,
+                                         session=self.SESSION)
+
+    def discover(self):
+        return ws.discover_bg_tasks(tmp_root=self.tmproot.name,
+                                    projects_root=self.root)
+
+    def test_malformed_notification_is_present_but_not_definitive(self):
+        # confirma el escenario: la notificación SÍ existe (info no-None)
+        # pero ni status ni exit dicen nada -- es EXACTAMENTE el caso real
+        # medido (#bzc2a1f1a: command=None, status=None, exit=None).
+        self._write_malformed_notification()
+        parent = ws.parent_session_path(self.root, fixtures.CWD_ENC,
+                                        self.SESSION)
+        info = ws.session_task_info(parent).get(self.TASK_ID)
+        self.assertIsNotNone(info)
+        self.assertIsNone(info["status"])
+        self.assertIsNone(info["exit"])
+
+    def test_malformed_notification_with_stale_mtime_is_ended(self):
+        # LA regresión: MISMA notificación basura, pero el .output lleva más
+        # del running_sec de fábrica sin escribirse -- ya NO puede ser
+        # 'running' para siempre.
+        self._write_malformed_notification()
+        path = self._write_output()
+        fixtures._w(path, "salida vieja\n")
+        fixtures.age_files(ws.TASK_RUNNING_SEC + 60, path)
+        t = next(x for x in self.discover() if x["taskid"] == self.TASK_ID)
+        self.assertEqual(t["state"], "ended")
+
+    def test_malformed_notification_with_fresh_mtime_is_running(self):
+        # la MISMA notificación basura, pero actividad reciente -- sigue
+        # siendo 'running' (no penalizamos una tarea que de verdad escribe).
+        self._write_malformed_notification()
+        path = self._write_output()
+        fixtures._w(path, "salida reciente\n")
+        t = next(x for x in self.discover() if x["taskid"] == self.TASK_ID)
+        self.assertEqual(t["state"], "running")
+
+
 class TestDiscoverBgTasksMissingParent(TaskDiscoveryCase):
     """Un .output cuya sesión padre NO existe en absoluto bajo projects_root:
     la tarea sigue apareciendo -- id + mtime, status None, running, sin

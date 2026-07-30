@@ -1494,35 +1494,47 @@ def _bg_task_state(info, age=None, running_sec=TASK_RUNNING_SEC):
     """{command,status,exit} de session_task_info() (o None si la tarea no
     tiene notificación) -> 'running'/'done'/'failed'/'ended'.
 
-    Con notificación: 'failed' si el status ya viene mapeado a 'failed'
-    (completed/failed/killed/stopped -> ver _TASK_STATUS_MAP) o si el exit
-    code es distinto de 0; 'done' si el status es 'done' o el exit es 0;
-    cualquier otra cosa (un status nuevo que el CLI empiece a emitir mañana,
-    sin exit code) se deja en 'running' -- la respuesta honesta a "no sé" es
-    no afirmar que terminó bien ni mal.
+    REGLA ABSOLUTA (F1 de la review real, #bzc2a1f1a -- 2h de edad seguía
+    saliendo 'running'): 'running' SIEMPRE exige actividad RECIENTE; sólo una
+    señal terminal DEFINITIVA la salta. Dos pasos, en este orden:
 
-    Sin notificación (info is None): MUCHAS tareas terminan sin que su
-    <task-notification> llegue nunca a escribirse -- la sesión que las lanzó
-    cambió de cwd, se cerró, o nadie volvió a preguntar (bug real medido en
-    el árbol del usuario: 16/30 tareas del dashboard "en curso" con el
-    .output sin tocar desde 1500-14000 s). "Sin notificación" YA NO es
-    sinónimo de "running": sólo lo es mientras la actividad es RECIENTE
-    ('age' <= running_sec, la misma edad que ya calculan live_activity_of()/
-    live_activity_age_s() sobre el .output -- una tarea viva de verdad sigue
-    escribiéndolo). Por encima del umbral, o sin ningún reloj legible
-    (age is None -- ver el guard de _enrich_bg_task), es 'ended': terminó o
-    se abandonó, no sabemos cómo -- discover_bg_tasks() no lee el CONTENIDO
-    del .output (ver su docstring), así que no hay 'done'/'failed' honesto
-    que dar aquí.
+    1. Un desenlace terminal sólo cuenta si 'info' trae ALGO reconocible: un
+       status ya mapeado a 'completed'/'failed'/'killed'/'stopped' (ver
+       _TASK_STATUS_MAP -- 'completed' es éxito, los otros tres fallo) O un
+       'exit' NUMÉRICO (int, incluido 0 -- 0 es tan definitivo como
+       cualquier otro código). 'completed'/exit==0 -> 'done';
+       'failed'/'killed'/'stopped'/exit!=0 -> 'failed'. Guardas de TIPO: un
+       'exit' no-int (una cadena, un float) o un 'status' no-str NUNCA
+       cuentan como definitivos -- se tratan como si no estuvieran.
+    2. CUALQUIER otro caso -- 'info' es None, o 'info' existe pero no trae
+       ninguna de las dos señales de arriba (una notificación MALFORMADA o
+       PARCIAL: sin <status> reconocido y sin exit code, p.ej. sin
+       <tool-use-id> o con un status nuevo que el CLI aún no mapea) -- cae al
+       MISMO gate de recencia: 'age <= running_sec' -> 'running', si no
+       'ended'. Antes de este fix una notificación presente pero SIN
+       desenlace reconocible se colaba en 'running' incondicional (el mismo
+       bug de fondo, sólo que con 'info' no-None en vez de None) -- una tarea
+       de horas de edad con una notificación basura seguía "en curso" para
+       siempre. Ahora "sin notificación" y "notificación sin desenlace" son
+       la MISMA rama: ninguna de las dos es, por sí sola, evidencia de que la
+       tarea siga viva.
+
+    'age' es la misma edad que ya calculan live_activity_of()/
+    live_activity_age_s() sobre el .output (nunca se lee su CONTENIDO, ver
+    discover_bg_tasks()) -- una tarea viva de verdad sigue escribiéndolo.
+    'ended' es un estado neutro: terminó o se abandonó, no sabemos cómo,
+    porque no hay 'done'/'failed' honesto que dar sin un desenlace
+    definitivo.
     """
     if info is not None:
         status = info.get("status")
         exit_code = info.get("exit")
-        if status == "failed" or (exit_code is not None and exit_code != 0):
+        status_ok = isinstance(status, str)
+        exit_ok = isinstance(exit_code, int) and not isinstance(exit_code, bool)
+        if (status_ok and status == "failed") or (exit_ok and exit_code != 0):
             return "failed"
-        if status == "done" or exit_code == 0:
+        if (status_ok and status == "done") or (exit_ok and exit_code == 0):
             return "done"
-        return "running"
     if age is not None and age <= running_sec:
         return "running"
     return "ended"
