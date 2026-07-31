@@ -174,7 +174,14 @@ class TestIndexTasksBounded(unittest.TestCase):
     """/api/index (tarea 17/v0.4.0): 'tasks' YA NO es el censo completo --
     va acotado por history_limit (más el gate de "hoy", ver
     ws._midnight_today). Árbol PROPIO con más tareas que el tope, sin las
-    tres de fixtures.build_tree(), para que el recuento sea inequívoco."""
+    tres de fixtures.build_tree(), para que el recuento sea inequívoco.
+
+    Fix v0.4 (F1): history_limit sigue acotando el histórico, pero YA NO a
+    una tarea 'running' de verdad (ver TestRunningTaskImmuneToHistoryCap en
+    test_tasks.py) -- así que estas N tareas se envejecen más allá de
+    TASK_RUNNING_SEC a propósito (sin notificación -> 'ended', nunca
+    'running') para que el tope siga aplicando limpio sobre ellas, sin que
+    running_bg_tasks() las readmita por la puerta de atrás."""
 
     N = 10
     LIMIT = 4
@@ -184,11 +191,12 @@ class TestIndexTasksBounded(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.tmproot = tempfile.TemporaryDirectory()
         self.root = fixtures.build_tree(self.tmp.name)  # SIN tmp_root: 0 tareas
+        base = self.web.ws.TASK_RUNNING_SEC + 100  # > running_sec -> 'ended'
         for i in range(self.N):
             path = fixtures.task_output_path(
                 self.tmproot.name, "tidx%02d" % i, session="sess-idxcap")
             fixtures._w(path, "salida %d\n" % i)
-            fixtures.age_files(self.N - i, path)
+            fixtures.age_files(base + (self.N - i), path)
         self.srv, self.base = fixtures.start_server(
             self.web, self.root, tmp_root=self.tmproot.name,
             history_limit=self.LIMIT)
@@ -227,6 +235,103 @@ class TestIndexTasksBounded(unittest.TestCase):
             second_tick = len(calls) - first_tick
         self.assertLessEqual(first_tick, self.LIMIT)
         self.assertLessEqual(second_tick, self.LIMIT)
+
+
+class TestIndexRunningTaskImmuneToCap(unittest.TestCase):
+    """/api/index -- Fix v0.4 (F1, review real): el mismo bug que
+    TestRunningTaskImmuneToHistoryCap de test_tasks.py, aquí contra el
+    dashboard. api_index() calculaba 'tasks' con discover_bg_tasks(since=
+    hoy, limit=history_limit) SOBRE TODAS las tareas de hoy -- así que en
+    una sesión concurrida, LIMIT tareas TERMINADAS con actividad más
+    reciente que una que sigue corriendo la desplazaban fuera del payload
+    entero (ni siquiera llegaba a 'tasks' para que el filtro client-side
+    'state===running' del lane «en curso» la mostrase). Ahora 'tasks' es la
+    unión de running_bg_tasks() (completo) + el histórico acotado, dedupe
+    por taskid -- ver el docstring de api_index() en bg-web.py."""
+
+    LIMIT = 3
+    RUNNING_ID = "tapiimmune1"
+    RUNNING_AGE = 60  # << TASK_RUNNING_SEC (300s de fábrica) -> 'running'
+    DONE_SESSION = "sess-api-immune-done"
+    RUNNING_SESSION = "sess-api-immune-running"
+
+    def setUp(self):
+        self.web = fixtures.load_web()
+        self.tmp = tempfile.TemporaryDirectory()
+        self.tmproot = tempfile.TemporaryDirectory()
+        self.root = fixtures.build_tree(self.tmp.name)  # SIN tmp_root
+
+        proj = os.path.join(self.root, fixtures.CWD_ENC)
+        done_recs = []
+        for i in range(self.LIMIT):
+            tid = "tdoneapi%d" % i
+            tool_use_id = "tu-api-immune-%d" % i
+            out_path = fixtures.task_output_path(
+                self.tmproot.name, tid, session=self.DONE_SESSION)
+            fixtures._w(out_path, "hecho %d\n" % i)
+            fixtures.age_files(i + 1, out_path)  # 1..LIMIT s: muy reciente
+            done_recs.append({"type": "assistant", "message": {"content": [
+                {"type": "tool_use", "id": tool_use_id, "name": "Bash",
+                 "input": {"command": "echo %d" % i,
+                          "run_in_background": True,
+                          "description": "filler done %d" % i}}]}})
+            done_recs.append({
+                "type": "queue-operation", "operation": "task-notification",
+                "sessionId": self.DONE_SESSION,
+                "content": (
+                    "<task-notification>\n"
+                    "<task-id>%s</task-id>\n"
+                    "<tool-use-id>%s</tool-use-id>\n"
+                    "<output-file>%s</output-file>\n"
+                    "<status>completed</status>\n"
+                    "<summary>Background command completed "
+                    "(exit code 0)</summary>\n"
+                    "</task-notification>" % (tid, tool_use_id, out_path))})
+        fixtures._w(os.path.join(proj, self.DONE_SESSION + ".jsonl"),
+                   fixtures.jl(*done_recs))
+
+        self.running_path = fixtures.task_output_path(
+            self.tmproot.name, self.RUNNING_ID, session=self.RUNNING_SESSION)
+        fixtures._w(self.running_path, "todavia...\n")
+        fixtures.age_files(self.RUNNING_AGE, self.running_path)
+
+        self.srv, self.base = fixtures.start_server(
+            self.web, self.root, tmp_root=self.tmproot.name,
+            history_limit=self.LIMIT)
+
+    def tearDown(self):
+        self.srv.shutdown()
+        self.srv.server_close()
+        self.tmp.cleanup()
+        self.tmproot.cleanup()
+
+    def test_history_cap_really_would_have_evicted_it(self):
+        # Confirma que la fixture reproduce el bug: el MISMO since/limit que
+        # usaba api_index() ANTES de este fix deja la running fuera.
+        now = time.time()
+        capped = self.web.ws.discover_bg_tasks(
+            tmp_root=self.tmproot.name, projects_root=self.root,
+            since=self.web.ws._midnight_today(now), limit=self.LIMIT,
+            now=now)
+        ids = {t["taskid"] for t in capped}
+        self.assertNotIn(self.RUNNING_ID, ids,
+                         "fixture mal construida: el tope no desplaza a la "
+                         "tarea running -- este test no reproduce el bug")
+
+    def test_index_tasks_still_includes_the_running_task(self):
+        tasks = fixtures.get_json(self.base, "/api/index")["tasks"]
+        by_id = {t["taskid"]: t for t in tasks}
+        self.assertIn(self.RUNNING_ID, by_id)
+        self.assertEqual(by_id[self.RUNNING_ID]["state"], "running")
+
+    def test_history_tasks_still_capped_and_no_duplication(self):
+        # El fix no vuelve 'tasks' ilimitado: el histórico (done/failed/
+        # ended) sigue acotado por LIMIT, y la running no aparece duplicada.
+        tasks = fixtures.get_json(self.base, "/api/index")["tasks"]
+        ids = [t["taskid"] for t in tasks]
+        self.assertEqual(len(ids), len(set(ids)))  # sin duplicados
+        done_ids = [tid for tid in ids if tid.startswith("tdoneapi")]
+        self.assertLessEqual(len(done_ids), self.LIMIT)
 
 
 class TestTaskDetail(ApiTestCase):

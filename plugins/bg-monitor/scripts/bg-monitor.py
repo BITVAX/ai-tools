@@ -1064,6 +1064,19 @@ def discover_subagent_sessions(root, window_sec=ACTIVE_WINDOW_SEC,
         # dato que no se tiene -- se deja pasar y que decida el gate de abajo
         # con la 'activity' completa (incluye det['end_ts'], que no depende
         # de este stat).
+        #
+        # Ojo -- el "por construcción" de arriba tiene un hueco patológico,
+        # no restructurado a propósito (demasiado raro para pagar la
+        # complejidad, ver review real): _fs_activity() DESCARTA un fichero
+        # entero cuando su mtime va por delante de 'now' más de
+        # FUTURE_GRACE_SEC (reloj futuro), mientras que la 'activity' final
+        # (_live_activity, la autoridad) SIGUE contando el timestamp del
+        # último RECORD de ese mismo fichero -- que puede ser perfectamente
+        # actual. Un fichero con mtime en el futuro lejano (paso de NTP,
+        # copia que preserva mtime) pero records con fecha de hoy pasaría
+        # este pre-filtro (se descarta como si no aportase nada) aunque el
+        # gate de abajo lo habría mantenido. Es un atajo barato con ese
+        # límite conocido, no una garantía absoluta.
         fs_activity = _fs_activity(sub_dir, now)
         if fs_activity and now - fs_activity > window_sec:
             continue
@@ -1716,6 +1729,48 @@ def live_bg_tasks(tasks, window_sec=ACTIVE_WINDOW_SEC, now=None, since=None):
                 continue
         out.append(t)
     return out
+
+
+def running_bg_tasks(tmp_root=None, projects_root=None, now=None,
+                     running_sec=TASK_RUNNING_SEC,
+                     window_sec=ACTIVE_WINDOW_SEC):
+    """Censo COMPLETO de tareas 'running' AHORA MISMO, inmune al tope de
+    history_limit -- el fix de la review real (F1, rama v0.4): las vistas
+    vivas (CLI por defecto/--active, y /api/index) llamaban a
+    discover_bg_tasks(since=_midnight_today(now), limit=history_limit) y
+    LUEGO filtraban a state=='running' con live_bg_tasks(). Ese orden es el
+    bug: el tope se aplica sobre TODAS las tareas de hoy (running + done +
+    failed) ordenadas por actividad, así que en una sesión con >= history_
+    limit tareas TERMINADAS más recientes que una que sigue corriendo, la
+    tarea viva queda fuera del top-N recortado y desaparece de "en curso" --
+    no porque no exista, sino porque perdió el sitio en la cola contra
+    tareas que ya no importan para esa vista.
+
+    La salida es barata sin pagar ese precio porque _bg_task_state() (ver su
+    docstring) es una regla ABSOLUTA, no una heurística: 'running' EXIGE
+    age <= running_sec salvo que una notificación terminal diga 'done'/
+    'failed' (y en ese caso nunca es 'running', sin importar age). Así que
+    NINGUNA tarea con actividad más vieja que running_sec (300s de fábrica --
+    unos minutos, no un día) puede estar 'running' -- basta con acotar
+    discover_bg_tasks(since=now-running_sec, limit=None) para censar TODAS
+    las candidatas posibles sin límite de cuenta (la ventana ya es minúscula
+    frente al árbol completo) y filtrar el puñado de supervivientes a
+    state=='running'. Esto es la fuente AUTORITATIVA de "qué corre ahora":
+    la vista viva del CLI y api_index() la usan en vez de la porción
+    'running' del histórico acotado por history_limit. `live_bg_tasks()`
+    sigue existiendo (y probada) para quien ya tenga una lista descubierta y
+    sólo quiera filtrarla -- esta función hace su propio discover_bg_tasks()
+    con la ventana correcta para el caso "quiero TODAS las que corren".
+
+    'window_sec' se acepta por paridad de firma con discover_bg_tasks()/
+    live_bg_tasks() pero no acota nada aquí -- since=now-running_sec ya es
+    un corte más estrecho que cualquier ventana relativa razonable."""
+    now = time.time() if now is None else now
+    since = now - running_sec
+    tasks = discover_bg_tasks(tmp_root=tmp_root, projects_root=projects_root,
+                              window_sec=window_sec, now=now, since=since,
+                              limit=None, running_sec=running_sec)
+    return [t for t in tasks if t.get("state") == "running"]
 
 
 _BG_TASK_STATE_LABEL = {
@@ -4156,14 +4211,18 @@ def main():
         # sesiones de subagentes puros — el mismo censo que ya se pinta en
         # markdown/texto, ahora también aquí. 'kind' distingue cada entrada
         # ('workflow-run' vs 'subagent-session' vs 'task') en la lista plana.
-        # Tarea 13: también las tareas BACKGROUND 'running' dentro de la
-        # ventana viva (live_bg_tasks()) — done/failed quedan fuera, igual
-        # que en la vista markdown/texto. Tarea 17/v0.4.0: además, gate de
-        # HOY (since=_midnight_today) — "nada corriendo más allá de hoy" — y
-        # discover_bg_tasks() acotado a history_limit para no enriquecer el
-        # censo completo en esta rama tampoco.
+        # Tarea 13: también las tareas BACKGROUND 'running' — done/failed
+        # quedan fuera, igual que en la vista markdown/texto. Fix v0.4 (F1,
+        # review real): el censo 'running' viene de running_bg_tasks(), NO
+        # de filtrar discover_bg_tasks(limit=history_limit) — ese tope se
+        # aplica a TODAS las tareas de hoy (running+done+failed) ordenadas
+        # por actividad, así que en una sesión concurrida >= history_limit
+        # tareas TERMINADAS más recientes pueden desplazar a una tarea que
+        # SIGUE corriendo fuera del top-N y hacerla desaparecer de "en
+        # curso" pese a estar viva. running_bg_tasks() censa sin ese tope —
+        # ver su docstring: 'running' exige actividad <= task_running_sec,
+        # así que la ventana que necesita recorrer es minúscula.
         _now = time.time()
-        _since_today = _midnight_today(_now)
         print(json.dumps(
             [live_model_to_dict(m)
              for m in discover_active(args.root, args.active_window,
@@ -4173,14 +4232,11 @@ def main():
                                                     args.active_window,
                                                     silent_sec=silent_sec)]
             + [bg_task_to_dict(t)
-               for t in live_bg_tasks(
-                   discover_bg_tasks(tmp_root=args.tmp_root,
-                                     projects_root=args.root,
-                                     window_sec=args.active_window,
-                                     now=_now, since=_since_today,
-                                     limit=history_limit,
-                                     running_sec=task_running_sec),
-                   args.active_window, now=_now, since=_since_today)],
+               for t in running_bg_tasks(tmp_root=args.tmp_root,
+                                         projects_root=args.root,
+                                         now=_now,
+                                         running_sec=task_running_sec,
+                                         window_sec=args.active_window)],
             ensure_ascii=False, indent=2))
         return
 
@@ -4208,20 +4264,20 @@ def main():
         sessions = discover_subagent_sessions(args.root, args.active_window,
                                               silent_sec=silent_sec)
         # Tarea 13: la vista viva por defecto también incluye las tareas
-        # BACKGROUND 'running' dentro de la ventana (live_bg_tasks()) —
-        # done/failed quedan para --tasks, no para "qué corre ahora". Tarea
-        # 17/v0.4.0: gate de HOY (since=_midnight_today) — una tarea
-        # 'running' huérfana de ayer no debe seguir apareciendo como si
-        # estuviera en marcha — y discover_bg_tasks() acotado a
-        # history_limit (margen: sólo se enriquecen las más recientes).
+        # BACKGROUND 'running' — done/failed quedan para --tasks, no para
+        # "qué corre ahora". Fix v0.4 (F1, review real): running_bg_tasks(),
+        # NO la porción 'running' de discover_bg_tasks(limit=history_limit)
+        # — ese tope, aplicado sobre TODAS las tareas de hoy ordenadas por
+        # actividad, puede desplazar a una tarea que sigue corriendo fuera
+        # del top-N si >= history_limit tareas TERMINADAS son más recientes,
+        # haciéndola desaparecer de "en curso" pese a estar viva. Ver el
+        # docstring de running_bg_tasks() para por qué censar SIN tope es
+        # barato aquí (la ventana running_sec es minúscula).
         _now = time.time()
-        _since_today = _midnight_today(_now)
-        bg_tasks = live_bg_tasks(
-            discover_bg_tasks(tmp_root=args.tmp_root, projects_root=args.root,
-                              window_sec=args.active_window, now=_now,
-                              since=_since_today, limit=history_limit,
-                              running_sec=task_running_sec),
-            args.active_window, now=_now, since=_since_today)
+        bg_tasks = running_bg_tasks(tmp_root=args.tmp_root,
+                                    projects_root=args.root, now=_now,
+                                    running_sec=task_running_sec,
+                                    window_sec=args.active_window)
         (print_active_all_md if args.markdown
          else print_active_all_text)(active, sessions, bg_tasks)
         return

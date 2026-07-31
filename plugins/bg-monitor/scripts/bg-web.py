@@ -350,6 +350,22 @@ def api_index(root, window, silent_sec=ws.AGENT_SILENT_SEC, tmp_root=None,
     aquí — son fuentes independientes, cada una con su propia sección en el
     payload.
 
+    Fix v0.4 (F1, review real): ese `limit=history_limit` se aplica sobre
+    TODAS las tareas de hoy (running+done+failed) ordenadas por actividad,
+    así que en una sesión concurrida >= history_limit tareas TERMINADAS más
+    recientes que una que SIGUE corriendo la desplazan fuera del top-N y la
+    tarea viva desaparece del payload — el lane "en curso" del dashboard
+    (`tasksRunning` en la SPA, filtrado client-side sobre `t.state==
+    "running"`) la pierde aunque siga viva. `tasks` ahora es la UNIÓN de
+    `ws.running_bg_tasks()` (censo COMPLETO de 'running' ahora mismo, sin
+    tope — ver su docstring: barato porque 'running' exige actividad <=
+    task_running_sec, una ventana minúscula) con el histórico acotado de
+    siempre, dedupe por taskid (gana la entrada de running_bg_tasks() si
+    ambas listas traen la misma tarea). La FORMA del payload no cambia —
+    sigue siendo `tasks: [...]`, la SPA sigue partiéndolo en "en curso"/
+    "reciente" por `t.state` sin tocar JS — sólo que ahora ninguna tarea
+    'running' de verdad puede faltar por el cap.
+
     'silent_sec' (tarea 16, F1) es el umbral running/silent, resuelto una vez
     en main() desde .claude/bg-monitor.local.md y pasado explícito en CADA
     llamada — el dashboard sondea esto cada 2 s, así que "resuelto una vez"
@@ -410,13 +426,26 @@ def api_index(root, window, silent_sec=ws.AGENT_SILENT_SEC, tmp_root=None,
     subs = [_session_index_card(s, now) for s in sessions]
     flat = [ws.flat_agent_to_dict(e, now)
             for e in ws.flat_agents_from(active, sessions)]
-    tasks = [ws.bg_task_to_dict(t, now)
-             for t in ws.discover_bg_tasks(tmp_root=tmp_root,
-                                           projects_root=root,
-                                           window_sec=window, now=now,
-                                           since=ws._midnight_today(now),
-                                           limit=history_limit,
-                                           running_sec=running_sec)]
+    # Unión running-set-primero + histórico acotado, dedupe por taskid — ver
+    # el docstring de arriba (Fix v0.4/F1): garantiza que NINGUNA tarea
+    # 'running' de verdad falte del payload por el cap de history_limit.
+    running_now = ws.running_bg_tasks(tmp_root=tmp_root, projects_root=root,
+                                      now=now, running_sec=running_sec,
+                                      window_sec=window)
+    history_tasks = ws.discover_bg_tasks(tmp_root=tmp_root,
+                                         projects_root=root,
+                                         window_sec=window, now=now,
+                                         since=ws._midnight_today(now),
+                                         limit=history_limit,
+                                         running_sec=running_sec)
+    seen_taskids = set()
+    tasks = []
+    for t in running_now + history_tasks:
+        tid = t.get("taskid")
+        if tid in seen_taskids:
+            continue
+        seen_taskids.add(tid)
+        tasks.append(ws.bg_task_to_dict(t, now))
     return {"active": act, "history": hist,
             "subagentSessions": subs, "flatAgents": flat, "tasks": tasks}
 

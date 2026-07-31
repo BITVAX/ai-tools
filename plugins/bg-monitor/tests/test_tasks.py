@@ -26,6 +26,7 @@ import json
 import os
 import sys
 import tempfile
+import time
 import unittest
 import unittest.mock
 from contextlib import redirect_stdout
@@ -1037,6 +1038,140 @@ class TestTasksInLiveView(CliTasksBase):
         data = json.loads(out)
         task_entries = [d for d in data if d.get("kind") == "task"]
         self.assertEqual(task_entries, [])
+
+
+class TestRunningTaskImmuneToHistoryCap(unittest.TestCase):
+    """Fix v0.4 (F1, review real): una tarea 'running' de verdad NUNCA puede
+    desaparecer de la vista viva (CLI por defecto / --active / --json
+    --active) por el tope de history_limit. Antes de este fix, la vista viva
+    llamaba discover_bg_tasks(since=hoy, limit=history_limit) y DESPUÉS
+    filtraba a state=='running' (live_bg_tasks()) -- pero ese `limit` se
+    aplica sobre TODAS las tareas de hoy (running+done+failed) ordenadas por
+    actividad, así que en una sesión concurrida >= history_limit tareas
+    TERMINADAS con actividad más reciente que la que sigue corriendo la
+    desplazaban fuera del top-N recortado, y la tarea viva desaparecía de
+    "en curso" sin haber terminado. running_bg_tasks() (censo separado, sin
+    tope -- ver su docstring en bg-monitor.py) es ahora la fuente de la
+    vista viva.
+
+    Fixture EXACTA del bug: history_limit muy pequeño (LIMIT) + LIMIT
+    tareas 'done' -- con notificación real, así que su estado está FORZADO a
+    'done' sin importar su edad -- todas con actividad MÁS reciente que una
+    tarea 'running' de verdad (sin notificación, actividad dentro de
+    task_running_sec). Bajo el tope viejo, esa running quedaba en el puesto
+    LIMIT+1 por actividad y se caía del corte."""
+
+    LIMIT = 3
+    RUNNING_ID = "trunimmune1"
+    RUNNING_AGE = 60  # << TASK_RUNNING_SEC (300s de fábrica) -> 'running'
+    DONE_SESSION = "sess-immune-done"
+    RUNNING_SESSION = "sess-immune-running"
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.tmproot = tempfile.TemporaryDirectory()
+        self.cwd = tempfile.TemporaryDirectory()
+        self.root = self.tmp.name
+        os.makedirs(os.path.join(self.cwd.name, ".claude"), exist_ok=True)
+        settings_path = os.path.join(self.cwd.name, ".claude",
+                                     "bg-monitor.local.md")
+        with open(settings_path, "w", encoding="utf-8") as fh:
+            fh.write("---\nhistory_limit: %d\n---\n" % self.LIMIT)
+
+        # LIMIT tareas 'done' -- notificación real (estado forzado, pase lo
+        # que pase su edad), todas con mtime MÁS reciente que la running de
+        # abajo -- lo que ocupa el top del tope viejo y desplaza a la viva.
+        proj = os.path.join(self.root, fixtures.CWD_ENC)
+        done_recs = []
+        for i in range(self.LIMIT):
+            tid = "tdoneimmune%d" % i
+            tool_use_id = "tu-immune-%d" % i
+            out_path = fixtures.task_output_path(
+                self.tmproot.name, tid, session=self.DONE_SESSION)
+            fixtures._w(out_path, "hecho %d\n" % i)
+            fixtures.age_files(i + 1, out_path)  # 1..LIMIT s: muy reciente
+            done_recs.append({"type": "assistant", "message": {"content": [
+                {"type": "tool_use", "id": tool_use_id, "name": "Bash",
+                 "input": {"command": "echo %d" % i,
+                          "run_in_background": True,
+                          "description": "filler done %d" % i}}]}})
+            done_recs.append({
+                "type": "queue-operation", "operation": "task-notification",
+                "sessionId": self.DONE_SESSION,
+                "content": (
+                    "<task-notification>\n"
+                    "<task-id>%s</task-id>\n"
+                    "<tool-use-id>%s</tool-use-id>\n"
+                    "<output-file>%s</output-file>\n"
+                    "<status>completed</status>\n"
+                    "<summary>Background command completed "
+                    "(exit code 0)</summary>\n"
+                    "</task-notification>" % (tid, tool_use_id, out_path))})
+        fixtures._w(os.path.join(proj, self.DONE_SESSION + ".jsonl"),
+                   fixtures.jl(*done_recs))
+
+        # La tarea que SIGUE corriendo -- sin notificación (ausente ==
+        # corriendo, ver TestSessionTaskInfo), actividad DENTRO de
+        # task_running_sec (-> 'running'), pero más VIEJA que las LIMIT
+        # 'done' de arriba: el escenario exacto del bug.
+        self.running_path = fixtures.task_output_path(
+            self.tmproot.name, self.RUNNING_ID, session=self.RUNNING_SESSION)
+        fixtures._w(self.running_path, "todavia...\n")
+        fixtures.age_files(self.RUNNING_AGE, self.running_path)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+        self.tmproot.cleanup()
+        self.cwd.cleanup()
+
+    def _cli(self, *argv):
+        old_cwd = os.getcwd()
+        os.chdir(self.cwd.name)
+        try:
+            return run_cli("--root", self.root, "--tmp-root",
+                           self.tmproot.name, *argv)
+        finally:
+            os.chdir(old_cwd)
+
+    def test_history_cap_really_would_have_evicted_it(self):
+        # Confirma que la fixture reproduce el bug de verdad: el MISMO
+        # since/limit que usaba la vista viva ANTES de este fix deja la
+        # tarea running fuera del censo acotado.
+        now = time.time()
+        capped = ws.discover_bg_tasks(
+            tmp_root=self.tmproot.name, projects_root=self.root,
+            since=ws._midnight_today(now), limit=self.LIMIT, now=now)
+        ids = {t["taskid"] for t in capped}
+        self.assertNotIn(self.RUNNING_ID, ids,
+                         "fixture mal construida: el tope no desplaza a la "
+                         "tarea running -- este test no reproduce el bug")
+
+    def test_default_markdown_view_still_shows_the_running_task(self):
+        out, code = self._cli("--markdown")
+        self.assertEqual(code, 0)
+        self.assertIn(self.RUNNING_ID, out)
+
+    def test_default_text_view_still_shows_the_running_task(self):
+        out, code = self._cli()
+        self.assertEqual(code, 0)
+        self.assertIn(self.RUNNING_ID, out)
+
+    def test_json_active_still_shows_the_running_task(self):
+        out, code = self._cli("--json", "--active")
+        self.assertEqual(code, 0)
+        data = json.loads(out)
+        ids = {e.get("taskid") for e in data if e.get("kind") == "task"}
+        self.assertIn(self.RUNNING_ID, ids)
+
+    def test_running_bg_tasks_itself_finds_it(self):
+        # Unidad, sin pasar por main(): running_bg_tasks() es la fuente
+        # nueva de la vista viva -- ver su docstring en bg-monitor.py.
+        now = time.time()
+        found = ws.running_bg_tasks(tmp_root=self.tmproot.name,
+                                    projects_root=self.root, now=now)
+        ids = {t["taskid"] for t in found}
+        self.assertIn(self.RUNNING_ID, ids)
+        self.assertTrue(all(t["state"] == "running" for t in found))
 
 
 class TestTmpRootFlagPrecedence(unittest.TestCase):
