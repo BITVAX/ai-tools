@@ -4656,6 +4656,164 @@ def write_recovery_digest(r, dest):
                   f"({len(body)} bytes) → `{dest}`")
 
 
+# --------------------------------------------------------------------------
+# --exchanges: la CONVERSACIÓN de un run entero
+#
+# --agent enseña un agente completo; --active, la última acción de cada uno.
+# Falta la vista de en medio: lo que se están diciendo TODOS los agentes de un
+# run, entrelazado por tiempo — cómo se sigue un fan-out mientras trabaja, sin
+# abrir cinco transcripts a mano.
+#
+# El orden es el RELOJ de los registros, nunca el del directorio: los ficheros
+# se listan en orden arbitrario y leerlos seguidos contaría la historia de
+# cada agente por separado, que es lo que ya hace --agent.
+# --------------------------------------------------------------------------
+
+EXCHANGES_TAIL_DEFAULT = 40
+
+
+def _run_dirs_on_disk(root):
+    """[{runId, dir, activity}] de cada subagents/workflows/wf_* del árbol."""
+    out = []
+    pattern = os.path.join(root, "*", "*", "subagents", "workflows", "wf_*")
+    for d in glob.glob(pattern):
+        if not os.path.isdir(d):
+            continue
+        act = _fs_activity(d)
+        if act is None:
+            try:
+                act = os.stat(d).st_mtime
+            except (OSError, ValueError):
+                act = 0
+        out.append({"runId": os.path.basename(d), "dir": d, "activity": act})
+    out.sort(key=lambda r: r["activity"], reverse=True)
+    return out
+
+
+def _pick_run_dir(root, query):
+    """(elegido, candidatos). Sin query, el run que ha escrito más recientemente.
+
+    Con varias coincidencias se queda con la más reciente en vez de pedir que
+    acotes: aquí la pregunta es «qué está pasando», y el run vivo es el que
+    tiene la actividad de hace un momento.
+    """
+    dirs = _run_dirs_on_disk(root)
+    names = [d["runId"] for d in dirs]
+    if not query:
+        return (dirs[0] if dirs else None), names
+    q = query.strip().lower()
+    hits = [d for d in dirs
+            if d["runId"].lower().startswith(q) or q in d["runId"].lower()]
+    return (hits[0] if hits else None), names
+
+
+def run_exchanges(root, query, tail=EXCHANGES_TAIL_DEFAULT, full=False):
+    """Los intercambios de TODOS los agentes de un run, entrelazados.
+
+    Un registro sin `timestamp` hereda el último de SU fichero: los
+    transcripts se escriben en orden, así que su sitio real es detrás del
+    anterior — no al principio (que es donde lo mandaría un `None`) ni al
+    final. `total` dice cuántos había antes de recortar a `tail`.
+    """
+    out = {"kind": "run-exchanges", "runId": None, "dir": None, "agents": 0,
+           "total": 0, "exchanges": [], "candidates": [], "error": None}
+    chosen, names = _pick_run_dir(root, query)
+    out["candidates"] = names
+    if chosen is None:
+        out["error"] = (f"ningún run casa con `{query}`" if query else
+                        "no hay ningún run con transcripts en disco")
+        return out
+    out["runId"], out["dir"] = chosen["runId"], chosen["dir"]
+    try:
+        files = sorted(f for f in os.listdir(chosen["dir"])
+                       if f.startswith("agent-") and f.endswith(".jsonl"))
+    except (OSError, ValueError) as exc:
+        out["error"] = f"no se pudo listar `{chosen['dir']}`: {exc}"
+        return out
+    out["agents"] = len(files)
+    items = []
+    for fname in files:
+        aid = fname[len("agent-"):-len(".jsonl")]
+        try:
+            with open(os.path.join(chosen["dir"], fname), "r",
+                      encoding="utf-8", errors="replace") as fh:
+                lines = fh.readlines()
+        except (OSError, ValueError):
+            continue
+        last_ts = ""
+        for ln in lines:
+            if not ln.strip():
+                continue
+            try:
+                rec = json.loads(ln)
+            except (json.JSONDecodeError, ValueError):
+                continue
+            if isinstance(rec, dict):
+                ts = rec.get("timestamp")
+                if isinstance(ts, str) and ts:
+                    last_ts = ts
+            try:
+                for e in _record_exchanges(rec, full):
+                    e = dict(e)
+                    e["agentId"] = aid
+                    e["ts"] = last_ts or None
+                    items.append((last_ts, e))
+            except (TypeError, AttributeError):
+                continue
+    items.sort(key=lambda it: it[0])          # estable: empate = orden de lectura
+    exchanges = [e for _, e in items]
+    out["total"] = len(exchanges)
+    out["exchanges"] = (exchanges[-tail:] if tail and tail > 0 else exchanges)
+    return out
+
+
+def _exchange_run_line(e):
+    """Como _exchange_line, anteponiendo de quién es (agentId abreviado)."""
+    return f"[{(e.get('agentId') or '?')[:6]}] {_exchange_line(e)}"
+
+
+def run_exchanges_to_dict(r):
+    return r          # el modelo YA es el payload (un solo dueño del formato)
+
+
+def _exchanges_candidates_lines(r, markdown):
+    lines = [f"{r['error']}."]
+    cands = r.get("candidates") or []
+    if cands:
+        lines.append("Runs con transcripts en disco:")
+        for name in cands[:MAX_CANDIDATES_LISTED]:
+            lines.append(f"- `{name}`" if markdown else f"  {name}")
+        if len(cands) > MAX_CANDIDATES_LISTED:
+            lines.append(f"… y {len(cands) - MAX_CANDIDATES_LISTED} más")
+    return lines
+
+
+def print_run_exchanges_md(r):
+    if r.get("error"):
+        for ln in _exchanges_candidates_lines(r, True):
+            print(ln)
+        return
+    print(f"## 🗣️ Conversación del run — `{r.get('runId')}`\n")
+    shown, total = len(r.get("exchanges") or []), r.get("total") or 0
+    extra = f" (últimos {shown})" if shown < total else ""
+    print(f"- {r.get('agents')} agente(s) · {total} intercambios{extra}\n")
+    print("```text")
+    for e in r.get("exchanges") or []:
+        print(_exchange_run_line(e))
+    print("```")
+
+
+def print_run_exchanges_text(r):
+    if r.get("error"):
+        for ln in _exchanges_candidates_lines(r, False):
+            print(ln)
+        return
+    print(H(f"CONVERSACIÓN DEL RUN — {r.get('runId')}"))
+    print(D(f"  {r.get('agents')} agente(s) · {r.get('total')} intercambios"))
+    for e in r.get("exchanges") or []:
+        print(f"  {_exchange_run_line(e)}")
+
+
 def pick_runs(runs, args):
     if args.run:
         sel = [(j, p) for j, p in runs
@@ -4738,6 +4896,11 @@ def main():
                     help="lee un transcript (.jsonl) o un .output DONDE ESTÉ "
                          "y lo pinta como intercambios; para cuando lo que "
                          "tienes es la ruta y no un agentId")
+    ap.add_argument("--exchanges", nargs="?", const="", default=None,
+                    metavar="RUN",
+                    help="la conversación de TODOS los agentes de un run, "
+                         "entrelazada por tiempo (def: el run que ha escrito "
+                         "más recientemente)")
     ap.add_argument("--recover", dest="recover", metavar="RUTA",
                     help="rescata de un journal.jsonl lo que sus agentes YA "
                          "devolvieron (un run muerto a medias no pierde lo "
@@ -4876,6 +5039,21 @@ def main():
         sys.exit(2)
 
     runs = discover(args.root)
+
+    # --exchanges: MISMO centinela que --work ("" = a secas, None = ausente),
+    # así que aquí y en el `if` de la vista viva se compara con `is not None`.
+    if args.exchanges is not None:
+        rx = run_exchanges(
+            args.root, args.exchanges or None,
+            tail=EXCHANGES_TAIL_DEFAULT if args.tail is None else args.tail,
+            full=args.full)
+        if args.json:
+            print(json.dumps(run_exchanges_to_dict(rx), ensure_ascii=False,
+                             indent=2))
+            return
+        (print_run_exchanges_md if args.markdown
+         else print_run_exchanges_text)(rx)
+        return
 
     # --agent es un MODO, no un adorno de --run: busca el agente en los runs
     # vivos y en los históricos y enseña su traza. Va ANTES QUE TODO LO DEMÁS,
@@ -5083,7 +5261,8 @@ def main():
     if not (args.all or args.list or args.run or args.json or args.agent
             or args.subagents or args.session or args.agents
             or args.tasks or args.task or args.work is not None
-            or args.file or args.chat or args.recover):
+            or args.file or args.chat or args.recover
+            or args.exchanges is not None):
         active = discover_active(args.root, args.active_window,
                                  silent_sec=silent_sec)
         sessions = discover_subagent_sessions(args.root, args.active_window,
