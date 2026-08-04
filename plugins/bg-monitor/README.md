@@ -7,7 +7,7 @@ las mismas capacidades (vista viva, histórico, deep-dive de un agente,
 dashboard web) más dos fuentes que `workflow-status` no ve. Ver
 [«Reemplaza a `workflow-status`»](#reemplaza-a-workflow-status) más abajo.
 
-## Las tres fuentes
+## Las cuatro fuentes
 
 - **Workflow runs** — lo que ya cubría `workflow-status`: runs lanzados con
   el tool `Workflow`, agrupados por `runId`, con sus agentes.
@@ -16,14 +16,24 @@ dashboard web) más dos fuentes que `workflow-status` no ve. Ver
   cada sesión con al menos un subagente es una "unidad", análoga a un run.
 - **Tareas en background** — comandos `Bash(run_in_background=true)`. Cada
   tarea es su propia unidad (no agrupa nada dentro).
+- **El trabajo en disco** (`:work`) — los ficheros sin commitear de un árbol.
+  No es una unidad de ejecución: es lo que las otras tres **producen**.
 
-Las tres se leen del mismo sitio y con el mismo criterio: el **censo es
-siempre lo que hay en disco** (transcript de agente / `.output` de tarea),
+Las tres primeras se leen del mismo sitio y con el mismo criterio: el **censo
+es siempre lo que hay en disco** (transcript de agente / `.output` de tarea),
 nunca el journal ni la sesión padre — esos solo aportan el estado terminal
 (`result`, `task-notification`) y algo de metadata (nombre, comando). Un
 agente o tarea es **silencioso** cuando tiene transcript pero lleva un rato
 sin escribir y nadie registró su fin — se reporta como tal («sin noticias
 hace X»), nunca como terminado por defecto.
+
+**La cuarta existe porque las tres primeras comparten un punto ciego**: leen
+lo que los agentes escriben *sobre sí mismos*, y ahí el silencio es ambiguo —
+el `.output` de una tarea terminada se **trunca a 0 bytes**, así que «vacío y
+viejo» y «corriendo en silencio» se leen igual. El trabajo producido no tiene
+esa ambigüedad: si nadie ha escrito un fichero en diez minutos, nadie está
+trabajando. Es también la única vista que **no** depende del layout empírico
+de `~/.claude/projects`.
 
 ## Las dos vistas
 
@@ -50,6 +60,11 @@ Para las tres fuentes hay siempre dos maneras de mirarlas:
 | `/bg-monitor:agents` | Listado **plano** de todos los agentes activos ahora (workflows + subagentes). |
 | `/bg-monitor:tasks` | Índice de las tareas background más RECIENTES (cualquier estado), acotado a hoy y a `history_limit` (ver settings) — una tarea más antigua sigue siendo alcanzable con `:task <id>`. |
 | `/bg-monitor:task <id>` | Detalle de UNA tarea background: comando, estado, exit code, cola de su `.output`. |
+| `/bg-monitor:work [dir]` | Qué hay **sin commitear** en un árbol y desde cuándo nadie lo toca, con veredicto (¿trabajando o todos muertos?). |
+| `/bg-monitor:exchanges [run]` | La **conversación** de todos los agentes de un run, entrelazada por tiempo. |
+| `/bg-monitor:file <ruta>` | Un transcript/`.output` leído **por su ruta**, pintado como intercambios. |
+| `/bg-monitor:chat <ruta>` | Resumen de una **sesión de chat**: span, primer mensaje humano, últimos N. |
+| `/bg-monitor:recover <journal>` | Rescata lo que los agentes de un run muerto **ya devolvieron** (`--schema`, `--out`). |
 | `/bg-monitor:web` | Monitor web (ver más abajo). |
 
 Cada subcomando es un modo del inspector (salvo `:web`, que arranca el
@@ -85,7 +100,22 @@ python3 scripts/bg-monitor.py --markdown --list
 python3 scripts/bg-monitor.py --json --active
 python3 scripts/bg-monitor.py --json --tasks
 python3 scripts/bg-monitor.py --markdown --agent <id-prefix|label>
+python3 scripts/bg-monitor.py --markdown --work [dir] [--idle-warn 120]
+python3 scripts/bg-monitor.py --markdown --exchanges [runId] [--tail 40]
+python3 scripts/bg-monitor.py --markdown --file <ruta> [--tail 24]
+python3 scripts/bg-monitor.py --markdown --chat <ruta.jsonl> [--tail 6]
+python3 scripts/bg-monitor.py --markdown --recover <journal.jsonl> [--schema]
 ```
+
+### Las cinco vistas absorbidas de los scripts sueltos
+
+`:work`, `:exchanges`, `:file`, `:chat` y `:recover` vienen de cinco helpers
+`.mjs` que vivían sueltos en un proyecto (`watch-work`, `watch-agents`,
+`peek-agent`, `peek-chat`, `recover-workflow-journal`). Al traerlos aquí se
+dejó fuera **el bucle de polling** de los dos primeros: el inspector es
+one-shot a propósito y el papel de «en vivo» lo hace el dashboard web, que ya
+refresca solo. Lo que se conserva de cada uno es lo que ninguna otra vista
+sabía hacer.
 
 ### `/bg-monitor:web` — monitor en el navegador
 

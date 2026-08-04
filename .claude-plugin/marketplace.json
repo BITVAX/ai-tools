@@ -19,7 +19,7 @@
     {
       "name": "bg-monitor",
       "source": "./plugins/bg-monitor",
-      "description": "Monitor de toda la actividad de background de Claude Code, superset de workflow-status: runs del Workflow tool, subagentes puros (Agent/Task) agrupados por sesión, y tareas Bash en background — vista en vivo, histórico, listado plano cruzando fuentes y deep-dive de un agente/sesión/tarea. Incluye un monitor web local (/bg-monitor:web, puerto 8378) con dashboard, transcript de cada agente y script del workflow, y un skill para invocarse solo. Comandos: /bg-monitor:active, :list, :all, :run, :agent, :subagents, :session, :agents, :tasks, :task, :web."
+      "description": "Monitor de toda la actividad de background de Claude Code, superset de workflow-status: runs del Workflow tool, subagentes puros (Agent/Task) agrupados por sesión, tareas Bash en background y el trabajo sin commitear que producen — vista en vivo, histórico, listado plano cruzando fuentes y deep-dive de un agente/sesión/tarea. También la conversación entrelazada de un run, un transcript leído por su ruta, el resumen de una sesión de chat y el rescate de lo que un run muerto ya devolvió. Incluye un monitor web local (/bg-monitor:web, puerto 8378) con dashboard, transcript de cada agente y script del workflow, y un skill para invocarse solo. Comandos: /bg-monitor:active, :list, :all, :run, :agent, :subagents, :session, :agents, :tasks, :task, :work, :exchanges, :file, :chat, :recover, :web."
     }
   ]
 }

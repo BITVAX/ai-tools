@@ -68,7 +68,7 @@ against real journals under `~/.claude/projects/`.
 [README](plugins/bg-monitor/README.md) for full detail — is a **superset of
 `workflow-status`**: same architecture (one CLI script + a web server that
 imports it, `FileCache`, the same defensive-reading conventions documented
-below), extended to cover **three** sources instead of one, each still read
+below), extended to cover **four** sources instead of one, each still read
 straight from disk, never assumed running:
 
 - **Workflow runs** — what `workflow-status` already covers.
@@ -77,10 +77,29 @@ straight from disk, never assumed running:
   the subagent's `toolUseId` in the parent session's `.jsonl`, not a journal.
 - **Background Bash tasks** (`run_in_background=true`) — state/exit code
   come from the parent session's `task-notification` events.
+- **The work itself** (`--work`, v0.6.0) — the uncommitted files of a tree,
+  by `git status` + mtime, with a verdict. The other three read what agents
+  write *about themselves* and share one blind spot: a finished task's
+  `.output` is **truncated to 0 bytes**, so "empty and old" and "running
+  quietly" are indistinguishable. The work product has no such ambiguity.
+  `unknown` (git did not answer) never degrades to `clean` — claiming a clean
+  tree when nothing could be read is the lie the monitor exists not to tell.
+  It is also the only view that does **not** depend on the empirical
+  `~/.claude/projects` layout.
 
 Commands: `/bg-monitor:active`, `:list`, `:all`, `:run`, `:agent`, `:web`
 (parity with `workflow-status`) plus `:subagents`, `:session`, `:agents`
-(flat cross-source list), `:tasks`, `:task` for the two new sources. Web
+(flat cross-source list), `:tasks`, `:task` for the two new sources, and
+v0.6.0's five absorbed views — `:work` (above), `:exchanges` (every agent of
+a run interleaved by clock), `:file` (a transcript read by PATH, not by id),
+`:chat` (identify a session `.jsonl` without dumping it) and `:recover`
+(salvage what a dead run already returned, `--schema`/`--out`). Those five
+come from standalone `.mjs` helpers that lived in another project
+(`watch-work`, `watch-agents`, `peek-agent`, `peek-chat`,
+`recover-workflow-journal`); the **polling loops of the first two were
+deliberately dropped** — the inspector is one-shot and the live role belongs
+to the web dashboard. `--recover --out` is the **only write** in the whole
+inspector, and only to a path the caller names. Web
 dashboard on **`http://127.0.0.1:8378`** — `workflow-status` keeps `:8377`,
 so both can run at once without colliding. Settings live in
 `.claude/bg-monitor.local.md` (port, active/silent windows, tmp root),

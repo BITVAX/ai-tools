@@ -1,7 +1,7 @@
 ---
 name: bg-monitor
-description: This skill should be used when the user asks to inspect Claude Code's background activity — "¿qué hay corriendo en background?", "¿qué agentes están activos?", "muéstrame las tareas en background", "¿sigue corriendo mi workflow?", "qué subagentes hay en marcha", "what agents are active", "what's running in the background", "is my workflow still running", "show background tasks", "check background activity", "which subagents are still going". It surfaces workflow runs, pure subagents (Agent/Task tool), and run_in_background Bash tasks from the on-disk journals/transcripts, live or historical, in the terminal or a web dashboard.
-version: 0.1.0
+description: This skill should be used when the user asks to inspect Claude Code's background activity — "¿qué hay corriendo en background?", "¿qué agentes están activos?", "muéstrame las tareas en background", "¿sigue corriendo mi workflow?", "qué subagentes hay en marcha", "¿siguen vivos o han muerto?", "¿qué han escrito?", "recupera lo que dio ese workflow", "qué sesión es este .jsonl", "what agents are active", "what's running in the background", "is my workflow still running", "are the agents dead or working", "show background tasks", "check background activity", "which subagents are still going", "recover what that run produced". It surfaces workflow runs, pure subagents (Agent/Task tool), run_in_background Bash tasks and the uncommitted work they produce, live or historical, in the terminal or a web dashboard.
+version: 0.2.0
 ---
 
 # bg-monitor
@@ -16,6 +16,16 @@ running now, what finished, and what each unit did — without re-running anythi
 Reach for this skill whenever the user wants to know the state of background activity:
 what is live, whether a run/agent/task finished, why one failed, or a detailed trace of
 one agent's tool-by-tool journal.
+
+## The fourth source: the work itself
+
+The three sources below all read what agents write **about themselves**, and share one
+blind spot: a finished task's `.output` is truncated to 0 bytes, so "empty and old" and
+"running quietly" look identical. When the question is *"are they still alive?"* rather
+than *"what did they say?"*, reach for `/bg-monitor:work [dir]` — it asks git what is
+uncommitted in a tree, sorts it by last write and returns a verdict: `clean` / `working` /
+`stalled` (nobody has written for a while: whoever was working there finished or died) /
+`unknown` (git did not answer — never downgraded to "clean").
 
 ## The three sources (one model)
 
@@ -50,7 +60,16 @@ matches the question and print its output verbatim:
 | One subagent session in detail | `/bg-monitor:session <id>` |
 | One background task (command, exit, output tail) | `/bg-monitor:task <id>` |
 | Deep-dive one agent's tool-by-tool journal | `/bg-monitor:agent <id-prefix\|label>` |
+| Are they working or dead? What has been written? | `/bg-monitor:work [dir]` |
+| The whole run's conversation, in time order | `/bg-monitor:exchanges [run]` |
+| Read a transcript/`.output` by its PATH (no id) | `/bg-monitor:file <path>` |
+| Which session is this `.jsonl`? | `/bg-monitor:chat <path>` |
+| Salvage what a dead run already returned | `/bg-monitor:recover <journal.jsonl>` |
 | Open the live web dashboard | `/bg-monitor:web` |
+
+Picking between the overlapping ones: `:agent` is one agent end to end, `:exchanges` is
+every agent of a run interleaved, `:active` is each one's last action. Use `:file` instead
+of `:agent` when what you have is a path rather than an id.
 
 The web dashboard (`/bg-monitor:web`) serves the same data at `http://127.0.0.1:8378`,
 with drill-down into per-agent transcripts, refreshing every 2 s.
@@ -67,10 +86,16 @@ python3 ${CLAUDE_PLUGIN_ROOT}/scripts/bg-monitor.py --markdown --all
 python3 ${CLAUDE_PLUGIN_ROOT}/scripts/bg-monitor.py --json --active
 python3 ${CLAUDE_PLUGIN_ROOT}/scripts/bg-monitor.py --json --tasks
 python3 ${CLAUDE_PLUGIN_ROOT}/scripts/bg-monitor.py --markdown --agent <id-prefix|label>
+python3 ${CLAUDE_PLUGIN_ROOT}/scripts/bg-monitor.py --markdown --work [dir]
+python3 ${CLAUDE_PLUGIN_ROOT}/scripts/bg-monitor.py --markdown --exchanges [runId]
+python3 ${CLAUDE_PLUGIN_ROOT}/scripts/bg-monitor.py --markdown --recover <journal.jsonl>
 ```
 
 Flags: `--active` (live, the default with no flag), `--all`, `--list`, `--run <q>`,
-`--subagents`, `--session <q>`, `--tasks`, `--task <q>`, `--agents`, `--agent <q>`; output
+`--subagents`, `--session <q>`, `--tasks`, `--task <q>`, `--agents`, `--agent <q>`,
+`--work [dir]` (+`--idle-warn <s>`), `--exchanges [run]`, `--file <path>`, `--chat <path>`
+(the last three take `--tail <n>`), `--recover <journal>` (+`--schema`, `--out <file>`);
+output
 modes `--markdown` and `--json` (default is the terminal view). Point it at another tree
 with `--root <dir>`; override the background-task temp base with `--tmp-root <dir>`; widen
 the live window with `--active-window <seconds>`.
