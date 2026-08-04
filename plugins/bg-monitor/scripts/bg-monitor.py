@@ -42,6 +42,7 @@ import json
 import math
 import os
 import re
+import subprocess
 import sys
 import tempfile
 import threading
@@ -3923,6 +3924,202 @@ def agent_hit_to_dict(hit, full=False):
 
 
 # --- selección de runs ------------------------------------------------------
+# --------------------------------------------------------------------------
+# CUARTA FUENTE: el TRABAJO en disco (--work)
+#
+# Las otras tres fuentes leen lo que los agentes escriben SOBRE SÍ MISMOS
+# (journal, transcript, .output). Todas comparten el mismo punto ciego: cuando
+# un agente calla, el disco no distingue «pensando» de «muerto» — y el
+# `.output` de una tarea terminada se TRUNCA A 0 BYTES, así que «vacío y
+# viejo» y «corriendo en silencio» se leen exactamente igual.
+#
+# El trabajo no miente: mientras algo vivo trabaja, los ficheros del working
+# tree se escriben cada pocos segundos. Esta vista pregunta a git qué hay sin
+# commitear, mira el mtime de cada fichero y da UN veredicto sobre el más
+# reciente. Es la única de las cuatro fuentes que no depende del layout
+# empírico de ~/.claude/projects.
+# --------------------------------------------------------------------------
+
+WORK_IDLE_WARN_SEC = 120  # silencio a partir del cual el árbol está parado
+GIT_TIMEOUT_SEC = 20
+
+
+def _unquote_git_path(p):
+    """Ruta tal y como la imprime git -> ruta de verdad.
+
+    Con `core.quotePath` (el default) git entrecomilla la ruta en cuanto lleva
+    espacios o bytes no ASCII y escapa `"` y `\\`. Se deshacen esos dos
+    escapes y nada más: los escapes octales de un nombre no-UTF8 se dejan tal
+    cual —una ruta rara pintada literal es un mal menor frente a un decode que
+    puede reventar— y el mtime de esa entrada saldrá como «no se sabe».
+    """
+    if len(p) >= 2 and p.startswith('"') and p.endswith('"'):
+        p = p[1:-1].replace('\\"', '"').replace("\\\\", "\\")
+    return p
+
+
+def parse_git_status_lines(lines):
+    """Líneas de `git status --porcelain=v1` -> [{status, path}].
+
+    El formato es `XY <ruta>`, con X e Y significativos incluso cuando son
+    espacios (` M` = modificado sin añadir al índice, `??` = sin trackear), y
+    un rename llega como `R  origen -> destino`. Del rename nos quedamos con
+    el DESTINO: es el fichero que existe en disco y cuyo mtime vamos a mirar.
+    Una línea corta o vacía cuesta esa línea, nunca el listado.
+    """
+    out = []
+    for raw in lines or []:
+        if not isinstance(raw, str) or len(raw) < 4:
+            continue
+        status = raw[:2].strip() or "?"
+        path = raw[3:]
+        if " -> " in path:                    # rename/copy: XY origen -> destino
+            path = path.split(" -> ", 1)[1]
+        path = _unquote_git_path(path).strip()
+        if not path:
+            continue
+        out.append({"status": status, "path": path})
+    return out
+
+
+def _git_status_entries(directory):
+    """[{status, path}] del working tree, o None si no se pudo preguntar.
+
+    None NO es «árbol limpio»: es «no lo sé» (git no está en el PATH, el
+    directorio no es un repo, el comando tardó demasiado). Los dos casos se
+    pintan distinto a propósito — ver collect_work().
+    """
+    try:
+        proc = subprocess.run(
+            ["git", "status", "--porcelain=v1", "--untracked-files=all"],
+            cwd=directory, capture_output=True, text=True, encoding="utf-8",
+            errors="replace", timeout=GIT_TIMEOUT_SEC)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    return parse_git_status_lines((proc.stdout or "").splitlines())
+
+
+def collect_work(directory=None, idle_warn=WORK_IDLE_WARN_SEC, now=None):
+    """Estado del trabajo sin commitear de un árbol -> modelo con veredicto.
+
+    {dir, error, files[{status, path, mtime, ageS}], newest, idleS, verdict}
+
+    Cuatro veredictos, y la diferencia entre dos de ellos es el sentido de
+    toda la vista:
+      - `clean`    — git contestó y no hay nada sin commitear.
+      - `working`  — el fichero más reciente se escribió hace < idle_warn.
+      - `stalled`  — hay trabajo pero nadie lo toca desde hace más: quien lo
+                     estuviera escribiendo ha terminado o está muerto.
+      - `unknown`  — no hubo respuesta de git, o hay ficheros pero ninguno con
+                     reloj legible. Nunca se degrada a `clean`: «árbol limpio»
+                     cuando en realidad no se pudo mirar es exactamente la
+                     mentira que este monitor existe para no contar.
+    """
+    now = time.time() if now is None else now
+    directory = os.path.abspath(directory or os.getcwd())
+    entries = _git_status_entries(directory)
+    if entries is None:
+        return {"dir": directory, "files": [], "newest": None, "idleS": None,
+                "verdict": "unknown",
+                "error": "git no contestó (¿no está en el PATH, o el "
+                         "directorio no es un repo?)"}
+    files = []
+    for e in entries:
+        try:
+            mtime = os.stat(os.path.join(directory, e["path"])).st_mtime
+        except (OSError, ValueError):
+            mtime = None                      # borrado, o ruta ilegible
+        files.append({"status": e["status"], "path": e["path"],
+                      "mtime": mtime,
+                      "ageS": None if mtime is None else max(0.0, now - mtime)})
+    # Orden: lo escrito más recientemente arriba; sin reloj, al final.
+    files.sort(key=lambda f: (f["mtime"] is not None, f["mtime"] or 0),
+               reverse=True)
+    clocks = [f["mtime"] for f in files if f["mtime"] is not None]
+    newest = max(clocks) if clocks else None
+    if not files:
+        verdict, idle = "clean", None
+    elif newest is None:
+        verdict, idle = "unknown", None
+    else:
+        idle = max(0.0, now - newest)
+        verdict = "working" if idle <= idle_warn else "stalled"
+    return {"dir": directory, "files": files, "newest": newest, "idleS": idle,
+            "verdict": verdict, "error": None}
+
+
+_WORK_VERDICT_LINE = {
+    "clean": "árbol limpio — no hay nada en vuelo",
+    "working": "trabajando",
+    "stalled": "NADIE ha escrito nada",
+    "unknown": "sin reloj legible — no se puede decir si algo sigue vivo",
+}
+
+WORK_STALLED_NOTE = ("quien estuviera escribiendo ha terminado o está muerto")
+WORK_FILES_LISTED = 40
+
+
+def _work_status_label(status):
+    return "nuevo" if status == "??" else status.lower()
+
+
+def work_to_dict(w):
+    """Modelo -> JSON. `kind` distingue esta entrada de las otras fuentes."""
+    return {
+        "kind": "work",
+        "dir": w.get("dir"),
+        "error": w.get("error"),
+        "verdict": w.get("verdict"),
+        "idleS": None if w.get("idleS") is None else round(w["idleS"], 1),
+        "files": [{"status": f["status"], "path": f["path"],
+                   "ageS": None if f["ageS"] is None else round(f["ageS"], 1)}
+                  for f in w.get("files") or []],
+    }
+
+
+def _work_verdict_text(w):
+    """La línea que resume el veredicto, compartida por markdown y terminal."""
+    v = w.get("verdict")
+    head = _WORK_VERDICT_LINE.get(v, v or "—")
+    if v == "working":
+        return f"{head} — última escritura {_fmt_ago(w.get('idleS'))}"
+    if v == "stalled":
+        return (f"{head} desde {_fmt_ago(w.get('idleS'))}: "
+                f"{WORK_STALLED_NOTE}")
+    if v == "unknown" and w.get("error"):
+        return w["error"]
+    return head
+
+
+def print_work_md(w):
+    print(f"## 🛠️ Trabajo sin commitear — `{w.get('dir')}`\n")
+    files = w.get("files") or []
+    if files:
+        print("| | fichero | última escritura |")
+        print("|---|---|---|")
+        for f in files[:WORK_FILES_LISTED]:
+            print(f"| {_work_status_label(f['status'])} | "
+                  f"`{_td_clean(f['path'], 70)}` | {_fmt_ago(f['ageS'])} |")
+        if len(files) > WORK_FILES_LISTED:
+            print(f"| … | _y {len(files) - WORK_FILES_LISTED} más_ | |")
+        print()
+    print(f"**{_work_verdict_text(w)}**")
+
+
+def print_work_text(w):
+    print(H(f"TRABAJO SIN COMMITEAR — {w.get('dir')}"))
+    for f in (w.get("files") or [])[:WORK_FILES_LISTED]:
+        print(f"  {_work_status_label(f['status']):<5} "
+              f"{cell(f['path'], 60):<60} {_fmt_ago(f['ageS']):>14}")
+    files = w.get("files") or []
+    if len(files) > WORK_FILES_LISTED:
+        print(D(f"  … y {len(files) - WORK_FILES_LISTED} más"))
+    print()
+    print(f"  {_work_verdict_text(w)}")
+
+
 def pick_runs(runs, args):
     if args.run:
         sel = [(j, p) for j, p in runs
@@ -3995,6 +4192,16 @@ def main():
                     help="base bajo la que buscar tareas background (def: "
                          "autodetectar 'claude-*' bajo el tmp del sistema, o "
                          "tmp_root de .claude/bg-monitor.local.md si existe)")
+    ap.add_argument("--work", nargs="?", const="", default=None,
+                    metavar="DIR",
+                    help="qué trabajo hay sin commitear en un árbol y desde "
+                         "cuándo nadie lo toca (def: el directorio actual). "
+                         "La única fuente que no depende de que un agente "
+                         "escriba sobre sí mismo")
+    ap.add_argument("--idle-warn", type=int, default=WORK_IDLE_WARN_SEC,
+                    dest="idle_warn",
+                    help="seg. de silencio a partir de los cuales --work "
+                         f"declara el árbol parado (def: {WORK_IDLE_WARN_SEC})")
     ap.add_argument("--full", action="store_true", help="no truncar previews")
     ap.add_argument("--json", action="store_true", help="salida JSON")
     ap.add_argument("--markdown", "--md", action="store_true", dest="markdown",
@@ -4045,6 +4252,20 @@ def main():
     # umbral running/ended de una tarea SIN notificación (ver
     # _bg_task_state()).
     task_running_sec = settings["task_running_sec"]
+
+    # --work va ANTES del chequeo de --root: es la única vista que no lee
+    # ~/.claude/projects, así que un árbol de proyectos ausente no tiene por
+    # qué impedirla. Y como toda flag nueva, se nombra también en el `if` de
+    # la vista viva de más abajo (misma clase de bug que --agent).
+    # OJO con el centinela: `--work` a secas vale "" (falsy) y "ausente" es
+    # None -- aquí y en aquel `if` se compara SIEMPRE con `is not None`.
+    if args.work is not None:
+        w = collect_work(args.work or None, idle_warn=args.idle_warn)
+        if args.json:
+            print(json.dumps(work_to_dict(w), ensure_ascii=False, indent=2))
+            return
+        (print_work_md if args.markdown else print_work_text)(w)
+        return
 
     if not os.path.isdir(args.root):
         print(f"No existe el directorio de proyectos: {args.root}",
@@ -4258,7 +4479,7 @@ def main():
     # cada flag nueva).
     if not (args.all or args.list or args.run or args.json or args.agent
             or args.subagents or args.session or args.agents
-            or args.tasks or args.task):
+            or args.tasks or args.task or args.work is not None):
         active = discover_active(args.root, args.active_window,
                                  silent_sec=silent_sec)
         sessions = discover_subagent_sessions(args.root, args.active_window,
