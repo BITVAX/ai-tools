@@ -269,10 +269,23 @@ class TestStartedWithoutTranscript(CensoTestCase):
 
 
 class TestStableOrder(CensoTestCase):
-    def test_order_is_by_start_timestamp(self):
-        # FROZEN_DISK va con minutos 0,5,10,15,20 en ese orden
+    def test_order_is_newest_first(self):
+        # CONTRATO NUEVO (v0.7.0): estas tablas se leen como un LOG, así que
+        # manda la ÚLTIMA escritura y lo más nuevo va arriba. Deroga el orden
+        # anterior (primer timestamp, ascendente = orden de arranque).
+        #
+        # build_run() escribe los cinco transcripts de una tacada, así que sus
+        # mtimes son todos "ahora" y el minuto del fixture no separaría nada:
+        # hay que envejecerlos para que el reloj de cada agente sea distinto,
+        # que es lo que pasa en el árbol real (el mtime de un transcript ES
+        # cuándo escribió por última vez). Segundos, no minutos: por encima de
+        # AGENT_SILENT_SEC todos pasarían a 'silent' y este test dejaría de
+        # hablar del orden.
+        for aid, minute in FROZEN_DISK:
+            fixtures.age_files(20 - minute,
+                               os.path.join(self.dir, "agent-%s.jsonl" % aid))
         self.assertEqual(self.model()["order"],
-                         [a for a, _ in FROZEN_DISK])
+                         [a for a, _ in reversed(FROZEN_DISK)])
 
     def test_order_is_identical_between_consecutive_calls(self):
         # el listado se repinta cada 2 s: si el orden viniera del directorio,
@@ -284,10 +297,22 @@ class TestStableOrder(CensoTestCase):
     def test_a_transcript_without_a_readable_clock_still_appears(self):
         _w(os.path.join(self.dir, "agent-asinreloj.jsonl"),
            "{esto no es json\n")
+        # Los otros cinco se envejecen para que el basura quede sin discusión
+        # el más reciente: build_run() los escribe todos seguidos y en Windows
+        # los mtimes de dos ficheros escritos en el mismo milisegundo salen
+        # IDÉNTICOS, así que sin esto el orden lo decidiría el desempate por
+        # agentId y el test no hablaría del reloj.
+        fixtures.age_files(30, *[os.path.join(self.dir, "agent-%s.jsonl" % a)
+                                 for a, _ in FROZEN_DISK])
         order = self.model()["order"]
         self.assertIn("asinreloj", order)
-        # sin reloj no puede ir intercalado por fecha: va detrás de los que sí
-        self.assertEqual(order[-1], "asinreloj")
+        # Va el PRIMERO, y no es un descuido: su contenido no tiene ninguna
+        # fecha legible, pero el fichero se acaba de escribir y el mtime es
+        # evidencia directa de una escritura (es la razón por la que
+        # 'last_write' es max(último timestamp, mtime) en todo el plugin).
+        # El que no tiene reloj DE NINGÚN TIPO es el agente sin transcript, y
+        # ése sí se va al final -- lo fija el test de 'asinfichero'.
+        self.assertEqual(order[0], "asinreloj")
 
 
 class TestHealthyRunIsUntouched(unittest.TestCase):
@@ -325,8 +350,17 @@ class TestHealthyRunIsUntouched(unittest.TestCase):
                     order.append(aid)
         return order
 
-    def test_census_and_order_match_the_journal_exactly(self):
-        self.assertEqual(self.model()["order"], self.journal_census())
+    def test_census_matches_the_journal_exactly(self):
+        # El CENSO (quién existe) es lo que este test protege: con el journal
+        # íntegro tiene que ser exactamente el del journal, ni uno más ni uno
+        # menos. La comparación va como CONJUNTO desde v0.7.0: el orden ya no
+        # es el de arranque sino el de última escritura (lo más nuevo arriba),
+        # y con los tres transcripts escritos en la misma tacada sus mtimes se
+        # diferencian en microsegundos — acoplar este test a ese orden lo
+        # haría intermitente sin proteger nada. El orden tiene sus propios
+        # tests, con los relojes separados a propósito.
+        self.assertEqual(sorted(self.model()["order"]),
+                         sorted(self.journal_census()))
 
     def test_everyone_who_emitted_result_is_done_and_nobody_is_silent(self):
         m = self.model()

@@ -411,41 +411,116 @@ def parent_session_path(root, cwd_encoded, session_id):
     return os.path.join(root, cwd_encoded, session_id + ".jsonl")
 
 
-def _scan_tool_results(path):
-    """tool_use_ids con tool_result en `path`. Nunca lanza: un byte inválido
-    o un record raro cuesta ESE record, nunca el fichero entero."""
-    out = set()
+def _scan_tool_result_times(path):
+    """{tool_use_id: epoch|None} de cada tool_result en `path`.
+
+    El valor es CUÁNDO se registró ese result, que es lo que permite saber si
+    sigue en pie (ver result_still_stands): un agente que escribió DESPUÉS no
+    está terminado, por mucho que su result conste. None = terminó pero sin
+    fecha legible; eso es distinto de "no está" (= no terminó), así que la
+    clave se guarda igual.
+
+    Nunca lanza: un byte inválido o un record raro cuesta ESE record, nunca el
+    fichero entero.
+    """
+    out = {}
     try:
         with open(path, "r", encoding="utf-8", errors="replace") as fh:
             for line in fh:
                 try:
                     d = json.loads(line)
-                    msg = d.get("message") if isinstance(d, dict) else None
+                    if not isinstance(d, dict):
+                        continue
+                    msg = d.get("message")
                     content = msg.get("content") if isinstance(msg, dict) \
                         else None
                     if not isinstance(content, list):
                         continue
+                    ts = parse_ts(d.get("timestamp"))
                     for c in content:
                         if not (isinstance(c, dict)
                                 and c.get("type") == "tool_result"):
                             continue
                         tid = c.get("tool_use_id")
-                        if isinstance(tid, str):
-                            out.add(tid)
+                        if not isinstance(tid, str):
+                            continue
+                        # Si el mismo id apareciera dos veces, manda el
+                        # registro MÁS NUEVO: es el result vigente.
+                        prev = out.get(tid) if tid in out else None
+                        if tid not in out or (ts is not None
+                                              and (prev is None or ts > prev)):
+                            out[tid] = ts
                 except (ValueError, AttributeError, TypeError):
                     continue
     except (OSError, ValueError):
-        return set()
+        return {}
     return out
 
 
+def session_tool_result_times(path):
+    """Dict (COMPARTIDO, sólo lectura) {tool_use_id: epoch|None} de la sesión
+    padre `path`. Cacheado por (mtime, size) vía FileCache — mismo patrón que
+    read_json_retry. {} si no se puede leer."""
+    return JSON_CACHE.get(path, "toolresulttimes",
+                          lambda: _scan_tool_result_times(path))
+
+
 def session_tool_results(path):
-    """Set (COMPARTIDO, sólo lectura) de tool_use_ids con tool_result en la
-    sesión padre `path`. Cacheado por (mtime, size) vía FileCache — mismo
-    patrón que read_json_retry, variant distinto porque el fichero es un
-    jsonl de sesión, no un journal .json. set() si no se puede leer."""
-    return JSON_CACHE.get(path, "toolresults",
-                          lambda: _scan_tool_results(path))
+    """Set de tool_use_ids con tool_result en la sesión padre `path`.
+
+    Vista sobre session_tool_result_times() para que haya UNA sola lectura y
+    UNA sola caché del jsonl de sesión (que en el árbol real son decenas de
+    MB). El set se construye nuevo en cada llamada a propósito: el dict
+    cacheado es compartido y de sólo lectura.
+    """
+    return set(session_tool_result_times(path))
+
+
+RESUME_GRACE_SEC = 10
+
+
+def result_still_stands(det, result_ts, now=None, grace=RESUME_GRACE_SEC,
+                        window=None):
+    """¿El `result` de este agente sigue siendo la última palabra?
+
+    False —el agente está vivo otra vez— sólo con las DOS cosas a la vez:
+
+      1. ha escrito HACE POCO (dentro de `window`, por defecto el mismo umbral
+         de silencio que decide 'silent': si lleva más callado, lo que conste
+         como final es lo mejor que hay), y
+      2. esa escritura es POSTERIOR al momento en que se registró el result.
+
+    La condición 2 sola NO vale, y esto es una medición, no una precaución:
+    en el árbol real los OCHO subagentes de una sesión habían escrito después
+    de su result —entre +12 s y +1220 s— y seis llevaban horas terminados. El
+    `timestamp` del tool_result de la sesión padre puede ir muy por detrás de
+    la última escritura del transcript, así que por sí solo resucitaría a todo
+    el mundo. La condición 1 sola tampoco: un agente que acaba de terminar ha
+    escrito hace segundos.
+
+    Con cualquiera de los dos relojes ausente devuelve True: sin datos no se
+    resucita a nadie, se mantiene lo que consta. El `grace` cubre el orden
+    normal al terminar (el agente escribe su último registro y ACTO SEGUIDO la
+    sesión padre apunta el tool_result): sin margen, el jitter entre esos dos
+    relojes marcaría como vivo a quien acaba de terminar.
+
+    Queda un error residual conocido y acotado: un agente que terminó hace
+    menos de `window` y cuyo result se apuntó con retraso puede pintarse
+    'running' hasta que caiga fuera de la ventana. Es el lado bueno del error
+    —decir «trabajando» de algo que acaba de parar, en vez de «terminado» de
+    algo que está escribiendo— y se corrige solo.
+    """
+    if not isinstance(det, dict):
+        return True
+    if not isinstance(result_ts, (int, float)):
+        return True
+    now = time.time() if now is None else now
+    last_write = _newest_clock((det.get("last_write"), det.get("end_ts")), now)
+    if last_write is None:
+        return True
+    if now - last_write > (AGENT_SILENT_SEC if window is None else window):
+        return True                       # callado: el result es lo que hay
+    return last_write <= result_ts + grace
 
 
 # --- tareas BACKGROUND (Bash run_in_background=true) -----------------------
@@ -1089,27 +1164,28 @@ def discover_subagent_sessions(root, window_sec=ACTIVE_WINDOW_SEC,
             metas[aid] = m if isinstance(m, dict) else {}
 
         parent_path = parent_session_path(root, cwd, session_id)
-        finished_ids = session_tool_results(parent_path)
-        done_map = {}
-        for aid in aids:
-            tuid = metas[aid].get("toolUseId")
-            if isinstance(tuid, str) and tuid in finished_ids:
-                done_map[aid] = True
+        result_times = session_tool_result_times(parent_path)
 
         # sin 'result' propio (no hay journal): _live_agent_detail sólo lo usa
         # para rellenar det['result'], que aquí no aplica.
         details = {aid: _live_agent_detail(sub_dir, aid, None) for aid in aids}
 
-        def _order_key(aid, _details=details):
-            try:
-                ts = float(_details.get(aid, {}).get("start_ts"))
-            except (TypeError, ValueError):
-                ts = None
-            if ts and ts > 0:
-                return (0, ts, aid)
-            return (1, 0.0, aid)
+        # 'done' NO es "consta un tool_result", es "consta y SIGUE EN PIE".
+        # Un agente retomado (SendMessage, una cola de mensajes) escribe
+        # después de su result: medido en el árbol real, así se quedaban
+        # 'done' para siempre agentes que estaban escribiendo hace 5 s — el
+        # punto verde que nunca parpadeaba. Ver result_still_stands().
+        done_map = {}
+        for aid in aids:
+            tuid = metas[aid].get("toolUseId")
+            if not (isinstance(tuid, str) and tuid in result_times):
+                continue
+            if result_still_stands(details[aid], result_times[tuid], now,
+                                   window=silent_sec):
+                done_map[aid] = True
 
-        order = sorted(aids, key=_order_key)
+        order = sorted(aids, key=lambda a: _agent_recency_key(details.get(a),
+                                                              a))
 
         # 'done_map' YA es el dict {agentId: marker} que decide el estado
         # (live_agent_state hace 'aid in (done or {})'), así que es también el
@@ -1190,8 +1266,16 @@ def _flatten_unit(m, kind, unit_id, unit_kind):
     esto no reparsea nada: sólo copia lo que discover_active()/
     discover_subagent_sessions() ya calcularon y le añade las cuatro cosas
     que dan sentido a una lista PLANA cruzando fuentes: 'kind', el id de la
-    unidad, el estado por agente y la actividad de la unidad (vía
-    live_activity_of(), nunca m['mtime'] ni un os.stat propio)."""
+    unidad, el estado por agente y su actividad.
+
+    'activity' es la del AGENTE (su última escritura), con la de la unidad
+    —leída vía live_activity_of(), nunca m['mtime'] ni un os.stat propio—
+    sólo como respaldo para quien no tiene reloj propio. Antes era siempre la
+    de la unidad, y en una tabla con una fila por agente eso pinta la MISMA
+    edad para todos: se veía «hace 8s» en ocho filas, seis de ellas de
+    agentes que llevaban horas parados. Una lista plana existe justamente
+    para comparar agentes entre sí; con el reloj de la unidad no se puede.
+    """
     details = m.get("details") or {}
     done = m.get("done") or {}
     silent = set(m.get("silent") or [])
@@ -1204,9 +1288,12 @@ def _flatten_unit(m, kind, unit_id, unit_kind):
         state = ("done" if aid in done
                  else "silent" if aid in silent else "running")
         entry = dict(det)  # copia: nunca mutar el det compartido del modelo
+        own = _newest_clock((det.get("last_write"), det.get("end_ts")))
         entry.update({
             "kind": kind, "unitKind": unit_kind, "unit": unit_id,
-            "agentId": aid, "state": state, "activity": act,
+            "agentId": aid, "state": state,
+            "activity": own if own is not None else act,
+            "unitActivity": act,
         })
         out.append(entry)
     return out
@@ -1233,7 +1320,14 @@ def flat_agents_from(active_models, sessions, now=None):
         out.extend(_flatten_unit(m, "workflow", m.get("runId"), "run"))
     for s in sessions:
         out.extend(_flatten_unit(s, "subagent", s.get("session"), "session"))
-    out.sort(key=lambda e: (-live_activity_of(e), str(e.get("agentId"))))
+    # Orden: EL AGENTE MÁS NUEVO PRIMERO, por SU propio reloj y no por el de
+    # su unidad. Antes ordenaba por la actividad de la unidad, así que los
+    # agentes de un mismo run/sesión —que la comparten— caían en orden
+    # alfabético de agentId: en una lista que se lee como un log, el que
+    # acaba de escribir podía salir el último. La actividad de la unidad
+    # queda de desempate para los agentes sin reloj propio.
+    out.sort(key=lambda e: (_agent_recency_key(e, str(e.get("agentId"))),
+                            -live_activity_of(e)))
     return out
 
 
@@ -1252,11 +1346,11 @@ def flat_agents(root, window_sec=ACTIVE_WINDOW_SEC,
     leer ni un transcript aquí: todo sale de los 'details' que
     discover_active()/discover_subagent_sessions() ya construyeron.
 
-    La actividad ordenada es la de la UNIDAD (run/sesión), leída SIEMPRE vía
-    live_activity_of() — no hay un reloj por agente independiente del de su
-    unidad en este modelo. Desempate por agentId: dos agentes de la misma
-    unidad comparten la misma actividad, y sin un desempate determinista el
-    orden entre ellos cambiaría de una llamada a otra.
+    El orden es por el reloj DE CADA AGENTE (su última escritura), el más
+    nuevo primero, con la actividad de la UNIDAD —leída siempre vía
+    live_activity_of()— como desempate para los agentes sin reloj propio, y
+    el agentId como último desempate para que dos llamadas seguidas den
+    exactamente la misma lista.
 
     Punto de entrada del CLI: SIEMPRE re-descubre (discover_active() +
     discover_subagent_sessions()), a diferencia de flat_agents_from(), que
@@ -1985,6 +2079,27 @@ def agent_silence_s(det, now=None):
     return max(0, int((time.time() if now is None else now) - end))
 
 
+def _agent_recency_key(det, aid):
+    """Clave de orden de un agente: EL MÁS NUEVO PRIMERO, como un log.
+
+    Deroga a propósito el orden anterior (primer timestamp, ascendente: el
+    orden de arranque). Estas tablas se leen como un registro de actividad,
+    no como una conversación, así que lo último que ha pasado va arriba.
+
+    Sigue siendo ESTABLE entre repintados —el dashboard repinta cada 2 s—
+    porque la clave sólo se mueve cuando el agente escribe de verdad, y en
+    ese momento subir al principio es exactamente lo que se quiere ver. Sin
+    reloj legible el agente va al final: no se puede fingir su recencia.
+    """
+    clock = None
+    if isinstance(det, dict):
+        clock = _newest_clock((det.get("last_write"), det.get("end_ts"),
+                               det.get("start_ts")))
+    if clock is None:
+        return (1, 0.0, aid)
+    return (0, -clock, aid)
+
+
 def live_agent_state(aid, done, det, now=None, silent_sec=AGENT_SILENT_SEC):
     """Estado de un agente de un run vivo: 'done' | 'running' | 'silent'.
 
@@ -2088,18 +2203,23 @@ def _live_model(d, jpath, run_id, session, fs_activity=None, now=None,
             census.append(aid)
     details = {aid: _live_agent_detail(d, aid, done.get(aid)) for aid in census}
 
-    def _order_key(aid):
-        try:
-            ts = float((details.get(aid) or {}).get("start_ts"))
-        except (TypeError, ValueError):
-            ts = None
-        if ts and ts > 0:
-            return (0, ts, aid)          # con reloj: orden real de arranque
-        if aid in disk:
-            return (1, 0.0, aid)         # transcript sin fecha legible
-        return (2, float(j_index.get(aid, 0)), aid)  # sólo journal: su orden
+    # Un 'result' del journal sólo sigue en pie mientras el agente no haya
+    # escrito DESPUÉS. Los eventos del journal NO llevan fecha (está
+    # documentado), así que el único tope disponible es el MTIME del journal:
+    # es posterior o igual a cuando se apuntó cualquiera de sus results. Eso
+    # lo hace conservador —los results recientes quedan cubiertos por
+    # escrituras posteriores de OTROS agentes en el mismo fichero— y por tanto
+    # sólo resucita a quien lleva escribiendo desde después del último
+    # hand-off, que es justo el caso que importa.
+    for aid in list(done):
+        if not result_still_stands(details.get(aid), mtime or None, now,
+                                   window=silent_sec):
+            del done[aid]
+            det = details.get(aid)
+            if isinstance(det, dict):
+                det["result"] = None      # su result era de un turno anterior
 
-    order = sorted(census, key=_order_key)
+    order = sorted(census, key=lambda a: _agent_recency_key(details.get(a), a))
     running, silent = [], []
     for aid in order:
         det = details[aid]
@@ -2627,6 +2747,22 @@ def print_active_all_text(models, sessions, bg_tasks=None):
         print_bg_tasks_text(bg_tasks, title="TAREAS EN CURSO (background)")
 
 
+def _flat_agents_title(flat):
+    """«N agentes en unidades vivas — X en curso, Y sin noticias, Z hechos»,
+    con cada tramo sólo si existe. Un único dueño del titular para que la
+    tabla y la vista de terminal no puedan contar cosas distintas."""
+    counts = collections.Counter(e.get("state") for e in flat)
+    partes = []
+    for state, label in (("running", "en curso"), ("silent", "sin noticias"),
+                         ("done", "hechos")):
+        if counts.get(state):
+            partes.append(f"{counts[state]} {label}")
+    detalle = " · ".join(partes)
+    return (f"{len(flat)} agente(s) en unidades vivas"
+            + (f" — {detalle}" if detalle else "")
+            + " · workflows + subagentes")
+
+
 def print_agents_md(flat):
     if not flat:
         print("_No hay ningún agente activo ahora mismo (ni de workflow ni "
@@ -2635,7 +2771,11 @@ def print_agents_md(flat):
               "vistas agrupadas)")
         return
     now = time.time()
-    print(f"## 🧬 {len(flat)} agente(s) en marcha — workflows + subagentes\n")
+    # El título cuenta lo que hay, no "todo en marcha": esta vista lista los
+    # agentes de las unidades VIVAS, y dentro de una unidad viva hay agentes
+    # ya terminados. Decir "8 en marcha" con 6 hechos era la misma clase de
+    # mentira que el estado congelado en 'done'.
+    print(f"## 🧬 {_flat_agents_title(flat)}\n")
     print("| # | fuente | unidad | agentId | estado | tipo | rol / prompt | "
           "actividad | carga | última acción |")
     print("|--:|---|---|---|---|---|---|--:|---|---|")
@@ -2660,7 +2800,7 @@ def print_agents_text(flat):
               "de subagente puro).")
         return
     now = time.time()
-    print(f"🧬 {len(flat)} agente(s) en marcha (workflows + subagentes puros)")
+    print(f"🧬 {_flat_agents_title(flat)}")
     for e in flat:
         lt = e.get("last_tool")
         accion = f"{lt[0]} · {trunc(lt[1], 50)}" if lt else "—"

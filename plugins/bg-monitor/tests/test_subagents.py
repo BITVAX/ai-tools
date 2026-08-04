@@ -6,6 +6,7 @@ la SESIÓN PADRE que lo lanzó. session_tool_results() indexa ese jsonl una vez
 (cacheado por (mtime, size) via FileCache, igual que read_json_retry) y
 devuelve el set de toolUseIds ya resueltos.
 """
+import glob
 import os
 import tempfile
 import unittest
@@ -255,11 +256,18 @@ class TestDiscoverSubagentSessions(SubagentTreeCase):
         order2 = [a["agentId"] for a in s2["agents"]]
         self.assertEqual(order1, order2)
 
-    def test_order_is_by_first_timestamp_then_agentid(self):
+    def test_ties_break_by_agentid(self):
+        # Desde v0.7.0 el orden es por ÚLTIMA escritura, lo más nuevo arriba.
+        # Para ejercitar el DESEMPATE hace falta un empate de verdad: los
+        # transcripts de la fixture se escriben en una tacada pero no en el
+        # mismo instante (sus mtimes se diferencian en microsegundos), así que
+        # se igualan aquí a propósito. Con el empate, manda el agentId.
+        files = glob.glob(os.path.join(self.root, fixtures.CWD_ENC,
+                                       fixtures.SUB_SESSION, "subagents",
+                                       "agent-*.jsonl"))
+        fixtures.age_files(1, *files)
         s = self._session()
         order = [a["agentId"] for a in s["agents"]]
-        # todos los transcripts de fixtures comparten el mismo primer
-        # timestamp (TS.format(0)): con empate, desempata por agentId.
         self.assertEqual(order, sorted(order))
 
     def test_a_session_with_zero_pure_subagents_is_absent(self):
@@ -318,12 +326,22 @@ class TestSubagentOrderByTimestamp(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def test_order_follows_first_record_timestamp_then_agentid(self):
+    def test_order_is_newest_first_then_agentid(self):
+        # v0.7.0: manda la ÚLTIMA escritura y lo más nuevo va arriba. El
+        # 'minute' del fixture sólo separa relojes si el mtime lo acompaña
+        # (last_write es max(último timestamp, mtime), y escribir los cinco
+        # ficheros seguidos los deja todos con mtime "ahora"), así que se
+        # envejecen aquí para que cada agente tenga el reloj que dice tener.
+        for aid, minute in [("aid-c", 10), ("aid-a", 0), ("aid-b", 5),
+                            ("aid-z", 20), ("aid-y", 20)]:
+            fixtures.age_files(20 - minute,
+                               os.path.join(self.sub, "agent-%s.jsonl" % aid))
         sessions = ws.discover_subagent_sessions(self.root)
         s = next(x for x in sessions if x["session"] == self.SESSION)
         order = [a["agentId"] for a in s["agents"]]
+        # minuto 20 los dos primeros (empate -> agentId), luego 10, 5 y 0
         self.assertEqual(order,
-                          ["aid-a", "aid-b", "aid-c", "aid-y", "aid-z"])
+                          ["aid-y", "aid-z", "aid-c", "aid-b", "aid-a"])
 
 
 def _perf_transcript(aid):
@@ -494,6 +512,14 @@ class TestFlatAgents(SubagentTreeCase):
                     os.path.join(d, "agent-alive2.jsonl"),
                     os.path.join(d, "agent-abroken.jsonl")]
         fixtures.age_files(300, *wf_files)
+        # Y los de la sesión de subagentes se igualan entre sí (v0.7.0: el
+        # orden dentro de un bloque lo decide el reloj DE CADA AGENTE, no ya
+        # el de su unidad, y escribirlos "a la vez" no les da el mismo mtime
+        # al microsegundo). Con el empate dentro de cada bloque, el desempate
+        # por agentId que este test comprueba abajo vuelve a ser el que manda.
+        fixtures.age_files(1, *glob.glob(os.path.join(
+            self.root, fixtures.CWD_ENC, fixtures.SUB_SESSION, "subagents",
+            "agent-*.jsonl")))
 
         flat = ws.flat_agents(self.root)
         activities = [ws.live_activity_of(e) for e in flat]
