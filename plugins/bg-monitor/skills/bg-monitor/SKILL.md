@@ -43,6 +43,11 @@ An agent/task is **silent** when it has a transcript but has neither written rec
 recorded a result — reported as silent (the output reads "sin noticias"), never silently
 as done.
 
+A recorded result is **not permanent**: an agent that was resumed keeps writing after its
+result was filed, and is reported as `running` again when it wrote both recently and after
+that result. Lists are ordered **newest write first**, like a log, and each row carries its
+own clock — not its unit's.
+
 ## How to use it — prefer the commands
 
 The plugin ships slash commands; use them as the primary interface. Run the one that

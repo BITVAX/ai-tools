@@ -245,13 +245,41 @@ This split is central and easy to get wrong:
     `started` is a real agent (it was invisible before), and a `started` with
     no transcript is *also* real — it just hasn't written yet, so it is kept,
     counted as `running` (no clock ⇒ no silence to measure) and sorted last.
-  - **Order is by the transcript's first timestamp**, tie-broken by `agentId`,
-    so it matches the journal's start order on a healthy run and is *stable*
-    across consecutive calls — the web repaints every 2 s and directory order
-    would shuffle the table under the reader.
+  - **Order is newest-first, by each agent's LAST write** (`_agent_recency_key`,
+    v0.7.0), tie-broken by `agentId`. These tables are read as a **log**, not as
+    a conversation: what just happened goes on top. It supersedes the previous
+    contract (first timestamp, ascending = start order) and is still *stable*
+    across consecutive calls — the key only moves when an agent actually
+    writes, and jumping to the top is then exactly what the reader wants; a
+    directory order would shuffle the table under them. It applies to workflow
+    runs, subagent sessions **and** the flat cross-source list, whose entries
+    now carry their **own** `activity` (the agent's last write) with the unit's
+    as a fallback: painting the unit's clock on every row printed "hace 8s" on
+    eight rows, six of them agents idle for hours.
+  - **A recorded `result` is not a life sentence** (`result_still_stands()`,
+    v0.7.0). An agent can be *resumed* — a queued message, a `SendMessage` —
+    and keep writing after its result was recorded; treating "there was a
+    result" as final and permanent froze it as `done` forever. Measured on the
+    real tree: `agent-abdf34cf8ce4295cd.jsonl` had written **4.8 s** ago and was
+    still growing while `/api/index` reported it `done` and its session
+    `running: 0, done: 7` — the green dot that never blinks even though "last
+    activity" keeps updating. The result is overridden only with **both**
+    conditions: the agent wrote **within the silence window** *and* **after**
+    the result was recorded (+`RESUME_GRACE_SEC`). The second alone is not
+    evidence and that is a measurement, not caution: in that same session
+    **all eight** agents had written after their result (+12 s to +1220 s) and
+    six had been finished for hours — the parent session's `tool_result`
+    timestamp can lag the transcript's last write by up to ~20 min, so on its
+    own it would resurrect everybody. Known, bounded residual: an agent that
+    finished less than a window ago with a late-recorded result can read
+    `running` until it falls out of the window — the error on the good side,
+    and self-correcting. For workflow runs the only available upper bound is
+    the **journal's mtime** (its events carry no timestamps), which makes the
+    check conservative there.
   - **Three agent states, not two.** `live_agent_state()` returns `done`
-    (journal said `result`), `silent` (has a transcript, hasn't written for
-    `AGENT_SILENT_SEC` = 600 s, and nobody recorded its result) or `running`.
+    (journal said `result`, and that result still stands — above), `silent`
+    (has a transcript, hasn't written for `AGENT_SILENT_SEC` = 600 s, and
+    nobody recorded its result) or `running`.
     Silence is measured from `det['last_write']` = max(last record timestamp,
     file mtime, future clocks dropped) — **not** the in-file clock alone: the
     mtime is direct evidence of a write, and a transcript whose records carry

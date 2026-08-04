@@ -27,6 +27,22 @@ agente o tarea es **silencioso** cuando tiene transcript pero lleva un rato
 sin escribir y nadie registró su fin — se reporta como tal («sin noticias
 hace X»), nunca como terminado por defecto.
 
+**Y un `result` registrado tampoco es definitivo** (v0.7.0). Un agente se
+puede retomar —un mensaje en cola, un `SendMessage`— y seguir escribiendo
+después de que su result conste. Dar «hubo result» por veredicto permanente
+lo dejaba `done` para siempre: en el árbol real, un agente que había escrito
+hace **4,8 s** y seguía creciendo salía `done`, y su sesión, `0 en curso` —
+el punto verde que no parpadea aunque la «última actividad» sí se actualice.
+Un result deja de valer sólo si el agente ha escrito **hace poco** *y*
+**después** de registrarse — las dos cosas: medido sobre esa misma sesión,
+los ocho agentes habían escrito después de su result (de +12 s a +1220 s) y
+seis llevaban horas terminados, porque el `tool_result` de la sesión padre se
+apunta con retraso.
+
+**Las listas se leen como un log: lo más nuevo arriba** (v0.7.0), por la
+última escritura de cada agente, y cada fila lleva **su** reloj, no el de su
+unidad.
+
 **La cuarta existe porque las tres primeras comparten un punto ciego**: leen
 lo que los agentes escriben *sobre sí mismos*, y ahí el silencio es ambiguo —
 el `.output` de una tarea terminada se **trunca a 0 bytes**, así que «vacío y
