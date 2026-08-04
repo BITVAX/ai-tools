@@ -4457,6 +4457,205 @@ def print_chat_file_text(s):
         print(f"  {m['text']}")
 
 
+# --------------------------------------------------------------------------
+# --recover: rescatar lo que un workflow YA produjo
+#
+# Un run que muere a medias (límite de sesión, kill, la sesión cambia de cwd y
+# congela el journal) pierde sólo las fases que no llegaron a ejecutarse: cada
+# agente que terminó ya escribió su valor de retorno. Repetir la investigación
+# cara porque el run no llegó al final es tirar trabajo que está en disco.
+#
+# El journal REAL sólo trae `type`/`key`/`agentId`/`result` — ni label ni
+# fase. El nombre honesto de un agente es lo que se le PIDIÓ, y eso está en su
+# transcript hermano; cuando no hay transcript, el label es None y se pinta
+# como tal. Inventarlo sería peor que no darlo.
+# --------------------------------------------------------------------------
+
+RECOVERY_LABEL_CHARS = 120
+SCHEMA_SAMPLE_CHARS = 600
+
+
+def _journal_events(path):
+    """(eventos, error). Una línea partida cuesta esa línea, no el fichero:
+    estos journals se leen MIENTRAS otro proceso los escribe."""
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            data = fh.read()
+    except (OSError, ValueError) as exc:
+        return [], f"no se pudo leer `{path}`: {exc}"
+    events = []
+    for ln in data.splitlines():
+        if not ln.strip():
+            continue
+        try:
+            events.append(json.loads(ln))
+        except (json.JSONDecodeError, ValueError):
+            continue
+    return events, None
+
+
+def _recovery_label(journal_path, agent_id):
+    """Lo que se le pidió a ese agente, leído de su transcript hermano.
+
+    None cuando no hay transcript legible — el journal no guarda labels y
+    ponerle el agentId de nombre sería pintarlo dos veces.
+    """
+    if not isinstance(agent_id, str) or not agent_id:
+        return None
+    cand = os.path.join(os.path.dirname(journal_path), f"agent-{agent_id}.jsonl")
+    det = summarize_agent_transcript(cand)
+    if not isinstance(det, dict):
+        return None
+    prompt = det.get("prompt")
+    if not isinstance(prompt, str) or not prompt.strip():
+        return None
+    return trunc(" ".join(prompt.split()), RECOVERY_LABEL_CHARS)
+
+
+def recover_journal(path, full=False):
+    """journal.jsonl -> {results: [{agentId, label, value}], events, error}."""
+    events, error = _journal_events(path)
+    out = {"kind": "journal-recovery", "path": path, "events": len(events),
+           "results": [], "error": error}
+    if error:
+        return out
+    for ev in events:
+        if not isinstance(ev, dict) or ev.get("type") != "result":
+            continue
+        if "result" not in ev:
+            continue
+        aid = ev.get("agentId")
+        out["results"].append({
+            "agentId": aid if isinstance(aid, str) else None,
+            "label": _recovery_label(path, aid),
+            "value": ev.get("result"),
+        })
+    return out
+
+
+def journal_schema(path):
+    """Las FORMAS de los eventos de un journal: tipo, cuántos, qué claves.
+
+    Existe porque el formato de estos ficheros no es un contrato público:
+    cuando cambie, esta vista lo dice sin tener que leerlo a mano.
+    """
+    events, error = _journal_events(path)
+    out = {"kind": "journal-schema", "path": path, "events": len(events),
+           "types": [], "error": error}
+    if error:
+        return out
+    by = collections.OrderedDict()
+    for ev in events:
+        if isinstance(ev, dict):
+            etype = ev.get("type") or ev.get("kind") or ev.get("event")
+            keys = list(ev.keys())
+        else:
+            etype, keys = None, []
+        etype = etype if isinstance(etype, str) else "(sin tipo)"
+        slot = by.setdefault(etype, {"type": etype, "count": 0, "keys": [],
+                                     "sample": None})
+        slot["count"] += 1
+        for k in keys:
+            if isinstance(k, str) and k not in slot["keys"]:
+                slot["keys"].append(k)
+        if slot["sample"] is None:
+            slot["sample"] = trunc(
+                json.dumps(ev, ensure_ascii=False, default=str),
+                SCHEMA_SAMPLE_CHARS)
+    out["types"] = list(by.values())
+    return out
+
+
+def _recovery_value_block(value):
+    try:
+        return json.dumps(value, ensure_ascii=False, indent=2, default=str)
+    except (TypeError, ValueError):
+        return str(value)
+
+
+def recovery_markdown(r):
+    """El digest en Markdown — lo mismo que se imprime y lo que va a --out,
+    UN solo dueño del formato para que no puedan divergir."""
+    lines = ["# Resultados rescatados del journal", "",
+             f"Journal: `{r.get('path')}`", ""]
+    if r.get("error"):
+        lines += [f"⚠️ {r['error']}", ""]
+        return "\n".join(lines)
+    results = r.get("results") or []
+    lines += [f"{len(results)} resultado(s) de agente rescatados de "
+              f"{r.get('events')} eventos.", ""]
+    if not results:
+        lines += ["_Ningún agente había emitido `result` todavía: este run "
+                  "murió antes de que nada terminase._", ""]
+    for res in results:
+        head = res.get("label") or "(sin label en el journal)"
+        lines += [f"## `{res.get('agentId') or '—'}` — {head}", "",
+                  "```json", _recovery_value_block(res.get("value")), "```",
+                  ""]
+    return "\n".join(lines)
+
+
+def print_recovery_md(r):
+    print(recovery_markdown(r))
+
+
+def print_recovery_text(r):
+    print(H(f"RESCATE DEL JOURNAL — {r.get('path')}"))
+    if r.get("error"):
+        print(f"  {r['error']}")
+        return
+    results = r.get("results") or []
+    print(D(f"  {len(results)} resultado(s) de {r.get('events')} eventos"))
+    for res in results:
+        print()
+        print(H(f"  {res.get('agentId') or '—'} — "
+                f"{res.get('label') or '(sin label)'}"))
+        print(_recovery_value_block(res.get("value")))
+
+
+def print_schema_md(s):
+    print(f"## 🔬 Formas de los eventos — `{s.get('path')}`\n")
+    if s.get("error"):
+        print(f"⚠️ {s['error']}")
+        return
+    print(f"{s.get('events')} eventos, {len(s.get('types') or [])} tipos "
+          "distintos.\n")
+    for t in s.get("types") or []:
+        print(f"### `{t['type']}` ({t['count']})\n")
+        print(f"- claves: {', '.join(f'`{k}`' for k in t['keys']) or '—'}")
+        print(f"- ejemplo: `{_td_clean(t['sample'] or '', SCHEMA_SAMPLE_CHARS)}`\n")
+
+
+def print_schema_text(s):
+    print(H(f"FORMAS DE LOS EVENTOS — {s.get('path')}"))
+    if s.get("error"):
+        print(f"  {s['error']}")
+        return
+    print(D(f"  {s.get('events')} eventos, {len(s.get('types') or [])} tipos"))
+    for t in s.get("types") or []:
+        print()
+        print(H(f"  == {t['type']}  ({t['count']})"))
+        print(f"     claves: {', '.join(t['keys']) or '—'}")
+        print(f"     ejemplo: {t['sample'] or '—'}")
+
+
+def write_recovery_digest(r, dest):
+    """Escribe el digest donde el usuario diga -> (ok, mensaje).
+
+    Es la ÚNICA escritura de todo el inspector, y sólo a una ruta que pide
+    quien lo llama. Un fallo se cuenta, no se lanza: el comando encadena los
+    tres lanzadores de Python con `||` y un exit != 0 lo re-ejecutaría entero.
+    """
+    body = recovery_markdown(r)
+    try:
+        with open(dest, "w", encoding="utf-8", errors="replace") as fh:
+            fh.write(body)
+    except (OSError, ValueError) as exc:
+        return False, f"no se pudo escribir `{dest}`: {exc}"
+    return True, (f"{len(r.get('results') or [])} resultado(s) "
+                  f"({len(body)} bytes) → `{dest}`")
+
+
 def pick_runs(runs, args):
     if args.run:
         sel = [(j, p) for j, p in runs
@@ -4539,6 +4738,17 @@ def main():
                     help="lee un transcript (.jsonl) o un .output DONDE ESTÉ "
                          "y lo pinta como intercambios; para cuando lo que "
                          "tienes es la ruta y no un agentId")
+    ap.add_argument("--recover", dest="recover", metavar="RUTA",
+                    help="rescata de un journal.jsonl lo que sus agentes YA "
+                         "devolvieron (un run muerto a medias no pierde lo "
+                         "que terminó)")
+    ap.add_argument("--schema", action="store_true",
+                    help="con --recover: enseña las FORMAS de los eventos "
+                         "(tipo, cuántos, qué claves) en vez de los "
+                         "resultados")
+    ap.add_argument("--out", dest="out", metavar="RUTA",
+                    help="con --recover: escribe el digest en ese fichero en "
+                         "vez de por pantalla")
     ap.add_argument("--chat", dest="chat", metavar="RUTA",
                     help="resume el .jsonl de UNA SESIÓN de chat (span, "
                          "primer mensaje humano, últimos N) sin volcarla")
@@ -4639,6 +4849,25 @@ def main():
                              indent=2))
             return
         (print_chat_file_md if args.markdown else print_chat_file_text)(s)
+        return
+
+    if args.recover:
+        if args.schema:
+            sch = journal_schema(args.recover)
+            if args.json:
+                print(json.dumps(sch, ensure_ascii=False, indent=2))
+                return
+            (print_schema_md if args.markdown else print_schema_text)(sch)
+            return
+        r = recover_journal(args.recover, full=args.full)
+        if args.out:
+            _, msg = write_recovery_digest(r, args.out)
+            print(msg)
+            return
+        if args.json:
+            print(json.dumps(r, ensure_ascii=False, indent=2, default=str))
+            return
+        (print_recovery_md if args.markdown else print_recovery_text)(r)
         return
 
     if not os.path.isdir(args.root):
@@ -4854,7 +5083,7 @@ def main():
     if not (args.all or args.list or args.run or args.json or args.agent
             or args.subagents or args.session or args.agents
             or args.tasks or args.task or args.work is not None
-            or args.file or args.chat):
+            or args.file or args.chat or args.recover):
         active = discover_active(args.root, args.active_window,
                                  silent_sec=silent_sec)
         sessions = discover_subagent_sessions(args.root, args.active_window,
