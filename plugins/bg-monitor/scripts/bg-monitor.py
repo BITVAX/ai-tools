@@ -4120,6 +4120,188 @@ def print_work_text(w):
     print(f"  {_work_verdict_text(w)}")
 
 
+# --------------------------------------------------------------------------
+# --file: un transcript LEÍDO DONDE ESTÁ
+#
+# --agent busca por id dentro del layout de ~/.claude/projects. Este modo es
+# para cuando lo que tienes es la RUTA — te la dio otra vista, la encontraste
+# a mano, está en un árbol ajeno — y no quieres inventarte un id ni montar un
+# árbol falso alrededor para poder mirarla.
+# --------------------------------------------------------------------------
+
+TRANSCRIPT_TAIL_DEFAULT = 24
+RAW_TAIL_CHARS = 1200
+EXCHANGE_TEXT_CHARS = 200
+
+TRUNCATED_OUTPUT_NOTE = (
+    "0 bytes. Eso NO significa «no hizo nada»: el `.output` de un subagente o "
+    "una tarea se trunca a 0 al terminar, así que «vacío y viejo» y "
+    "«corriendo en silencio» se leen igual desde aquí — para saber si sigue "
+    "vivo mira el trabajo en disco (`--work`)")
+
+
+def _record_exchanges(rec, full=False):
+    """Un registro del .jsonl -> lista de intercambios legibles.
+
+    Tres tipos y su marca: 💬 texto del agente, → llamada a tool, ← su
+    resultado. Cualquier otra cosa se ignora en silencio: estos ficheros los
+    escribe otro programa y no tienen esquema garantizado.
+    """
+    if not isinstance(rec, dict):
+        return []
+    msg = rec.get("message")
+    if not isinstance(msg, dict):
+        return []
+    content = msg.get("content")
+    if isinstance(content, str):
+        content = [{"type": "text", "text": content}]
+    if not isinstance(content, list):
+        return []
+    out = []
+    for part in content:
+        if not isinstance(part, dict):
+            continue
+        kind = part.get("type")
+        if kind == "text":
+            text = part.get("text")
+            if isinstance(text, str) and text.strip():
+                out.append({"kind": "text", "tool": None,
+                            "text": trunc(" ".join(text.split()),
+                                          EXCHANGE_TEXT_CHARS, full)})
+        elif kind == "tool_use":
+            name = part.get("name")
+            out.append({"kind": "tool",
+                        "tool": name if isinstance(name, str) else "?",
+                        "text": _tool_arg_summary(part.get("input"))})
+        elif kind == "tool_result":
+            body = part.get("content")
+            if isinstance(body, list):
+                body = " ".join(p.get("text", "") for p in body
+                                if isinstance(p, dict))
+            if not isinstance(body, str):
+                body = json.dumps(body, ensure_ascii=False, default=str)
+            out.append({"kind": "result", "tool": None,
+                        "text": trunc(" ".join(body.split()),
+                                      EXCHANGE_TEXT_CHARS, full)})
+    return out
+
+
+def render_transcript_file(path, tail=TRANSCRIPT_TAIL_DEFAULT, full=False):
+    """Cualquier .jsonl/.output -> {exchanges, note, rawTail, error, …}.
+
+    Tres desenlaces posibles, y los tres son información:
+      - parsea → los últimos `tail` intercambios (`total` dice cuántos había).
+      - 0 bytes → una NOTA que explica por qué (ver TRUNCATED_OUTPUT_NOTE); una
+        lista vacía a secas se lee como «no hizo nada», que es un hecho que
+        aquí nadie sabe.
+      - no parsea como JSONL → su cola en crudo, que es justo lo que se quería
+        mirar (un `.output` de shell no es un transcript).
+    """
+    out = {"kind": "transcript-file", "path": path, "bytes": None,
+           "lines": 0, "total": 0, "exchanges": [], "note": None,
+           "rawTail": None, "error": None}
+    try:
+        out["bytes"] = os.stat(path).st_size
+    except (OSError, ValueError):
+        out["bytes"] = None
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            data = fh.read()
+    except (OSError, ValueError) as exc:
+        out["error"] = f"no se pudo leer `{path}`: {exc}"
+        return out
+    if out["bytes"] is None:
+        out["bytes"] = len(data)
+    lines = [ln for ln in data.splitlines() if ln.strip()]
+    out["lines"] = len(lines)
+    exchanges = []
+    for ln in lines:
+        try:
+            rec = json.loads(ln)
+        except (json.JSONDecodeError, ValueError):
+            continue
+        try:
+            exchanges.extend(_record_exchanges(rec, full))
+        except (TypeError, AttributeError):
+            continue          # un registro raro cuesta un registro
+    out["total"] = len(exchanges)
+    if exchanges:
+        out["exchanges"] = exchanges[-tail:] if tail and tail > 0 else exchanges
+    elif not out["bytes"]:
+        out["note"] = TRUNCATED_OUTPUT_NOTE
+    else:
+        out["rawTail"] = data[-RAW_TAIL_CHARS:]
+    return out
+
+
+_EXCHANGE_MARK = {"text": "💬", "tool": "→", "result": "←"}
+
+
+def _exchange_line(e):
+    mark = _EXCHANGE_MARK.get(e.get("kind"), "·")
+    if e.get("kind") == "tool":
+        return f"{mark} {e.get('tool')}: {e.get('text')}"
+    return f"{mark} {e.get('text')}"
+
+
+def transcript_file_to_dict(r):
+    return r          # el modelo YA es el payload: un solo dueño del formato
+
+
+def _transcript_head_lines(r):
+    """Cabecera común a markdown y terminal: qué fichero y cuánto hay."""
+    head = [f"fichero: {r.get('path')}"]
+    if r.get("bytes") is not None:
+        shown = len(r.get("exchanges") or [])
+        total = r.get("total") or 0
+        extra = f" · intercambios: {total}" if total else ""
+        if total and shown < total:
+            extra += f" (últimos {shown})"
+        head.append(f"{fmt_size(r['bytes'])} · líneas: {r.get('lines')}{extra}")
+    return head
+
+
+def print_transcript_file_md(r):
+    print(f"## 📄 Transcript — `{os.path.basename(r.get('path') or '')}`\n")
+    for ln in _transcript_head_lines(r):
+        print(f"- {ln}")
+    print()
+    if r.get("error"):
+        print(f"⚠️ {r['error']}")
+        return
+    if r.get("note"):
+        print(f"⚠️ {r['note']}.")
+        return
+    if r.get("rawTail") is not None:
+        print("No hay ningún intercambio JSON que enseñar; cola en crudo:\n")
+        print("```text")
+        print(r["rawTail"])
+        print("```")
+        return
+    print("```text")
+    for e in r.get("exchanges") or []:
+        print(_exchange_line(e))
+    print("```")
+
+
+def print_transcript_file_text(r):
+    print(H(f"TRANSCRIPT — {r.get('path')}"))
+    for ln in _transcript_head_lines(r)[1:]:
+        print(D(f"  {ln}"))
+    if r.get("error"):
+        print(f"  {r['error']}")
+        return
+    if r.get("note"):
+        print(f"  {r['note']}.")
+        return
+    if r.get("rawTail") is not None:
+        print(D("  (sin intercambios JSON; cola en crudo)"))
+        print(r["rawTail"])
+        return
+    for e in r.get("exchanges") or []:
+        print(f"  {_exchange_line(e)}")
+
+
 def pick_runs(runs, args):
     if args.run:
         sel = [(j, p) for j, p in runs
@@ -4198,6 +4380,13 @@ def main():
                          "cuándo nadie lo toca (def: el directorio actual). "
                          "La única fuente que no depende de que un agente "
                          "escriba sobre sí mismo")
+    ap.add_argument("--file", dest="file", metavar="RUTA",
+                    help="lee un transcript (.jsonl) o un .output DONDE ESTÉ "
+                         "y lo pinta como intercambios; para cuando lo que "
+                         "tienes es la ruta y no un agentId")
+    ap.add_argument("--tail", type=int, default=None, metavar="N",
+                    help="cuántos intercambios/mensajes enseñar del final "
+                         f"(--file def: {TRANSCRIPT_TAIL_DEFAULT})")
     ap.add_argument("--idle-warn", type=int, default=WORK_IDLE_WARN_SEC,
                     dest="idle_warn",
                     help="seg. de silencio a partir de los cuales --work "
@@ -4265,6 +4454,20 @@ def main():
             print(json.dumps(work_to_dict(w), ensure_ascii=False, indent=2))
             return
         (print_work_md if args.markdown else print_work_text)(w)
+        return
+
+    # --file tampoco lee ~/.claude/projects: la ruta la pone quien pregunta.
+    if args.file:
+        r = render_transcript_file(
+            args.file,
+            tail=TRANSCRIPT_TAIL_DEFAULT if args.tail is None else args.tail,
+            full=args.full)
+        if args.json:
+            print(json.dumps(transcript_file_to_dict(r), ensure_ascii=False,
+                             indent=2))
+            return
+        (print_transcript_file_md if args.markdown
+         else print_transcript_file_text)(r)
         return
 
     if not os.path.isdir(args.root):
@@ -4479,7 +4682,8 @@ def main():
     # cada flag nueva).
     if not (args.all or args.list or args.run or args.json or args.agent
             or args.subagents or args.session or args.agents
-            or args.tasks or args.task or args.work is not None):
+            or args.tasks or args.task or args.work is not None
+            or args.file):
         active = discover_active(args.root, args.active_window,
                                  silent_sec=silent_sec)
         sessions = discover_subagent_sessions(args.root, args.active_window,
