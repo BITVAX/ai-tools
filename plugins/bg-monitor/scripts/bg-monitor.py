@@ -4302,6 +4302,161 @@ def print_transcript_file_text(r):
         print(f"  {_exchange_line(e)}")
 
 
+# --------------------------------------------------------------------------
+# --chat: resumir una SESIÓN sin volcarla entera
+#
+# El `.jsonl` de una sesión pesa megas y no cabe en un contexto. Para saber
+# CUÁL es hacen falta cuatro cosas: cuánto abarca, con qué se pidió, cómo
+# acabó y cuánto se habló. El caso real que lo motiva es de este repo: una
+# sesión que entró en un worktree se archiva bajo el slug de ESE cwd y
+# desaparece del `--resume` del proyecto principal — el fichero se encuentra,
+# pero no se sabe cuál es sin abrirlo.
+# --------------------------------------------------------------------------
+
+CHAT_TAIL_DEFAULT = 6
+CHAT_FIRST_CHARS = 800
+CHAT_MSG_CHARS = 500
+
+# Un `type: user` no significa «lo escribió una persona»: el CLI mete por ahí
+# los tool_result, la expansión de los slash commands y sus recordatorios.
+# Enseñar el primero literal es enseñar fontanería en vez de la petición.
+_CHAT_MACHINE_PREFIXES = ("<command-name>", "<command-message>",
+                          "<local-command-stdout>", "<system-reminder>",
+                          "<user-prompt-submit-hook>", "↩ tool_result",
+                          "Caveat: The messages below were generated")
+
+
+def _chat_text_of(content):
+    """`content` (string o lista de bloques) -> una línea legible.
+
+    Los bloques que no son texto se RESUMEN, no se vuelcan: una llamada a tool
+    como `⛭ Bash(...)` dice lo que hizo el turno sin arrastrar su input entero.
+    """
+    if isinstance(content, str):
+        return content
+    if not isinstance(content, list):
+        return ""
+    parts = []
+    for b in content:
+        if isinstance(b, str):
+            parts.append(b)
+        elif not isinstance(b, dict):
+            continue
+        elif b.get("type") == "text" and isinstance(b.get("text"), str):
+            parts.append(b["text"])
+        elif b.get("type") == "tool_use":
+            name = b.get("name") if isinstance(b.get("name"), str) else "?"
+            parts.append(f"⛭ {name}({_tool_arg_summary(b.get('input'))})")
+        elif b.get("type") == "tool_result":
+            parts.append("↩ tool_result")
+        elif b.get("type") == "thinking":
+            parts.append("💭 …")
+    return " ".join(p for p in parts if p)
+
+
+def _looks_machine_written(text):
+    t = (text or "").lstrip()
+    return any(t.startswith(p) for p in _CHAT_MACHINE_PREFIXES)
+
+
+def summarize_chat_file(path, tail=CHAT_TAIL_DEFAULT, full=False):
+    """Un `.jsonl` de sesión -> {firstTs, lastTs, firstUser, tail, …}.
+
+    `firstUser` es el primer mensaje de usuario que PARECE escrito por una
+    persona; si no lo parece ninguno se cae al primero a secas — «no hay
+    mensaje humano» sería una conclusión, y aquí sólo se reparten datos.
+    """
+    out = {"kind": "chat-file", "path": path, "lines": 0, "messages": 0,
+           "firstTs": None, "lastTs": None, "firstUser": None, "tail": [],
+           "error": None}
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            data = fh.read()
+    except (OSError, ValueError) as exc:
+        out["error"] = f"no se pudo leer `{path}`: {exc}"
+        return out
+    lines = [ln for ln in data.splitlines() if ln.strip()]
+    out["lines"] = len(lines)
+    msgs = []
+    for ln in lines:
+        try:
+            rec = json.loads(ln)
+        except (json.JSONDecodeError, ValueError):
+            continue
+        if not isinstance(rec, dict):
+            continue
+        ts = rec.get("timestamp")
+        if isinstance(ts, str) and ts:
+            if out["firstTs"] is None:
+                out["firstTs"] = ts
+            out["lastTs"] = ts
+        if rec.get("type") not in ("user", "assistant"):
+            continue
+        msg = rec.get("message")
+        role = rec.get("type")
+        content = None
+        if isinstance(msg, dict):
+            role = msg.get("role") if isinstance(msg.get("role"), str) else role
+            content = msg.get("content")
+        try:
+            text = " ".join(_chat_text_of(content).split())
+        except (TypeError, AttributeError):
+            continue
+        if not text:
+            continue
+        msgs.append({"role": role, "ts": ts if isinstance(ts, str) else None,
+                     "text": text})
+    out["messages"] = len(msgs)
+    users = [m for m in msgs if m["role"] == "user"]
+    human = next((m for m in users if not _looks_machine_written(m["text"])),
+                 None)
+    first = human or (users[0] if users else None)
+    if first:
+        out["firstUser"] = trunc(first["text"], CHAT_FIRST_CHARS, full)
+    picked = msgs[-tail:] if tail and tail > 0 else msgs
+    out["tail"] = [{"role": m["role"], "ts": m["ts"],
+                    "text": trunc(m["text"], CHAT_MSG_CHARS, full)}
+                   for m in picked]
+    return out
+
+
+def chat_file_to_dict(s):
+    return s          # el modelo YA es el payload (un solo dueño del formato)
+
+
+def print_chat_file_md(s):
+    print(f"## 💬 Sesión — `{os.path.basename(s.get('path') or '')}`\n")
+    if s.get("error"):
+        print(f"⚠️ {s['error']}")
+        return
+    print(f"- líneas: {s.get('lines')} · mensajes (user+assistant): "
+          f"{s.get('messages')}")
+    print(f"- span: `{s.get('firstTs') or '—'}` → `{s.get('lastTs') or '—'}`\n")
+    print("### Primer mensaje del usuario\n")
+    print(f"> {(s.get('firstUser') or '—')}\n")
+    print(f"### Últimos {len(s.get('tail') or [])} mensajes\n")
+    for m in s.get("tail") or []:
+        print(f"**[{m['role']}]** {m.get('ts') or ''}  ")
+        print(f"{_td_clean(m['text'], CHAT_MSG_CHARS)}\n")
+
+
+def print_chat_file_text(s):
+    print(H(f"SESIÓN — {s.get('path')}"))
+    if s.get("error"):
+        print(f"  {s['error']}")
+        return
+    print(D(f"  líneas: {s.get('lines')} · mensajes: {s.get('messages')}"))
+    print(D(f"  span: {s.get('firstTs') or '—'} → {s.get('lastTs') or '—'}"))
+    print()
+    print(H("  PRIMER MENSAJE DEL USUARIO"))
+    print(f"  {s.get('firstUser') or '—'}")
+    print()
+    print(H(f"  ÚLTIMOS {len(s.get('tail') or [])} MENSAJES"))
+    for m in s.get("tail") or []:
+        print(f"  [{m['role']}] {m.get('ts') or ''}")
+        print(f"  {m['text']}")
+
+
 def pick_runs(runs, args):
     if args.run:
         sel = [(j, p) for j, p in runs
@@ -4384,9 +4539,13 @@ def main():
                     help="lee un transcript (.jsonl) o un .output DONDE ESTÉ "
                          "y lo pinta como intercambios; para cuando lo que "
                          "tienes es la ruta y no un agentId")
+    ap.add_argument("--chat", dest="chat", metavar="RUTA",
+                    help="resume el .jsonl de UNA SESIÓN de chat (span, "
+                         "primer mensaje humano, últimos N) sin volcarla")
     ap.add_argument("--tail", type=int, default=None, metavar="N",
                     help="cuántos intercambios/mensajes enseñar del final "
-                         f"(--file def: {TRANSCRIPT_TAIL_DEFAULT})")
+                         f"(--file def: {TRANSCRIPT_TAIL_DEFAULT}; --chat "
+                         f"def: {CHAT_TAIL_DEFAULT})")
     ap.add_argument("--idle-warn", type=int, default=WORK_IDLE_WARN_SEC,
                     dest="idle_warn",
                     help="seg. de silencio a partir de los cuales --work "
@@ -4468,6 +4627,18 @@ def main():
             return
         (print_transcript_file_md if args.markdown
          else print_transcript_file_text)(r)
+        return
+
+    if args.chat:
+        s = summarize_chat_file(
+            args.chat,
+            tail=CHAT_TAIL_DEFAULT if args.tail is None else args.tail,
+            full=args.full)
+        if args.json:
+            print(json.dumps(chat_file_to_dict(s), ensure_ascii=False,
+                             indent=2))
+            return
+        (print_chat_file_md if args.markdown else print_chat_file_text)(s)
         return
 
     if not os.path.isdir(args.root):
@@ -4683,7 +4854,7 @@ def main():
     if not (args.all or args.list or args.run or args.json or args.agent
             or args.subagents or args.session or args.agents
             or args.tasks or args.task or args.work is not None
-            or args.file):
+            or args.file or args.chat):
         active = discover_active(args.root, args.active_window,
                                  silent_sec=silent_sec)
         sessions = discover_subagent_sessions(args.root, args.active_window,
