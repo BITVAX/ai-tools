@@ -8,7 +8,7 @@
   },
   "metadata": {
     "description": "Plugins de utilidad para el día a día con Claude Code.",
-    "version": "0.3.0"
+    "version": "0.4.0"
   },
   "plugins": [
     {
@@ -20,6 +20,11 @@
       "name": "bg-monitor",
       "source": "./plugins/bg-monitor",
       "description": "Monitor de toda la actividad de background de Claude Code, superset de workflow-status: runs del Workflow tool, subagentes puros (Agent/Task) agrupados por sesión, tareas Bash en background y el trabajo sin commitear que producen — vista en vivo, histórico, listado plano cruzando fuentes y deep-dive de un agente/sesión/tarea. También la conversación entrelazada de un run, un transcript leído por su ruta, el resumen de una sesión de chat y el rescate de lo que un run muerto ya devolvió. Incluye un monitor web local (/bg-monitor:web, puerto 8378) con dashboard, transcript de cada agente y script del workflow, y un skill para invocarse solo. Comandos: /bg-monitor:active, :list, :all, :run, :agent, :subagents, :session, :agents, :tasks, :task, :work, :exchanges, :file, :chat, :recover, :web."
+    },
+    {
+      "name": "session-lease",
+      "source": "./plugins/session-lease",
+      "description": "Protocolo de cortesía entre sesiones de Claude Code sobre un recurso compartido: el navegador de Playwright, el checkout principal, un puerto, la GPU, un fichero que estás reescribiendo — cualquier cosa que dos sesiones puedan pisarse, incluidas las que no son un objeto. Un solo skill, sin hooks, sin ficheros de estado y sin bloqueos: se pregunta por SendMessage antes de tocar, se contesta al momento y sin investigar nada, y el que lo tiene ocupado devuelve SIEMPRE una estimación de tiempo. No es un mutex y no lo pretende: su valor es que el otro se entere, no que no pueda."
     }
   ]
 }
