@@ -1,7 +1,7 @@
 ---
 name: session-lease
 description: Use before touching anything another Claude session on this machine might be using or might hold live state in — a browser tab, a checked-out branch or working tree, a port, a dev server, a GPU service, a long file you are rewriting, the user's attention, any shared thing at all. Also use the moment a message starting with LEASE arrives from another session. Establishes a courtesy protocol over SendMessage — ask before you touch, always answer at once with a time estimate, never block anyone.
-version: 0.1.0
+version: 0.2.0
 ---
 
 # Session lease — courtesy over a shared resource
@@ -23,11 +23,21 @@ the resource is free and both take it. That is accepted, by design.
 The value is not that a peer *cannot* proceed. The value is that a peer *knows*. Say
 this plainly if the user ever leans on it as a guarantee.
 
+**It is a protocol, not a runbook.** It names no tool-specific recipe on purpose: a
+recipe rots the moment the tool changes, and every recipe invites the next one, until
+the document is a catalogue nobody reads to the end. Resource-specific how-tos live in
+your memory and `CLAUDE.md`, never here.
+
 Three limits follow, and you must never paper over them:
 
 - **No state survives a session.** A session that dies frees everything it held, simply
   by no longer answering. There is nothing to clean up and nothing to go stale.
-- **Nobody can speak for anyone else.** `LEASE FREE` means "not mine", never "free".
+- **Nobody can speak for anyone else.** `LEASE FREE` means "not mine", never "free" —
+  and the same holds outside a LEASE exchange: **never assert the state of a resource
+  you do not hold.** If you must speak of one in ordinary conversation, measure it right
+  then or attribute it — "X tells me it's down" — never as your own fact. A release you
+  relay is read as more reliable than a measurement, precisely because it came from the
+  one who had it, so the next session trusts it *instead of* checking.
 - **A silent peer is not a consenting peer.** It may be mid-turn. See the time policy.
 
 ## The five messages
@@ -41,7 +51,7 @@ LEASE ASK      <resource> — <what it covers> — I will <the concrete action> 
 LEASE HELD     <resource> — <what I have set up> — free in ~<N>
 LEASE SHARE    <resource> — I have it, but <that action> does not disturb me: go ahead
 LEASE FREE     <resource>
-LEASE RELEASED <resource> — <the state I leave it in>
+LEASE RELEASED <resource> — <proof it is free (measured), then the state I leave it in>
 ```
 
 `<resource>` is **free text, defined by whoever asks.** There is no vocabulary and no
@@ -53,6 +63,10 @@ leased.
 screenshot, no navigation" and "the browser — I am going to reload and reconfigure" are
 different requests about the same thing, and the first collides with almost nobody.
 Without the action the holder cannot answer `SHARE`, and every overlap costs a wait.
+
+**One ASK, one resource.** A single verdict cannot answer a two-resource ask — you may
+be `FREE` on one and `HELD` on the other. Ask separately, or, if you bundle them into
+one message, make the reply carry a verdict per resource.
 
 ### Naming a resource
 
@@ -67,12 +81,27 @@ a courtesy, not a rule; never refuse a request over the name it arrived under.
 1. **`ListAgents` first. If you are the only session, use the resource. Stop here.**
    No message, no waiting, no turn spent. This is the ordinary case and it must cost
    nothing — a protocol with a toll on the common path gets skipped when it matters.
+
+   **But being alone is not always a green light.** `ListAgents` lists Claude sessions,
+   not the user. For anything the user also holds live state in — an Odoo tab open
+   against the port your `update.sh` will kill, a screen they are reading, their
+   attention — alone means *no peer to ask*, not *safe to take*; those still need the
+   user's OK, and an empty roster does not grant it.
+
+   **`ListAgents` is the instrument — do not replace it with a file listing.** It is
+   tempting to "improve" this step by enumerating `~/.claude/sessions/*.json` or the
+   message sockets, and both mislead: the session `.json` files survive the process, so
+   they count the dead; the sockets are cleaner but only a snapshot, true the instant
+   you read them. The `.json` files translate a PID to a name, never tell you who is
+   alive; `ps -p <pid>` is the only thing that answers "exists now". Trust `ListAgents`.
 2. There are other local sessions → send `LEASE ASK` to each one. **And do not touch
    the resource.**
 3. Carry on with work that does not need it. **Never poll**: no `ListAgents` in a loop,
    no "are you done yet?" messages. Replies arrive on their own.
 4. Then:
-   - every reply is `FREE`, or the turn ends with no reply at all → use it;
+   - every reply is `FREE`, or the turn ends with no reply at all → use it — unless a
+     `FREE` names another session that also asked for the same thing: write to them
+     first and agree an order;
    - a `SHARE` arrives → do **exactly** the action you named, and nothing more;
    - a `HELD` arrives → apply the time policy below.
 
@@ -98,6 +127,10 @@ Two hard rules, and they are what makes this protocol cheap enough to keep:
   checking git. Answer from what you already know about your own session. A peer's
   question must never cost you a turn — that is exactly how a protocol earns a
   reputation for being in the way and stops being used.
+- **An assumed effect is not knowledge.** If your answer rests on a consequence you did
+  not observe — *I killed the process, so the service is down*; *I closed the tab, so
+  the profile is free* — that is doubt, and doubt answers `HELD`. This still costs
+  nothing: you are not measuring, you are declining to certify a guess.
 
 Then:
 
@@ -107,10 +140,44 @@ Then:
 - **Their action does not actually disturb you** → `LEASE SHARE`. Read what they said
   they would do. Someone screenshotting a page you are not about to reload costs you
   nothing, and making them wait fifteen minutes for it is how this becomes a nuisance.
-- **You do not hold it** → `LEASE FREE`.
+- **You do not hold it** → `LEASE FREE`. And if another session's overlapping ask for
+  the same thing is already in your context, name them in the same breath — "*FREE —
+  addons180-27 asked me for this a few turns ago*" — so the two of you can serialize
+  instead of both taking it. This is not investigation: you answer with what you already
+  know, you do not go looking for it. It turns the accepted race into an ordered handoff.
 
 Then **remember who asked**, and send them `LEASE RELEASED` when you finish. That is the
 only thing the protocol asks you to carry.
+
+**A `RELEASED` leads with proof the resource is free; the state it is left in comes
+after, as courtesy.** Answering an ask costs zero; releasing costs exactly one
+measurement — and there are two different questions about a resource, of which only the
+first is the cession. **Availability**: can the next session take it — the process gone,
+the lock absent, the port unowned. **Contents**: how they will find it — which base is
+loaded, who is authenticated, what you left set up. Describing the contents sounds like
+diligence and clears the "cite a measurement" bar while answering the one thing the
+receiver does not care about, so put the proof of *free* first, in the position where its
+absence shows: "container down, port unowned" — then, if useful, the contents. "Logged in
+as uid 2, no dialogs" on its own is a courtesy note with no cession inside, and reads as
+an invitation when the thing is a wall. Take the proof from **outside the tool that
+acted**: `browser_close` answers "No open tabs" whether it killed the process or found
+none, `update.sh` exits 0 with the container still up, so the witness is `ps` or the
+lock, never the tool's own reply. When a resource has parts a peer can take separately —
+a lock and the process it guarded — free each in turn; a single "freed" is true of one
+and false of another. If you could not measure, say what you did, not what remains: "I
+ran X, did not check the result."
+
+**Reply to the envelope, not to a remembered name.** The address you send `RELEASED` to
+can go stale or, worse, deliver silently to the wrong session. A session's socket is
+named by its `claude` PID, so a `--resume` gives it a new PID, socket, and name and
+leaves the original process alive — one logical session becomes two, listed under two
+different names, the old name still answering from another process. And two live
+sessions can share a name (Claude Code derives it from the directory); sent to the bare
+name, `SendMessage` delivers to whichever this conversation last spoke to, returns
+`success: true`, and hides the collision in a trailing `Note:`. So answer to the `from`
+address of the message you received — the real, current one — never to the name the
+sender signs with or a name you pointed at before, and address by `name [ref]` the
+moment `ListAgents` shows two identical rows. A `success: true` is not proof of delivery.
 
 **A request does not change your plan.** You do not drop what you are doing, you do not
 release mid-task, you do not reorder your work to suit a peer. Courtesy here means the
@@ -127,17 +194,33 @@ lock file here — use it.
 are not symmetric: a wrong `HELD` costs someone a short detour, a wrong `FREE` costs
 someone their live state and they will never know why. Err loudly toward `HELD`.
 
+## When the fix is to stop sharing
+
+If a resource is fought over again and again, the best fix is not a sharper protocol —
+it is to stop sharing it. The Playwright browser is the most-disputed resource here, and
+starting its MCP with `--isolated` gives each session its own Chrome instance, so the
+contest over the one profile disappears at the root. Reach for that before refining the
+lease around a collision you could simply remove. This is the one place this document
+names a specific tool, and it earns the exception: here the tool is not a recipe to
+follow, it is the fix that ends the need for the protocol.
+
 ## Red flags
 
 | Thought | Reality |
 |---------|---------|
-| "I'll just check quickly whether I still have it" | Answering must cost nothing. Answer from what you know, or say `FREE`. |
+| "I'll just check quickly whether I still have it" | Answering must cost nothing. Answer from what you know — and if what you know is a guess, `HELD`. |
 | "I'll ask, then wait for the replies" | You never wait. Do other work, or hand back to the user. |
 | "I'll send a quick 'are you done?'" | Polling is banned. `RELEASED` arrives on its own. |
 | "I don't know how long, so I'll leave the estimate out" | The estimate is the whole payload. Give a generous range instead. |
 | "They took a while to answer, so it's probably free" | Silence is a busy peer, not consent. It frees the resource only once your turn ends with nothing heard. |
 | "It's called something else, so it isn't mine" | Match by meaning. You are a model reading a sentence, not a string comparison. |
 | "Not sure if it overlaps — I'll say FREE" | Wrong way round. In doubt, `HELD` with the doubt named. |
+| "I killed it, so it's down" / "I closed the tab, so it's free" | You are trusting an effect you did not observe. That is doubt: answer `HELD`. |
+| "I said what state I left it in" | Did the FIRST thing you said prove it is free? Contents are courtesy; availability is the cession. A release that gives only contents reads as an invitation and is a wall. |
+| "`browser_close` said OK / `update.sh` exited 0, so it's released" | The tool reports its own operation, not the resulting state. The witness must come from outside it — `ps`, the lock. |
+| "The 8069 is down" — about a resource you do not hold | You do not know that. Measure it now, or attribute it: "X tells me…". |
 | "There are other sessions, but this is a tiny change" | Size is not the test. Live state is. |
 | "I'm the only session, better ask anyway" | Don't. `ListAgents` said you are alone; using it costs nothing and asking costs a turn. |
+| "ListAgents says I'm alone, so anything goes" | Alone means no peer to ask. For what the user also uses, it is not a green light — the user is not on that list. |
+| "`success: true`, so my `RELEASED` arrived" | Not proof. A shared name delivers to the wrong session silently. Reply to the `from` address; use `name [ref]` when two rows match. |
 | "They need it more, I'll release mid-task" | No. The asker adapts. Finish, then `RELEASED`. |

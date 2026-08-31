@@ -1,7 +1,7 @@
 {
   "name": "session-lease",
   "description": "Protocolo de cortesía entre sesiones de Claude Code sobre un recurso compartido: el navegador de Playwright, el checkout principal, un puerto, la GPU, un fichero que estás reescribiendo — cualquier cosa que dos sesiones puedan pisarse, incluidas las que no son un objeto. Un solo skill, sin hooks, sin ficheros de estado y sin bloqueos: se pregunta por SendMessage antes de tocar, se contesta al momento y sin investigar nada, y el que lo tiene ocupado devuelve SIEMPRE una estimación de tiempo. No es un mutex y no lo pretende: su valor es que el otro se entere, no que no pueda.",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "author": {
     "name": "Ignacio J. Ortega",
     "email": "nacho@apache.org"
