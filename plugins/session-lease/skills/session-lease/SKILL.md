@@ -1,7 +1,7 @@
 ---
 name: session-lease
-description: Use before touching anything another Claude session on this machine might be using or might hold live state in — a browser tab, a checked-out branch or working tree, a port, a dev server, a GPU service, a long file you are rewriting, the user's attention, any shared thing at all. Also use the moment a message starting with LEASE arrives from another session. Establishes a courtesy protocol over SendMessage — ask before you touch, always answer at once with a time estimate, never block anyone.
-version: 0.2.0
+description: Use before touching anything another Claude session on this machine might be using or might hold live state in — a browser tab, a checked-out branch or working tree, a port, a dev server, a GPU service, a long file you are rewriting, the user's attention, any shared thing at all — and before sinking work into a task or investigation a peer may already hold fuller context for. Also use the moment a message starting with LEASE arrives from another session. Establishes a courtesy protocol over SendMessage — ask before you touch or before re-deriving what a peer already has, answer at once and honestly, never block anyone.
+version: 0.3.0
 ---
 
 # Session lease — courtesy over a shared resource
@@ -204,6 +204,56 @@ lease around a collision you could simply remove. This is the one place this doc
 names a specific tool, and it earns the exception: here the tool is not a recipe to
 follow, it is the fix that ends the need for the protocol.
 
+## Beyond resources: who resolves it
+
+Resources are not the only thing two sessions collide over. The other is **the work
+itself** — a bug, an investigation, a task — where the cost is not a clobbered browser
+tab but *re-derivation*: you spend a turn reproducing what a peer already has open, when
+they could have handed you the root cause in one message.
+
+**Any session can pick up a new thing. But the one already holding the fuller context
+should be the one to resolve it** — and that only happens if you ask before you dig in,
+and answer honestly when asked. Same honesty the resource protocol runs on, pointed at a
+softer target: not "do I hold it" but "how much do I actually know."
+
+Two messages, same `LEASE` marker:
+
+```
+LEASE CTX?  <topic> — <what I am about to take on>
+LEASE CTX   <topic> — <none | partial | full> — <the key facts, or nothing>
+```
+
+**Depth is a rung, and you name your real one:**
+
+- **none** — I have not touched it.
+- **partial** — adjacent history, a thread or two, no live state.
+- **full** — I am inside it now: the reproduction, the root cause, or the files open.
+
+The fuller rung resolves it. Two `full` serialize, the way a `FREE` that names another
+asker does. Nobody above the asker → they proceed; it was new after all.
+
+**Ask only when it is plausible a peer has been here** — shared code, a continuation of
+something, a bug in an area another session works. `CTX?` is not a toll on the common
+path: sending it before every task is the noise that gets the protocol ignored, and a
+genuinely new thing needs no inquiry.
+
+**Answering `CTX?` costs nothing** — the same rule as any LEASE arriving. You answer from
+what you already know; your own depth is self-knowledge, not something to go measure.
+`none` is a real answer, and the useful one when it is true; silence is the failure.
+
+**Unsure of your own depth? Name the lower rung.** The asymmetry runs the same way as
+`HELD`: claim `full` and be wrong and the task is stranded in you while the peer stood
+down; claim `partial` when you were `full` and at worst you get a follow-up. Overstating
+context is the same sin as certifying a guess.
+
+**Handing it over is offered, never imposed.** If you hold the context you can offer it
+two ways — the *facts*, so the asker resolves it carrying them, or to *take the task on
+yourself*. But taking on a peer's task reorders your work, and **a request does not
+change your plan** (below) — so that second kind lands only if your *own* user sanctions
+the switch, exactly as no session can commit the user's attention. Offer the context
+freely; let the task itself move only with the user's OK. A handoff whose context does
+not travel with it just moves the re-derivation somewhere else.
+
 ## Red flags
 
 | Thought | Reality |
@@ -224,3 +274,6 @@ follow, it is the fix that ends the need for the protocol.
 | "ListAgents says I'm alone, so anything goes" | Alone means no peer to ask. For what the user also uses, it is not a green light — the user is not on that list. |
 | "`success: true`, so my `RELEASED` arrived" | Not proof. A shared name delivers to the wrong session silently. Reply to the `from` address; use `name [ref]` when two rows match. |
 | "They need it more, I'll release mid-task" | No. The asker adapts. Finish, then `RELEASED`. |
+| "I'll just start reproducing it myself" | If a peer may already be inside it, `CTX?` first. Re-deriving their open context is the waste this prevents. |
+| "I'll answer `full` so the task comes to me" | Overstating context strands the task in you. Unsure of your rung → name the lower one. |
+| "I hold the context, so I'll take their task" | Offer the context freely; taking the task on reorders your work and needs your *own* user's OK, not just yours. |
