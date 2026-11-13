@@ -11,6 +11,7 @@ el marketplace irá creciendo con plugins independientes.
 | Plugin | Comandos | Qué hace |
 |--------|----------|----------|
 | [`workflow-status`](plugins/workflow-status/) | `/workflow-status:active` · `:list` · `:all` · `:run` · `:agent` · `:web` | Inspecciona el estado de los workflows del `Workflow` tool: progreso por fase (hechas/pendientes), tareas terminadas con su acción, qué queda, qué se está haciendo y el journal del agente en curso. En la vista en vivo, cada agente muestra tipo, duración, carga (tool-calls + tokens) y acción actual. Con `:web`, además, un monitor web local en el navegador (dashboard de runs, transcript de cada agente y el script del workflow). |
+| [`info-layer`](plugins/info-layer/) | — (un skill que se usa solo) | Pinta una capa de información sobre una página real del navegador de Playwright para enseñar un cambio de pantalla: marco de color numerado sobre cada elemento, leyenda arrastrable que explica cada punto y botón para ocultar o mostrar la capa. Se instala con `claude plugin install info-layer@bitvax-ai`; necesita el MCP de Playwright. Anexo para Odoo incluido. |
 
 ## Requisitos
 
@@ -130,6 +131,21 @@ ai-tools/                              # repo (GitHub: BITVAX/ai-tools)
         │   └── workflow-web.py        # el monitor web (API + SPA embebida)
         ├── tests/                     # unittest de stdlib (fixtures + API + SPA)
         └── README.md                  # doc específica del plugin
+```
+
+Un plugin que solo trae un skill, como `info-layer`, se queda en esto:
+
+```text
+plugins/info-layer/
+├── .claude-plugin/
+│   └── plugin.json                    # manifest del plugin
+├── skills/
+│   └── info-layer/
+│       ├── SKILL.md                   # el procedimiento (cuándo se usa y cómo)
+│       ├── layer.js                   # el inyector que pinta la capa
+│       └── references/
+│           └── odoo.md                # anexo que el skill lee solo en páginas Odoo
+└── README.md
 ```
 
 ## Cómo funciona `workflow-status` (resumen)

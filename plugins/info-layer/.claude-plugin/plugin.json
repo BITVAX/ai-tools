@@ -1,0 +1,10 @@
+{
+  "name": "info-layer",
+  "description": "Capa de información sobre una página real del navegador de Playwright, para enseñar al usuario un cambio de pantalla y que lo revise a su ritmo: un marco de color numerado sobre cada elemento que importa, una leyenda arrastrable que explica cada punto (qué es, qué valor tiene, qué cambia) y un botón para ocultar o mostrar la capa entera. Un solo skill más el inyector JavaScript que pinta la capa; sin comandos, sin hooks y sin dependencias. Incluye un anexo para páginas de Odoo.",
+  "version": "0.1.0",
+  "author": {
+    "name": "Ignacio J. Ortega",
+    "email": "nacho@apache.org"
+  },
+  "keywords": ["playwright", "ui-review", "overlay", "annotations", "demo", "odoo"]
+}
