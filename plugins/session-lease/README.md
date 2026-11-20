@@ -19,7 +19,7 @@ Su valor no es que el otro *no pueda*, sino que el otro *se entere*.
 Tampoco hay hooks, ni comandos, ni scripts, ni estado en disco. El artefacto entero es
 un `SKILL.md`.
 
-## Los cinco mensajes
+## Los seis mensajes
 
 Se mandan con `SendMessage`; los destinatarios salen de `ListAgents`.
 
@@ -28,7 +28,8 @@ LEASE ASK      <recurso> — <qué abarca> — voy a <la acción concreta> — l
 LEASE HELD     <recurso> — <qué tengo montado> — libre en ~<N>
 LEASE SHARE    <recurso> — lo tengo, pero <esa acción> no me pisa: adelante
 LEASE FREE     <recurso>
-LEASE RELEASED <recurso> — <en qué estado lo dejo>
+LEASE RELEASED <recurso> — <prueba medida de que está libre>, luego <en qué estado lo dejo>
+LEASE OUT      — no tengo nada ni dependo de nada: no me metas en tus ASK hasta que pregunte yo
 ```
 
 El recurso es **texto libre, definido por quien lo pide**. No hay vocabulario ni
@@ -52,12 +53,19 @@ primera no pisa a casi nadie. Sin la acción, el que lo tiene no puede contestar
   y se lo cuentas al usuario, que es quien decide si se pisa a otra sesión.
 - **En la duda sobre si solapa, se contesta `HELD`.** Un `HELD` falso cuesta un rodeo;
   un `FREE` falso cuesta el estado vivo de alguien.
+- **Quien no tiene nada se sale de la lista con `OUT`.** Cada `ASK` despierta a quien lo
+  recibe, aunque sea para decir `FREE`. La sesión que no tiene nada cogido ni depende de
+  nada contesta `OUT` en vez de `FREE`, y quien preguntó deja de incluirla en sus `ASK`.
+  Nunca se anuncia a todas (despertarlas para decir «no me despertéis» gasta lo que
+  ahorra), y salir no necesita mensaje: su próximo `ASK` es su vuelta. Cubre los
+  recursos, no el contexto: los `CTX?` le siguen llegando. Y no es el `idle` de
+  `ListAgents`, que solo dice que la sesión está entre turnos.
 
 ## Instalación
 
-El marketplace `ai-tools` ya está registrado (apunta a `BITVAX/ai-tools`),
+El marketplace `bitvax-ai` ya está registrado (apunta a `BITVAX/ai-tools`),
 así que basta con:
 
 ```
-/plugin install session-lease@ai-tools
+/plugin install session-lease@bitvax-ai
 ```

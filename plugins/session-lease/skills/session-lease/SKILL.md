@@ -1,7 +1,7 @@
 ---
 name: session-lease
 description: Use before touching anything another Claude session on this machine might be using or might hold live state in — a browser tab, a checked-out branch or working tree, a port, a dev server, a GPU service, a long file you are rewriting, the user's attention, any shared thing at all — and before sinking work into a task or investigation a peer may already hold fuller context for. Also use the moment a message starting with LEASE arrives from another session. Establishes a courtesy protocol over SendMessage — ask before you touch or before re-deriving what a peer already has, answer at once and honestly, never block anyone.
-version: 0.3.0
+version: 0.4.0
 ---
 
 # Session lease — courtesy over a shared resource
@@ -40,7 +40,7 @@ Three limits follow, and you must never paper over them:
   one who had it, so the next session trusts it *instead of* checking.
 - **A silent peer is not a consenting peer.** It may be mid-turn. See the time policy.
 
-## The five messages
+## The six messages
 
 Every message starts with `LEASE` so it is unmistakable when it lands in another
 session's context. Send them with `SendMessage`; discover who to send them to with
@@ -52,6 +52,7 @@ LEASE HELD     <resource> — <what I have set up> — free in ~<N>
 LEASE SHARE    <resource> — I have it, but <that action> does not disturb me: go ahead
 LEASE FREE     <resource>
 LEASE RELEASED <resource> — <proof it is free (measured), then the state I leave it in>
+LEASE OUT      — I hold nothing and depend on nothing: leave me off your ASKs until I ask
 ```
 
 `<resource>` is **free text, defined by whoever asks.** There is no vocabulary and no
@@ -94,12 +95,14 @@ a courtesy, not a rule; never refuse a request over the name it arrived under.
    they count the dead; the sockets are cleaner but only a snapshot, true the instant
    you read them. The `.json` files translate a PID to a name, never tell you who is
    alive; `ps -p <pid>` is the only thing that answers "exists now". Trust `ListAgents`.
-2. There are other local sessions → send `LEASE ASK` to each one. **And do not touch
-   the resource.**
+2. There are other local sessions → send `LEASE ASK` to each one, except those that
+   told you `LEASE OUT` (see *Out* below). **And do not touch the resource.** If every
+   peer told you `OUT`, you are alone for asking purposes — with the same caveat about
+   the user as above.
 3. Carry on with work that does not need it. **Never poll**: no `ListAgents` in a loop,
    no "are you done yet?" messages. Replies arrive on their own.
 4. Then:
-   - every reply is `FREE`, or the turn ends with no reply at all → use it — unless a
+   - every reply is `FREE` or `OUT`, or the turn ends with no reply at all → use it — unless a
      `FREE` names another session that also asked for the same thing: write to them
      first and agree an order;
    - a `SHARE` arrives → do **exactly** the action you named, and nothing more;
@@ -145,6 +148,9 @@ Then:
   addons180-27 asked me for this a few turns ago*" — so the two of you can serialize
   instead of both taking it. This is not investigation: you answer with what you already
   know, you do not go looking for it. It turns the accepted race into an ordered handoff.
+- **You hold nothing at all, about anything** → `LEASE OUT` instead of `FREE`. It
+  answers this ask and spares you the next ones; *Out* below says exactly what it
+  promises.
 
 Then **remember who asked**, and send them `LEASE RELEASED` when you finish. That is the
 only thing the protocol asks you to carry.
@@ -193,6 +199,38 @@ lock file here — use it.
 **When you are unsure whether it overlaps, answer `HELD` and name the doubt.** The costs
 are not symmetric: a wrong `HELD` costs someone a short detour, a wrong `FREE` costs
 someone their live state and they will never know why. Err loudly toward `HELD`.
+
+## Out — taking yourself off the list
+
+Every ASK wakes the peer it reaches: the receiver loads its whole conversation and
+spends a turn, even to say `FREE`. Answering without investigating keeps that turn
+cheap; it cannot make it free. `OUT` removes the wake-up itself, from the second ask on.
+
+- **What it promises.** I hold no resource, depend on none, have nothing set up for the
+  user, and have no ASK of my own outstanding — about anything, not just what you asked.
+  It is a `FREE` that covers everything and lasts until I ask for something.
+- **It rides only on a message you are already sending** — in place of `FREE` when you
+  answer an ASK, or at the tail of the `RELEASED` of the last thing you held ("— and now
+  OUT"). Never broadcast it: waking every peer to say "don't wake me" spends what it
+  means to save. Each asker learns it once, the first time it asks you.
+- **The receiver notes it and leaves that session off its ASKs.** Forgetting is safe — a
+  compacted context, a resume — it asks again and hears `OUT` again. The failure mode is
+  today's cost, never a collision.
+- **Leaving takes no message.** Nobody takes a shared thing without first asking every
+  peer, so a resting session's own ASK is its return: the moment it asks you anything,
+  drop the note and treat it as in play. That is why the note cannot go stale the
+  dangerous way.
+- **Only the session itself can say it.** "X told me it is out" is no reason for a
+  third session to skip X. Relayed state freezes, and nothing ever invalidates it.
+- **In doubt, you are not out.** Not sure the server you started is down, the tab
+  closed, the user done looking? That is an assumed effect: answer `HELD`. Something you
+  left set up for the user is held, not out.
+- **It covers resources, not context.** A resting session that finished a task still
+  knows that task, and is exactly whom `CTX?` should reach. Keep sending it `CTX?` when
+  it is plausible it has been there; answering one does not end its `OUT`.
+- **It is not the `idle` in `ListAgents`.** That column says a session is between turns,
+  nothing about what it holds: a session between turns can have a server up for the user
+  to look at. `OUT` is declared by the session itself, never read off a status column.
 
 ## When the fix is to stop sharing
 
@@ -272,6 +310,10 @@ not travel with it just moves the re-derivation somewhere else.
 | "There are other sessions, but this is a tiny change" | Size is not the test. Live state is. |
 | "I'm the only session, better ask anyway" | Don't. `ListAgents` said you are alone; using it costs nothing and asking costs a turn. |
 | "ListAgents says I'm alone, so anything goes" | Alone means no peer to ask. For what the user also uses, it is not a green light — the user is not on that list. |
+| "`ListAgents` says it's `idle`, so I'll skip it" | `idle` means between turns, not holding nothing. Only an `OUT` it sent *you* lets you skip it. |
+| "I'll tell everyone I'm `OUT` so they stop asking" | A broadcast wakes every peer to say "don't wake me". `OUT` rides only on a reply or a release. |
+| "X told Y it's out, so I'll skip X" | `OUT` is never relayed. Only the session's own word, to you, counts. |
+| "I'm resting, but I left the server up for the user — that's OUT" | Something set up for the user is held. `HELD`, saying what it is and for whom. |
 | "`success: true`, so my `RELEASED` arrived" | Not proof. A shared name delivers to the wrong session silently. Reply to the `from` address; use `name [ref]` when two rows match. |
 | "They need it more, I'll release mid-task" | No. The asker adapts. Finish, then `RELEASED`. |
 | "I'll just start reproducing it myself" | If a peer may already be inside it, `CTX?` first. Re-deriving their open context is the waste this prevents. |
