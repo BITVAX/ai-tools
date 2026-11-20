@@ -1,7 +1,7 @@
 ---
 name: session-lease
 description: Use before touching anything another Claude session on this machine might be using or might hold live state in — a browser tab, a checked-out branch or working tree, a port, a dev server, a GPU service, a long file you are rewriting, the user's attention, any shared thing at all — and before sinking work into a task or investigation a peer may already hold fuller context for. Also use the moment a message starting with LEASE arrives from another session. Establishes a courtesy protocol over SendMessage — ask before you touch or before re-deriving what a peer already has, answer at once and honestly, never block anyone.
-version: 0.4.0
+version: 0.4.1
 ---
 
 # Session lease — courtesy over a shared resource
@@ -121,6 +121,19 @@ what the holder said they had set up. Do not quietly hope.
 
 Neither bucket is a wait. You never sit and spin: you either move on, or hand back.
 
+### Leaning on what someone else set up
+
+Taking is not the only way to need a resource. You can also *depend* on one without
+touching it — browse against a server another session started, read from a checkout a
+peer keeps on a branch — and then whoever stops it pulls the floor from under you, and
+since you never asked, nobody knew you were there.
+
+Ask for it like anything else: a `LEASE ASK` whose action says you will only use it as
+it is ("only browse against it, will not restart it"). The holder will usually answer
+`SHARE` — that is what `SHARE` is for — and now it knows you are there. From then on,
+what you lean on is held as much as what you took: if a peer asks for it, answer `HELD`.
+Your ask also ends any `OUT` you gave, for everyone who receives it.
+
 ## If a LEASE message arrives
 
 Two hard rules, and they are what makes this protocol cheap enough to keep:
@@ -152,8 +165,9 @@ Then:
   answers this ask and spares you the next ones; *Out* below says exactly what it
   promises.
 
-Then **remember who asked**, and send them `LEASE RELEASED` when you finish. That is the
-only thing the protocol asks you to carry.
+Then **remember who asked**, and send them `LEASE RELEASED` when you finish. If what they
+asked was to lean on it, tell them *before* you stop it, not after — they adapt, you do
+not wait. That is the only thing the protocol asks you to carry.
 
 **A `RELEASED` leads with proof the resource is free; the state it is left in comes
 after, as courtesy.** Answering an ask costs zero; releasing costs exactly one
@@ -216,8 +230,9 @@ cheap; it cannot make it free. `OUT` removes the wake-up itself, from the second
 - **The receiver notes it and leaves that session off its ASKs.** Forgetting is safe — a
   compacted context, a resume — it asks again and hears `OUT` again. The failure mode is
   today's cost, never a collision.
-- **Leaving takes no message.** Nobody takes a shared thing without first asking every
-  peer, so a resting session's own ASK is its return: the moment it asks you anything,
+- **Leaving takes no message.** Nobody takes a shared thing — or leans on one (see
+  *Leaning on what someone else set up*) — without first asking every peer, so a resting
+  session's own ASK is its return: the moment it asks you anything,
   drop the note and treat it as in play. That is why the note cannot go stale the
   dangerous way.
 - **Only the session itself can say it.** "X told me it is out" is no reason for a
@@ -314,6 +329,7 @@ not travel with it just moves the re-derivation somewhere else.
 | "I'll tell everyone I'm `OUT` so they stop asking" | A broadcast wakes every peer to say "don't wake me". `OUT` rides only on a reply or a release. |
 | "X told Y it's out, so I'll skip X" | `OUT` is never relayed. Only the session's own word, to you, counts. |
 | "I'm resting, but I left the server up for the user — that's OUT" | Something set up for the user is held. `HELD`, saying what it is and for whom. |
+| "I'll only use it, not touch it, so no need to ask" | Whoever stops it pulls the floor from under you, and never knew you were there. `ASK` saying "only use it"; expect `SHARE`. |
 | "`success: true`, so my `RELEASED` arrived" | Not proof. A shared name delivers to the wrong session silently. Reply to the `from` address; use `name [ref]` when two rows match. |
 | "They need it more, I'll release mid-task" | No. The asker adapts. Finish, then `RELEASED`. |
 | "I'll just start reproducing it myself" | If a peer may already be inside it, `CTX?` first. Re-deriving their open context is the waste this prevents. |

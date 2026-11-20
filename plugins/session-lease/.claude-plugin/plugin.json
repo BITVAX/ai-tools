@@ -1,7 +1,7 @@
 {
   "name": "session-lease",
   "description": "Protocolo de cortesía entre sesiones de Claude Code sobre lo que comparten sin que nadie lo posea. Dos dimensiones: (1) un recurso — el navegador de Playwright, el checkout principal, un puerto, la GPU, un fichero que estás reescribiendo, la atención del usuario — se pregunta por SendMessage antes de tocarlo y el que lo tiene devuelve SIEMPRE una estimación; (2) el trabajo mismo — antes de re-derivar un bug o una investigación que un peer ya tiene abierto, se indaga el contexto (LEASE CTX?) y se hace cargo quien más contexto tiene, con honestidad sobre la profundidad real. Quien no tiene nada cogido lo dice una vez (LEASE OUT) y deja de recibir peticiones de recursos hasta que pregunte ella. Un solo skill, sin hooks, sin ficheros de estado y sin bloqueos. No es un mutex y no lo pretende: su valor es que el otro se entere, no que no pueda.",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "author": {
     "name": "Ignacio J. Ortega",
     "email": "nacho@apache.org"

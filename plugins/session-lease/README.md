@@ -53,6 +53,10 @@ primera no pisa a casi nadie. Sin la acción, el que lo tiene no puede contestar
   y se lo cuentas al usuario, que es quien decide si se pisa a otra sesión.
 - **En la duda sobre si solapa, se contesta `HELD`.** Un `HELD` falso cuesta un rodeo;
   un `FREE` falso cuesta el estado vivo de alguien.
+- **Apoyarse en algo también se pide.** Quien va a usar sin tocarlo algo que montó otra
+  sesión (navegar contra un servidor ajeno) lo pide con un `ASK` que lo dice; quien lo
+  tiene contesta `SHARE`, sabe que hay alguien encima y le avisa antes de pararlo. Desde
+  entonces, a quien pregunte por ese recurso se le contesta `HELD`.
 - **Quien no tiene nada se sale de la lista con `OUT`.** Cada `ASK` despierta a quien lo
   recibe, aunque sea para decir `FREE`. La sesión que no tiene nada cogido ni depende de
   nada contesta `OUT` en vez de `FREE`, y quien preguntó deja de incluirla en sus `ASK`.
