@@ -30,6 +30,11 @@
       "name": "info-layer",
       "source": "./plugins/info-layer",
       "description": "Capa de información sobre una página real del navegador de Playwright, para enseñar un cambio de pantalla y que se revise a su ritmo: marco de color numerado sobre cada elemento, leyenda arrastrable que explica cada punto (qué es, qué valor tiene, qué cambia) y botón para ocultar o mostrar la capa. Un solo skill que Claude usa solo al ir a enseñar algo en el navegador, más el inyector JavaScript; sin comandos ni dependencias. Incluye un anexo para Odoo."
+    },
+    {
+      "name": "opencode-helpers",
+      "source": "./plugins/opencode-helpers",
+      "description": "Encargos de lectura a modelos externos con opencode (revisar un diff, comparar versiones, buscar lo que falta, traducir por lotes), sin que salga lo que no debe, y un panel tmux único para todas las sesiones con una división por conversación. Un skill con el método, un lanzador con agente de solo lectura que repasa la carpeta antes de mandar nada y corta los encargos mudos o sin cupo, y el panel, que marca los atascados. Comando: /opencode-helpers:panel."
     }
   ]
 }

@@ -1,0 +1,28 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "share": "disabled",
+  "autoupdate": false,
+  "mcp": {
+    "claude-context": {
+      "type": "remote",
+      "url": "http://localhost:8001/mcp",
+      "codemode": false
+    }
+  },
+  "agents": {
+    "lector": {
+      "description": "Ayudante externo: solo lee y busca dentro de la carpeta del encargo.",
+      "mode": "primary",
+      "permissions": [
+        { "action": "*", "resource": "*", "effect": "deny" },
+        { "action": "read", "resource": "*", "effect": "allow" },
+        { "action": "read", "resource": "*.env", "effect": "deny" },
+        { "action": "read", "resource": "*.env.*", "effect": "deny" },
+        { "action": "grep", "resource": "*", "effect": "allow" },
+        { "action": "glob", "resource": "*", "effect": "allow" },
+        { "action": "claude-context_search_code", "resource": "*", "effect": "allow" },
+        { "action": "claude-context_get_indexing_status", "resource": "*", "effect": "allow" }
+      ]
+    }
+  }
+}
