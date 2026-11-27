@@ -5,7 +5,12 @@
     oc-encargo.py revisa CARPETA          solo busca datos que no deben salir
     oc-encargo.py CARPETA [opciones]      lanza el encargo y deja CARPETA/INFORME.md
 
+La carpeta del encargo lleva el ENCARGO.md y lo que se le prepare (un diff, por ejemplo), no
+copias del código: el código se lee donde está, con --leer.
+
 Opciones del lanzamiento:
+    --leer RUTA           carpeta de código que puede leer (repetible); tiene que estar dentro de
+                          una de las indexadas en claude-context (RAICES)
     --titulo T            nombre en el panel (por defecto, el título de ENCARGO.md)
     --modelo M            por defecto opencode/hy4-flash-free
     --adjunto F           fichero de la carpeta que se adjunta además de ENCARGO.md (repetible)
@@ -16,8 +21,9 @@ Opciones del lanzamiento:
 
 Lo que garantiza, porque no depende de pedírselo al modelo:
   - el agente `lector` solo tiene leer, buscar, listar y claude-context (sin consola, sin
-    escritura, sin web, sin subayudantes) y no puede salir de la carpeta; corre en un servidor
-    propio (opencode 2, --standalone), no en el servicio que el usuario tenga abierto;
+    escritura, sin web, sin subayudantes) y no sale de la carpeta del encargo y de las de --leer;
+    corre en un servidor propio (opencode 2, --standalone), no en el servicio del usuario;
+  - dentro de esas carpetas, los ficheros de CERRADOS no se pueden leer ni salen al buscar;
   - no se manda ningún CLAUDE.md ni skill;
   - como mucho 4 encargos a la vez en toda la máquina; los demás esperan turno;
   - solo los modelos autorizados, salvo permiso expreso;
@@ -32,9 +38,11 @@ import argparse
 import json
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import unicodedata
@@ -54,8 +62,26 @@ AUTORIZADOS = [MODELO, "opencode/beam-free"]  # los demás, con permiso expreso 
 SIMULTANEOS = 4
 PRIMERA_SENAL = 120   # medido: 11 s como mucho en 40 conversaciones
 SILENCIO = 360        # medido: hubo un silencio sano de 178 s
-MENSAJE = ("Haz entero el encargo de ENCARGO.md, adjunto. Usa rutas relativas a esta carpeta. "
+MENSAJE = ("Haz entero el encargo de ENCARGO.md, adjunto. {donde} "
            "Escribe el informe completo en tu respuesta final, en castellano.")
+SIN_CODIGO = "Usa rutas relativas a esta carpeta."
+CON_CODIGO = ("El código está en su sitio, sin copiar: léelo y búscalo con rutas absolutas dentro de "
+              "{raices}. Fuera de ahí no tienes acceso, y algunos ficheros de claves y datos están "
+              "cerrados.")
+
+# Las carpetas de código que un encargo puede abrir: las indexadas en claude-context, que es
+# hasta donde ya llega el ayudante con el buscador (decisión del usuario, 27/11/2026).
+RAICES = ["/home/nacho/git/odoo120", "/home/nacho/git/odoo160", "/home/nacho/git/odoo180",
+          "/home/nacho/svn/addons120", "/home/nacho/svn/addons160", "/home/nacho/svn/addons180",
+          "/home/nacho/git/moodle", "/home/nacho/git/magento2/magento2"]
+# Dentro de ellas, cerrado para leer y para encontrar buscando: claves y datos sueltos, y las
+# instrucciones y notas para Claude (llevan claves de las bases locales). Las plantillas de
+# correo, los informes y los .sql se pueden leer: son código.
+CERRADOS = (".mcp.json", "opencode.json", "opencode.jsonc", ".env", ".env.*", ".claude/",
+            "scripts/sources/", "*.pem", "*.key", "*.p12", "*.pfx", "*.xlsx", "*.xls", "*.dump",
+            "CLAUDE.md", "AGENTS.md", "memory-bank/")
+AGENTS = ("# Reglas del ayudante\n\n- Responde en castellano.\n- Solo lees: no puedes cambiar nada.\n"
+          "- Si no puedes confirmar algo leyendo, dilo; no lo des por hecho.\n")
 SEGUIR = ("Sigue el encargo donde se quedó, sin repetir lo que ya está leído, y escribe el informe "
           "completo en tu respuesta final, en castellano.")
 
@@ -66,8 +92,9 @@ Responde en castellano, sin adornos. Solo lectura.
 ## Contexto
 Qué es esto, para quién y qué decisión depende del resultado.
 
-## Qué hay en esta carpeta
-- `…/`: …
+## Dónde está el código
+Rutas absolutas de lo que hay que leer (se lanza con `--leer` de esas carpetas), y qué hay en
+esta carpeta además de este fichero, si hay algo (un diff, por ejemplo).
 
 ## Qué quiero
 1. …
@@ -229,19 +256,77 @@ def turno():
         time.sleep(2)
 
 
-def entorno(carpeta):
+def entorno(carpeta, config=None, xdg_config=None):
     env = dict(os.environ)
     for clave in ("OPENCODE_PERMISSION", "OPENCODE_CONFIG_CONTENT", "OPENCODE_CONFIG_DIR"):
         env.pop(clave, None)  # podrían reabrir lo que cierra el agente lector
     env.update(PWD=carpeta,  # opencode toma la carpeta de aquí, no del directorio real
-               OPENCODE_CONFIG=CONFIG, OPENCODE_DISABLE_CLAUDE_CODE="1",
+               OPENCODE_CONFIG=config or CONFIG, OPENCODE_DISABLE_CLAUDE_CODE="1",
                OPENCODE_DISABLE_PROJECT_CONFIG="1", OPENCODE_DISABLE_AUTOUPDATE="1",
                OPENCODE_DISABLE_TERMINAL_TITLE="1")
+    if xdg_config:
+        env["XDG_CONFIG_HOME"] = xdg_config
     return env
 
 
+def raiz_valida(ruta):
+    """La ruta real si cae dentro de una de las carpetas indexadas; si no, None."""
+    real = os.path.realpath(os.path.expanduser(ruta))
+    for raiz in RAICES:
+        raiz = os.path.realpath(raiz)
+        if (real == raiz or real.startswith(raiz + os.sep)) and os.path.isdir(real):
+            return real
+    return None
+
+
+def reglas_cerradas():
+    """CERRADOS como permisos de opencode. Su comodín `*` también salta `/`, así que cada
+    nombre va suelto (dentro de la carpeta del encargo) y con `*/` delante (rutas absolutas)."""
+    reglas = []
+    for c in CERRADOS:
+        if c.endswith("/"):
+            patrones = [c + "*", "*/" + c + "*"]
+        elif c.startswith("*"):
+            patrones = [c]
+        else:
+            patrones = [c, "*/" + c]
+        reglas += [{"action": "read", "resource": p, "effect": "deny"} for p in patrones]
+    return reglas
+
+
+def lineas_ignore():
+    """CERRADOS para el ignore global de git, que es lo que respeta el buscador de opencode
+    (ripgrep). Una barra en medio ancla el patrón a la raíz: se le pone `**/` delante."""
+    return ["**/" + c if "/" in c.rstrip("/") else c for c in CERRADOS]
+
+
+def prepara(raices, temporal):
+    """Configuración de este lanzamiento: el agente lector de siempre, más las carpetas que
+    abre y los ficheros cerrados. Devuelve (config, XDG_CONFIG_HOME)."""
+    with open(CONFIG, encoding="utf-8") as f:
+        config = json.load(f)
+    lector = config.setdefault("agents", {}).setdefault("lector", {})
+    reglas = lector.setdefault("permissions", [])
+    for raiz in raices:
+        reglas += [{"action": "external_directory", "resource": r, "effect": "allow"}
+                   for r in (raiz, raiz + "/*")]
+    # las denegaciones van al final: en opencode gana la última regla que casa
+    reglas += reglas_cerradas()
+    ruta = os.path.join(temporal, "opencode.json")
+    with open(ruta, "w", encoding="utf-8") as f:
+        json.dump(config, f, ensure_ascii=False, indent=1)
+    xdg = os.path.join(temporal, "config")
+    os.makedirs(os.path.join(xdg, "git"))
+    os.makedirs(os.path.join(xdg, "opencode"))
+    with open(os.path.join(xdg, "git", "ignore"), "w") as f:
+        f.write("\n".join(lineas_ignore()) + "\n")
+    with open(os.path.join(xdg, "opencode", "AGENTS.md"), "w", encoding="utf-8") as f:
+        f.write(AGENTS)
+    return ruta, xdg
+
+
 class Intento:
-    def __init__(self, orden, carpeta):
+    def __init__(self, orden, carpeta, config=None, xdg_config=None):
         self.senal = time.time()
         self.eventos = 0
         self.avances = 0      # lecturas y textos; un paso que solo se abre no es avance
@@ -252,7 +337,7 @@ class Intento:
         self.vuelve = None    # cuándo dice el servicio que vuelve el cupo
         self.errores = []
         self.sesion = None
-        self.p = subprocess.Popen(orden, cwd=carpeta, env=entorno(carpeta),
+        self.p = subprocess.Popen(orden, cwd=carpeta, env=entorno(carpeta, config, xdg_config),
                                   stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                   stderr=subprocess.PIPE, start_new_session=True)
         self.hilos = [threading.Thread(target=self._sale, daemon=True),
@@ -356,7 +441,7 @@ def reanaliza():
     di("cambiar a uno que el usuario no haya autorizado se pregunta antes")
 
 
-def orden_de(modelo, titulo, adjuntos, sesion):
+def orden_de(modelo, titulo, adjuntos, sesion, mensaje=None):
     # el título se repite al seguir: el panel reconoce por él al proceso
     # --standalone: sin él, opencode 2 habla con un servicio de fondo que no ve este entorno
     orden = ["opencode", "run", "--standalone", "--format", "json", "-m", modelo,
@@ -365,10 +450,11 @@ def orden_de(modelo, titulo, adjuntos, sesion):
         return orden + ["-s", sesion, "--", SEGUIR]
     for f in adjuntos:
         orden += ["-f", f]
-    return orden + ["--", MENSAJE]
+    return orden + ["--", mensaje or MENSAJE.format(donde=SIN_CODIGO)]
 
 
-def persigue(modelo, titulo, adjuntos, carpeta, limite, sesion=None):
+def persigue(modelo, titulo, adjuntos, carpeta, limite, sesion=None, mensaje=None, config=None,
+             xdg_config=None):
     """Lleva el encargo hasta el final. Si el modelo se queda mudo o falla, sigue la MISMA
     conversación con otro autorizado; para cuando ninguno avanza. Un rechazo por cupo lo para
     en seco: opencode lo cuenta por conexión, y alternar sería colarse por un límite declarado."""
@@ -376,7 +462,8 @@ def persigue(modelo, titulo, adjuntos, carpeta, limite, sesion=None):
     descartados = set()  # los que han fallado desde la última vez que algo avanzó
     while True:
         di("%s «%s» con %s" % ("sigue" if sesion else "lanzado", titulo, modelo))
-        intento = Intento(orden_de(modelo, titulo, adjuntos, sesion), carpeta)
+        intento = Intento(orden_de(modelo, titulo, adjuntos, sesion, mensaje), carpeta, config,
+                          xdg_config)
         try:
             como = intento.espera(limite)
         except KeyboardInterrupt:
@@ -421,10 +508,24 @@ def lanza(a):
         return 2
     avisos = repasa(carpeta)
     if avisos and not a.datos_revisados:
-        di("NO SE LANZA: esto saldría hacia un servicio externo. Quítalo de la copia o, si cada "
-           "aviso es inofensivo (datos de prueba del código público), usa --datos-revisados:")
+        di("NO SE LANZA: esto de la carpeta del encargo saldría hacia un servicio externo. Quítalo o, "
+           "si cada aviso es inofensivo (datos de prueba), usa --datos-revisados:")
         pinta_avisos(avisos)
         return 2
+    raices = []
+    if a.leer and subprocess.run(["git", "config", "--global", "--get", "core.excludesFile"],
+                                 stdout=subprocess.DEVNULL).returncode == 0:
+        # el buscador usaría ese fichero en vez de la lista de CERRADOS, y los vería
+        di("NO SE LANZA: git tiene core.excludesFile en la configuración global, y con él el "
+           "buscador del ayudante no respetaría los ficheros cerrados")
+        return 2
+    for ruta in a.leer or []:
+        real = raiz_valida(ruta)
+        if not real:
+            di("NO SE LANZA: %s no está dentro de las carpetas de código que se pueden abrir (%s)"
+               % (ruta, ", ".join(RAICES)))
+            return 2
+        raices.append(real)
     titulo = a.titulo or titulo_de(carpeta)
     adjuntos = ["ENCARGO.md"] + (a.adjunto or [])
     for f in adjuntos:
@@ -435,12 +536,23 @@ def lanza(a):
         r = subprocess.run([sys.executable, PANEL, "asegurar"], stdout=subprocess.PIPE,
                            stderr=subprocess.STDOUT)
         di(r.stdout.decode("utf-8", "replace").strip())
+    if raices:
+        di("lee el código de: %s" % ", ".join(raices))
+    mensaje = MENSAJE.format(donde=CON_CODIGO.format(raices=", ".join(raices)) if raices
+                             else SIN_CODIGO)
+    temporal = tempfile.mkdtemp(prefix="oc-encargo-")
     puesto = turno()
     empezo = time.time()
-    como, intento, modelo, sesion = persigue(a.modelo, titulo, adjuntos, carpeta,
-                                             empezo + a.minutos * 60, a.seguir)
-    if puesto:
-        puesto.close()
+    try:
+        config, xdg_config = prepara(raices, temporal)
+        como, intento, modelo, sesion = persigue(a.modelo, titulo, adjuntos, carpeta,
+                                                 empezo + a.minutos * 60, a.seguir, mensaje,
+                                                 config, xdg_config)
+    finally:
+        if puesto:
+            puesto.close()
+        shutil.rmtree(temporal, ignore_errors=True)
+    seguir = "--seguir %s%s" % (sesion, "".join(" --leer %s" % r for r in raices))
     minutos = (time.time() - empezo) / 60
     if como == "tiempo":
         di("TOPE DE TIEMPO (%d min) sin acabar" % a.minutos)
@@ -451,12 +563,12 @@ def lanza(a):
                             time.localtime(intento.vuelve)) if intento.vuelve
               else "El servicio no dice cuándo vuelve."))
         if sesion:
-            di("Lo leído queda guardado; para seguir desde ahí: --seguir %s" % sesion)
+            di("Lo leído queda guardado; para seguir desde ahí: %s" % seguir)
         return 4
     if como in ("mudo", "error"):
         di("NO RESPONDE NINGUNO de los autorizados (%s).%s" % (
             ", ".join(AUTORIZADOS),
-            " Lo leído queda guardado; para seguir: --seguir %s" % sesion if sesion else ""))
+            " Lo leído queda guardado; para seguir: %s" % seguir if sesion else ""))
         reanaliza()
         return 5
     if not intento.informe.strip():
@@ -493,6 +605,7 @@ def main(argv):
     p.add_argument("--datos-revisados", action="store_true")
     p.add_argument("--con-permiso", action="store_true")
     p.add_argument("--seguir")
+    p.add_argument("--leer", action="append")
     a = p.parse_args(argv)
     if a.seguir and not re.match(r"^ses_[A-Za-z0-9]+$", a.seguir):
         p.error("--seguir espera un identificador ses_…")

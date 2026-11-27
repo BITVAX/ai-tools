@@ -30,16 +30,30 @@ alguien lo lanza a mano. El lanzador lo evita por su cuenta.
 ```bash
 python3 scripts/oc-encargo.py nuevo "Revisión de los pagos"   # crea ~/oc/FECHA_…/ENCARGO.md
 python3 scripts/oc-encargo.py revisa ~/oc/FECHA_…             # qué no debería salir
-python3 scripts/oc-encargo.py ~/oc/FECHA_…                    # lo lanza → INFORME.md
+python3 scripts/oc-encargo.py ~/oc/FECHA_… --leer /home/nacho/svn/addons180/trivax_x
+                                                              # lo lanza → INFORME.md
 ```
 
+- **Sin copias del código.** La carpeta del encargo lleva el `ENCARGO.md` (y lo que haga
+  falta preparar, como un diff); el código se lee donde está con `--leer`, repetible. Solo
+  se pueden abrir carpetas dentro de las indexadas en claude-context (`RAICES` en el
+  script).
+- Dentro de ellas, las claves y los datos sueltos (`CERRADOS`: `.mcp.json`,
+  `opencode.json`, `.env*`, `.claude/`, certificados, `scripts/sources/`, Excel, volcados,
+  y las notas para Claude `CLAUDE.md`, `AGENTS.md` y `memory-bank/`, que llevan claves de las
+  bases locales) no se pueden leer, y tampoco aparecen al buscar: el permiso de leer no frena la búsqueda
+  de texto, así que el lanzador le pasa al buscador (ripgrep) su propia lista de exclusiones
+  por el ignore global de git, en un `XDG_CONFIG_HOME` temporal. Por eso solo vale en
+  repositorios git, y no se lanza si git tiene `core.excludesFile` en la configuración
+  global.
 - El agente `lector` solo tiene leer, buscar, listar y claude-context. Sin consola,
-  escritura, web ni subayudantes, y sin salir de la carpeta. Una herramienta denegada
+  escritura, web ni subayudantes, y sin salir de esas carpetas. Una herramienta denegada
   no corta el encargo. (opencode 2 ofrece siempre `skill`, pero denegada.)
 - Va con `--standalone`: un servidor propio por encargo. El servicio de fondo que abre la
   2 no ve la configuración de quien lanza, así que por ahí no habría garantía ninguna.
-- No se lanza dentro de un repositorio ni sobre la carpeta personal, ni si encuentra
-  IBAN o NIF válidos, claves, `.env` o ficheros de datos (enseña dónde, nunca el valor).
+- La carpeta del encargo no puede estar dentro de un repositorio ni ser la personal, y no
+  se lanza si en ella hay IBAN o NIF válidos, claves, `.env` o ficheros de datos (enseña
+  dónde, nunca el valor).
 - Como mucho 4 a la vez en la máquina.
 - Solo usa los modelos de `AUTORIZADOS` (hy4 y beam); otro exige `--con-permiso`.
 - Sin cupo gratuito para y da la hora que dice el servicio. No prueba con otro modelo:

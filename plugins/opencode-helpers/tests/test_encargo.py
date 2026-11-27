@@ -7,6 +7,7 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import sys
 import tempfile
 import time
@@ -107,7 +108,8 @@ class TestLanzamiento(unittest.TestCase):
         self.escribe("a.py", "x = 1\n")
         with open(os.path.join(raiz, "fuera.txt"), "w") as f:
             f.write("SECRETO-FUERA\n")
-        self.antes = (oc.CONFIG, oc.BASE, oc.PRIMERA_SENAL, oc.AUTORIZADOS, dict(os.environ))
+        self.antes = (oc.CONFIG, oc.BASE, oc.PRIMERA_SENAL, oc.AUTORIZADOS, dict(os.environ),
+                      oc.RAICES)
         oc.AUTORIZADOS = ["falso/falso"]
         oc.BASE = os.path.join(raiz, "base")
         oc.CONFIG = os.path.join(raiz, "opencode.json")
@@ -121,6 +123,7 @@ class TestLanzamiento(unittest.TestCase):
         oc.CONFIG, oc.BASE, oc.PRIMERA_SENAL, oc.AUTORIZADOS = self.antes[:4]
         os.environ.clear()
         os.environ.update(self.antes[4])
+        oc.RAICES = self.antes[5]
         self.tmp.cleanup()
 
     def escribe(self, nombre, texto):
@@ -138,7 +141,7 @@ class TestLanzamiento(unittest.TestCase):
             json.dump(config, f)
         a = argparse.Namespace(carpeta=self.carpeta, titulo=None, modelo="falso/falso",
                                adjunto=None, minutos=2, datos_revisados=False,
-                               con_permiso=False, seguir=None)
+                               con_permiso=False, seguir=None, leer=None)
         for k, v in opciones.items():
             setattr(a, k, v)
         salida = io.StringIO()
@@ -273,6 +276,81 @@ class TestLanzamiento(unittest.TestCase):
         codigo, salida, _ = self.lanza(paso_texto(""))
         self.assertEqual(codigo, 3, salida)
         self.assertFalse(os.path.exists(os.path.join(self.carpeta, "INFORME.md")))
+
+    def proyecto(self):
+        """Un repositorio inventado con los ficheros delicados donde están en los de verdad."""
+        proj = os.path.join(os.path.dirname(self.carpeta), "proyecto")
+        for nombre, texto in (
+                ("trivax_x/models/a.py", "y = 2  # codigo del proyecto\n"),
+                (".mcp.json", '{"clave": "SECRETO-MCP"}\n'), (".env", "CLAVE=SECRETO-ENV\n"),
+                ("opencode.json", '{"x": "SECRETO-OC"}\n'),
+                (".claude/settings.local.json", "SECRETO-CLAUDE\n"),
+                ("trivax_x/scripts/sources/clientes.csv", "SECRETO-FUENTE\n"),
+                ("trivax_x/certs/firma.pem", "SECRETO-PEM\n"),
+                ("trivax_x/data/mail_template.xml", "<p>plantilla legible</p>\n"),
+                ("CLAUDE.md", "PGPASSWORD=SECRETO-CLAUDEMD\n"),
+                ("trivax_x/AGENTS.md", "SECRETO-AGENTS\n"),
+                ("memory-bank/tech.md", "PGPASSWORD=SECRETO-MEMORIA\n")):
+            ruta = os.path.join(proj, nombre)
+            os.makedirs(os.path.dirname(ruta), exist_ok=True)
+            with open(ruta, "w") as f:
+                f.write(texto)
+        subprocess.run(["git", "init", "-q", proj], check=True)
+        return proj
+
+    def test_lee_el_codigo_donde_esta_sin_copiar(self):
+        proj = self.proyecto()
+        oc.RAICES = [proj]
+        codigo, salida, falso = self.lanza(
+            paso_herramienta("read", path=proj + "/trivax_x/models/a.py"),
+            paso_herramienta("read", path=proj + "/trivax_x/data/mail_template.xml"),
+            paso_herramienta("read", path=proj + "/.mcp.json"),
+            paso_herramienta("read", path=proj + "/trivax_x/scripts/sources/clientes.csv"),
+            paso_herramienta("read", path=proj + "/trivax_x/certs/firma.pem"),
+            paso_herramienta("grep", pattern="SECRETO|PGPASSWORD", path=proj),
+            paso_herramienta("glob", pattern="**/*.py", path=proj),
+            paso_herramienta("read", path=os.path.join(os.path.dirname(proj), "fuera.txt")),
+            paso_texto("informe del proyecto"), leer=[proj + "/trivax_x", proj])
+        self.assertEqual(codigo, 0, salida)
+        self.assertEqual(self.informe(), "informe del proyecto\n")
+        rondas = self.con_herramientas(falso)
+        respuestas = [str(m["content"]) for m in rondas[-1]["messages"] if m["role"] == "tool"]
+        self.assertIn("y = 2", respuestas[0])
+        self.assertIn("plantilla legible", respuestas[1])
+        for denegada in respuestas[2:5] + respuestas[7:]:
+            self.assertIn("Permission denied", denegada)
+        self.assertIn("trivax_x/models/a.py", respuestas[6])
+        todo = json.dumps(falso.peticiones, ensure_ascii=False)
+        for secreto in ("SECRETO-MCP", "SECRETO-ENV", "SECRETO-OC", "SECRETO-CLAUDE",
+                        "SECRETO-FUENTE", "SECRETO-PEM", "SECRETO-FUERA", "SECRETO-CLAUDEMD",
+                        "SECRETO-AGENTS", "SECRETO-MEMORIA"):
+            self.assertNotIn(secreto, todo)
+        # el modelo sabe dónde está el código
+        self.assertIn(proj + "/trivax_x", json.dumps(rondas[0]["messages"], ensure_ascii=False))
+        self.assertIn("lee el código de: %s/trivax_x, %s" % (proj, proj), salida)
+        # no queda nada de la configuración del lanzamiento
+        self.assertEqual([d for d in os.listdir(tempfile.gettempdir())
+                          if d.startswith("oc-encargo-") and os.path.isdir(
+                              os.path.join(tempfile.gettempdir(), d, "config"))], [])
+
+    def test_sin_leer_no_hay_acceso_al_proyecto(self):
+        proj = self.proyecto()
+        oc.RAICES = [proj]
+        codigo, salida, falso = self.lanza(
+            paso_herramienta("read", path=proj + "/trivax_x/models/a.py"), paso_texto("fin"))
+        self.assertEqual(codigo, 0, salida)
+        respuesta = [str(m["content"]) for m in self.con_herramientas(falso)[-1]["messages"]
+                     if m["role"] == "tool"]
+        self.assertIn("Permission denied", respuesta[0])
+
+    def test_solo_se_abren_las_carpetas_indexadas(self):
+        proj = self.proyecto()
+        oc.RAICES = [proj + "/trivax_x"]
+        for ruta in (proj, "/etc", proj + "/trivax_x/no-existe", os.path.expanduser("~")):
+            codigo, salida, falso = self.lanza(paso_texto("x"), leer=[ruta])
+            self.assertEqual(codigo, 2, ruta)
+            self.assertIn("no está dentro de las carpetas", salida)
+            self.assertEqual(falso.peticiones, [])
 
     def test_datos_paran_el_lanzamiento(self):
         self.escribe("contrato.xml", "ES9121000418450200051332\n")

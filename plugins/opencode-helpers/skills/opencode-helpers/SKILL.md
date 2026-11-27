@@ -1,7 +1,7 @@
 ---
 name: opencode-helpers
 description: Use when about to run opencode («oc») or hand any reading, reviewing, comparing or translating work to an outside model (hy4, beam, free models), before preparing files or typing `opencode run`; when the user says «lanza un oc», «que lo mire hy4», «externaliza», «una opinión ajena», «ayudante externo», or asks how those helpers are going, whether they hang or where to watch them; and when one returns a report, stays silent or hits «Free usage limit reached».
-version: 0.1.0
+version: 0.2.0
 ---
 
 # Encargos a modelos externos con opencode
@@ -23,29 +23,35 @@ Los scripts están en `${CLAUDE_PLUGIN_ROOT}/scripts/`.
 
 1. `python3 ${CLAUDE_PLUGIN_ROOT}/scripts/oc-encargo.py nuevo "Título"` crea `~/oc/FECHA_titulo/`
    con un `ENCARGO.md` por rellenar y dice la ruta.
-2. **Copia solo el código** que hace falta: sin `.svn`/`.git`, datos, informes ni Excel. En los
-   módulos de cliente, mira plantillas de contratos, informes y correos: llevan IBAN, NIF y teléfonos.
-3. **Rellena `ENCARGO.md`**: contexto y qué decisión depende de ello · qué hay en cada carpeta · qué
-   se quiere, numerado · un ejemplo real del tipo de hallazgo · qué NO es un hallazgo · cómo
-   entregarlo, con «Confirmado» (`fichero:línea` y cómo comprobarlo) separado de «Sospechas».
-   Si es por lotes, pide JSON con identificadores para comprobar que no falta ninguno.
+2. **No copies el código.** El ayudante lo lee donde está: decide qué carpetas abre, de las
+   indexadas en claude-context (cualquier subcarpeta vale, y cuanto más acotada mejor). Si hace falta
+   algo que no está en el árbol, como un diff de lo que aún no está en el repositorio, déjalo en la
+   carpeta del encargo.
+3. **Rellena `ENCARGO.md`**: contexto y qué decisión depende de ello · dónde está el código, con
+   rutas absolutas · qué se quiere, numerado · un ejemplo real del tipo de hallazgo · qué NO es un
+   hallazgo · cómo entregarlo, con «Confirmado» (`fichero:línea` y cómo comprobarlo) separado de
+   «Sospechas». Si es por lotes, pide JSON con identificadores para comprobar que no falta ninguno.
 4. **Lanza** con Bash en segundo plano, y nunca con `opencode run` a mano:
-   `python3 ${CLAUDE_PLUGIN_ROOT}/scripts/oc-encargo.py ~/oc/FECHA_titulo`
+   `python3 ${CLAUDE_PLUGIN_ROOT}/scripts/oc-encargo.py ~/oc/FECHA_titulo --leer /ruta/al/módulo …`
 5. **Contrasta cada punto** del `INFORME.md` leyendo el código o midiendo. Cuenta al usuario qué se
    confirmó, qué no y qué no se pudo comprobar. La gravedad que pone el ayudante no vale nada hasta
    contrastarla: en la primera revisión, lo «grave» no se daba y lo menor sí.
 
 ## Qué hace por ti el lanzador
 
-Agente sin consola, escritura, web ni subayudantes, encerrado en su carpeta; ningún `CLAUDE.md` ni
-skill; aviso de IBAN, NIF, claves y ficheros de datos antes de lanzar; 4 encargos a la vez en toda
-la máquina. `--datos-revisados` solo tras mirar **cada** aviso. El único buscador externo es
-claude-context, que llega a **todo** el código indexado: dilo al usuario si el encargo es delicado.
+Agente sin consola, escritura, web ni subayudantes, que solo llega a la carpeta del encargo y a las
+de `--leer`; ningún `CLAUDE.md` ni skill; 4 encargos a la vez en toda la máquina. Dentro de las
+carpetas abiertas, las claves y los datos sueltos (`.mcp.json`, `opencode.json`, `.env*`,
+`.claude/`, certificados, `scripts/sources/`, Excel, volcados) y las notas para Claude
+(`CLAUDE.md`, `AGENTS.md`, `memory-bank/`, que llevan claves de las bases locales) no se pueden
+leer **ni salen al buscar**. Las plantillas de correo, los informes y los `.sql` sí se leen: son código, y
+claude-context, que llega a todo lo indexado, ya los da. En la carpeta del encargo, lo que tú pongas
+pasa un repaso de IBAN, NIF y claves; `--datos-revisados` solo tras mirar **cada** aviso.
 
 | Salida | Qué pasó | Qué hacer |
 |---|---|---|
 | 0 | hay `INFORME.md` | contrastarlo |
-| 2 | carpeta o datos que no deben salir | limpiar la copia |
+| 2 | carpeta no permitida, datos en el encargo o modelo no autorizado | leer el motivo que da |
 | 3 | acabó sin informe | leer el error que da |
 | 4 | sin cupo gratuito | decir la hora a la que vuelve; después, `--seguir ses_…` |
 | 5 | no responde ninguno de los autorizados | leer la tabla de modelos que deja y seguir «Modelos» |
@@ -82,6 +88,8 @@ para saber si está parado: no enseña a los subayudantes ni los rechazos.
 |---|---|
 | «`--agent plan` es solo lectura» | tiene consola, web, escritura y subayudantes |
 | «le digo en el encargo que no use bash» | lo usa igual; hay que quitárselo, y eso hace `lector` |
+| «hay que copiarle el código» | se lee donde está con `--leer`; copiar obliga a filtrar a mano y el filtro se lleva ficheros buenos |
+| «si le niego leer un fichero, no lo ve» | la búsqueda de texto sí lo ve; por eso el lanzador le da además su propia lista de exclusiones |
 | «solo sale el encargo» | sin `~/.config/opencode/AGENTS.md` sale el `CLAUDE.md` global entero |
 | «no contesta», «es un freno de ritmo», «vuelve a tal hora seguro» | lee el error y di lo que pone; no deduzcas la causa |
 | «paso la configuración por variables de entorno» | opencode 2 usa un servicio ya abierto que no las ve; hace falta `--standalone`, y lo pone el lanzador |

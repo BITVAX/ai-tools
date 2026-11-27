@@ -34,7 +34,7 @@
     {
       "name": "opencode-helpers",
       "source": "./plugins/opencode-helpers",
-      "description": "Encargos de lectura a modelos externos con opencode (revisar un diff, comparar versiones, buscar lo que falta, traducir por lotes), sin que salga lo que no debe, y un panel tmux único para todas las sesiones con una división por conversación. Un skill con el método, un lanzador con agente de solo lectura que repasa la carpeta antes de mandar nada y corta los encargos mudos o sin cupo, y el panel, que marca los atascados. Comando: /opencode-helpers:panel."
+      "description": "Encargos de lectura a modelos externos con opencode (revisar un diff, comparar versiones, buscar lo que falta, traducir por lotes), sin que salga lo que no debe, y un panel tmux único para todas las sesiones con una división por conversación. Un skill con el método, un lanzador con agente de solo lectura que lee el código donde está, sin copias y con las claves y los datos sueltos cerrados, y corta los encargos mudos o sin cupo, y el panel, que marca los atascados. Comando: /opencode-helpers:panel."
     }
   ]
 }

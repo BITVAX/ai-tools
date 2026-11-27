@@ -1,7 +1,7 @@
 {
   "name": "opencode-helpers",
-  "description": "Encargos de lectura a modelos externos con opencode, sin que salga lo que no debe, y un panel tmux para verlos. Una skill con el método (qué se externaliza, cómo se escribe el encargo, cómo se contrasta), un lanzador que usa un agente que solo lee y busca, repasa la carpeta antes de mandar nada y corta los encargos mudos o sin cupo, y un panel único para todas las sesiones con una división por conversación. Python de la biblioteca estándar; el panel necesita tmux.",
-  "version": "0.1.0",
+  "description": "Encargos de lectura a modelos externos con opencode, sin que salga lo que no debe, y un panel tmux para verlos. Una skill con el método (qué se externaliza, cómo se escribe el encargo, cómo se contrasta), un lanzador que usa un agente que solo lee y busca el código donde está, sin copiarlo y con las claves y los datos sueltos cerrados, y corta los encargos mudos o sin cupo, y un panel único para todas las sesiones con una división por conversación. Python de la biblioteca estándar; el panel necesita tmux.",
+  "version": "0.2.0",
   "author": {
     "name": "Ignacio J. Ortega",
     "email": "nacho@apache.org"
