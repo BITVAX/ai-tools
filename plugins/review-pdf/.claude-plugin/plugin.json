@@ -1,0 +1,10 @@
+{
+  "name": "review-pdf",
+  "description": "PDF de cierre de una tarea de Odoo cuyo cambio de pantalla se revisó en el navegador de Playwright con la capa de info-layer: una portada y una página por pestaña revisada, en A4 apaisado, con la captura tal como se revisó y, al lado, cada punto con su número y color, en letra grande y con «Antes / Ahora». Un skill con el procedimiento (capturas, datos, generar, enseñar, subir), un generador que fija el formato y un script que lo sube como adjunto de la tarea por XML-RPC.",
+  "version": "0.1.0",
+  "author": {
+    "name": "Ignacio J. Ortega",
+    "email": "nacho@apache.org"
+  },
+  "keywords": ["odoo", "pdf", "ui-review", "playwright", "screenshots", "task"]
+}
